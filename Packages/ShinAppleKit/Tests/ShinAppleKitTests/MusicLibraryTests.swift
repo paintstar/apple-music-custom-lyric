@@ -107,4 +107,62 @@ struct MusicLibraryTests {
             try await player.setFavorite("untrusted-input", value: true)
         }
     }
+
+    @Test("SongBinding.parsePersistentID、自定义歌词同步模型与协议默认实现")
+    func lyricsSyncModelsAndPersistentIDParsing() async throws {
+        #expect(SongBinding.parsePersistentID(from: "music-script:persistent:A000000000000001") == "A000000000000001")
+        #expect(SongBinding.parsePersistentID(from: "apple-music:catalog:cn:12345") == nil)
+        #expect(SongBinding.parsePersistentID(from: "music-script:persistent:not-hex") == nil)
+        #expect(SongBinding.parsePersistentID(from: "") == nil)
+
+        #expect(AppleMusicLyricsFormat.allCases.map(\.displayName) == ["仅原文", "原文 + 译文", "原文 + 注音 + 译文"])
+        #expect(AppleMusicLyricsFormat.originalOnly.id == AppleMusicLyricsFormat.originalOnly.rawValue)
+        #expect(MusicTrackCloudStatus.uploaded.displayName == "已上传")
+        #expect(MusicTrackCloudStatus.subscription.displayName == "Apple Music 订阅")
+        #expect(MusicTrackCloudStatus.notUploaded.displayName == "未上传本地文件")
+
+        let stub = UnsupportedMusicLibraryStub()
+        await #expect(throws: MusicLibraryError.unsupported) {
+            try await stub.writeCustomLyrics("测试歌词", for: MockMusicLibrary.tracks[0].trackRef, overwriteExisting: false)
+        }
+    }
+
+    @Test("MockPlaybackController 写入自定义歌词校验空白/NUL、大小写不敏感匹配与空白旧歌词兼容")
+    func mockWriteCustomLyricsValidationAndCaseInsensitivity() async throws {
+        let player = MockPlaybackController()
+        let track = MockMusicLibrary.tracks[0]
+        for invalid in ["", "  \r\n\t ", "\0", "窗边\0纸船"] {
+            await #expect(throws: MusicLibraryError.invalidRequest) {
+                try await player.writeCustomLyrics(invalid, for: track.trackRef, overwriteExisting: false)
+            }
+        }
+        let lowerPID = track.persistentID.lowercased()
+        let lowerRef = SongBinding.trackKey(persistentID: lowerPID)
+        player.setMockCloudStatus(.purchased, forPersistentID: lowerPID)
+        player.mockCustomLyricsByPersistentID[lowerPID] = " \r\n\t "
+        let written = try await player.writeCustomLyrics("晴日纸船", for: lowerRef, overwriteExisting: false)
+        #expect(written == MusicLyricsWriteOutcome(persistentID: lowerPID, status: .written(cloudStatus: .purchased)))
+        #expect(player.mockCustomLyricsByPersistentID[track.persistentID] == "晴日纸船")
+
+        player.setMockLyricsWriteRejection(forPersistentID: MockMusicLibrary.tracks[1].persistentID.lowercased())
+        let rejected = try await player.writeCustomLyrics(
+            "尝试写入",
+            for: MockMusicLibrary.tracks[1].trackRef,
+            overwriteExisting: true
+        )
+        if case .rejectedByMusic(let status, _) = rejected.status {
+            #expect(status == .subscription)
+        } else {
+            Issue.record("预期大小写不敏感命中拒绝规则")
+        }
+    }
+}
+
+private final class UnsupportedMusicLibraryStub: MusicLibraryBrowsing {
+    func prepareMusicInBackground() async throws {}
+    func loadPlaylists() async throws -> [MusicLibraryPlaylist] { [] }
+    func loadTracks(in source: MusicLibrarySource, offset: Int, limit: Int) async throws -> MusicLibraryTrackPage {
+        MusicLibraryTrackPage(tracks: [], totalCount: 0, nextOffset: nil)
+    }
+    func playTrack(_ trackRef: String, in source: MusicLibrarySource) async throws {}
 }

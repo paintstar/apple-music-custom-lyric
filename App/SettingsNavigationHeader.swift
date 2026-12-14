@@ -44,7 +44,7 @@ enum SettingsCategory: String, CaseIterable, Identifiable {
 
     var subtitle: String {
         switch self {
-        case .playback: return "「音乐」App 连接、临时清单清理与播放诊断"
+        case .playback: return "「音乐」App 连接、自定义歌词同步、临时清单清理与播放诊断"
         case .autoFetch: return "网易云音乐自动获取开关、列表勾选与记录"
         case .aiStudy: return "AI 服务商、钥匙串密钥、注音偏好与划词窗口"
         case .display: return "中文译文、注音字号、回到当前歌词与悬浮歌词排版"

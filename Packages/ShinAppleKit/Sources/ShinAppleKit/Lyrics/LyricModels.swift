@@ -371,6 +371,14 @@ public struct SongBinding: Equatable, Sendable {
         (1...64).contains(value.count)
             && value.allSatisfy { $0.isHexDigit }
     }
+
+    /// 从脚本命名空间曲目键提取合法 persistent ID；目录键或非法键返回 nil。
+    public static func parsePersistentID(from trackKey: String) -> String? {
+        guard case let .scriptPersistentID(id) = trackIdentity(fromTrackKey: trackKey) else {
+            return nil
+        }
+        return id
+    }
 }
 
 /// ISO8601 文档时间戳工具。每次调用独立 formatter，避免共享可变状态。

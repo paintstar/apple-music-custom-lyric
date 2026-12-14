@@ -35,6 +35,8 @@ enum FloatingLyricsActions {
             || model.isLibraryPresented
             || model.isAIStudyPreviewPresented
             || model.isAIKeyPointsPresented
+            || model.appleMusicLyricsSync.isBatchSheetPresented
+            || model.appleMusicLyricsSync.pendingOverwrite != nil
     }
 
     static func fetch(_ model: AppModel, presentMainWindow: () -> Void) {
@@ -130,18 +132,13 @@ struct FloatingLyricsSettingsPopover: View {
     }
 
     private var lyricsActions: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Button("在线获取当前歌词", action: onFetch)
-                .disabled(!model.canBeginOnlineFetch || FloatingLyricsActions.hasPresentedSheet(model))
-                .accessibilityIdentifier("floating-lyrics-fetch")
-            Button("手动导入歌词…", action: onImport)
-                .disabled(!model.canBeginImport || FloatingLyricsActions.hasPresentedSheet(model))
-                .accessibilityIdentifier("floating-lyrics-import")
-            if FloatingLyricsActions.hasPresentedSheet(model) {
-                Button("继续当前歌词操作", action: onContinue)
-                    .accessibilityIdentifier("floating-lyrics-resume")
-            }
-        }
+        FloatingLyricsActionsSection(
+            model: model,
+            syncModel: model.appleMusicLyricsSync,
+            onFetch: onFetch,
+            onImport: onImport,
+            onContinue: onContinue
+        )
     }
 
     private var displaySettings: some View {
@@ -164,6 +161,31 @@ struct FloatingLyricsSettingsPopover: View {
                 .accessibilityIdentifier("floating-lyrics-show-pronunciations")
             Text("开启后，在悬浮歌词原文与译文之间显示注音。")
                 .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+}
+
+/// 独立观察同步状态模型，确保批量同步弹窗或覆盖确认框开关变化时悬浮窗按钮实时更新禁用态。
+private struct FloatingLyricsActionsSection: View {
+    @ObservedObject var model: AppModel
+    @ObservedObject var syncModel: AppleMusicLyricsSyncModel
+    let onFetch: () -> Void
+    let onImport: () -> Void
+    let onContinue: () -> Void
+
+    var body: some View {
+        let hasSheet = FloatingLyricsActions.hasPresentedSheet(model)
+        VStack(alignment: .leading, spacing: 10) {
+            Button("在线获取当前歌词", action: onFetch)
+                .disabled(!model.canBeginOnlineFetch || hasSheet)
+                .accessibilityIdentifier("floating-lyrics-fetch")
+            Button("手动导入歌词…", action: onImport)
+                .disabled(!model.canBeginImport || hasSheet)
+                .accessibilityIdentifier("floating-lyrics-import")
+            if hasSheet {
+                Button("继续当前歌词操作", action: onContinue)
+                    .accessibilityIdentifier("floating-lyrics-resume")
+            }
         }
     }
 }

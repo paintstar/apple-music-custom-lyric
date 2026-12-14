@@ -58,6 +58,9 @@ extension AppModel {
         editor.onDidCommit = { [weak self] in
             self?.refreshLyricsPanel()
         }
+        editor.onDidCommitDocument = { [weak self] documentId in
+            self?.triggerAutoSyncToAppleMusicIfEnabled(documentId: documentId)
+        }
         lyricsEditor = editor
         // 本地歌词库：删除/换绑/备份导入后刷新面板与概览。
         let libraryModel = LyricsLibraryModel(store: store)
@@ -90,6 +93,7 @@ extension AppModel {
         }
         autoFetch = autoFetchModel
         installLyricsStudy(store: store)
+        configureAppleMusicLyricsSync(store: store)
         observeLyricsStoreChanges(store, panel: panel)
     }
 
@@ -123,6 +127,10 @@ extension AppModel {
         }
         isImportPresented = false
         flow.finish()
+        triggerAutoSyncToAppleMusicIfEnabled(
+            documentId: confirmation.document.id,
+            preferredTrackKey: confirmation.binding.trackKey
+        )
         let flowGeneration = flow.operationGeneration
         let trackKey = confirmation.binding.trackKey
         guard currentTrackKey == trackKey, let panel = lyricsPanel else { return }
@@ -149,8 +157,14 @@ extension AppModel {
         beginLyricsEditing(documentId: docId, enterTapSyncOnOpen: true)
     }
 
-    private func resumeAutoFetchIfCurrent(_ previous: AutoFetchModel?) {
-        if autoFetch === previous { previous?.resume() }
+    private func restoreAfterAbortedStorageSwitch(
+        previousAutoFetch: AutoFetchModel?,
+        previousStore: GRDBLyricsStore?
+    ) {
+        if autoFetch === previousAutoFetch { previousAutoFetch?.resume() }
+        if lyricsStore === previousStore, let previousStore {
+            configureAppleMusicLyricsSync(store: previousStore)
+        }
     }
 
     private func prepareLyricsStorageSwitch() -> Bool {
@@ -174,6 +188,7 @@ extension AppModel {
         isAIKeyPointsPresented = false
         aiKeyPointsModel?.invalidate()
         aiKeyPointsModel = nil
+        appleMusicLyricsSync.invalidate()
     }
 
     /// 切换歌词库保存位置。directory = nil 表示恢复默认目录。
@@ -211,15 +226,17 @@ extension AppModel {
             return
         }
         lyricsStudy?.dismissLinePopover(clearSelection: false)
+        appleMusicLyricsSync.invalidate()
         let previousAutoFetch = autoFetch
+        let previousStore = lyricsStore
         do {
             try await previousAutoFetch?.suspendAndWait()
         } catch {
-            previousAutoFetch?.resume()
+            restoreAfterAbortedStorageSwitch(previousAutoFetch: previousAutoFetch, previousStore: previousStore)
             storageSwitchMessage = "无法安全停止自动获取，已继续使用原位置：\(ErrorText.describe(error))"
             return
         }
-        defer { resumeAutoFetchIfCurrent(previousAutoFetch) }
+        defer { restoreAfterAbortedStorageSwitch(previousAutoFetch: previousAutoFetch, previousStore: previousStore) }
 
         let targetPath = targetDirectory.appendingPathComponent("lyrics.sqlite").path
         let targetHasDatabase = FileManager.default.fileExists(atPath: targetPath)

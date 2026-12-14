@@ -23,6 +23,8 @@ struct ContentView: View {
     @State var searchFocusRequest: UUID?
     @State var trackRevealRequest: MusicLibraryTrackReveal?
     @State var revealTask: Task<Void, Never>?
+    @State private var isBatchSyncSheetPresented = false
+    @State private var hasPendingOverwriteDialog = false
     @AppStorage("player.showLibraryLyrics") var showsLibraryLyrics = true
     var floatingLyricsWindow: FloatingLyricsWindowController?
     var menuRouter: MusicWindowMenuRouter?
@@ -60,6 +62,8 @@ struct ContentView: View {
         model.isImportPresented || model.isLyricsFetchPresented
             || model.isLyricsEditorPresented || model.isLibraryPresented
             || model.isAIStudyPreviewPresented || model.isAIKeyPointsPresented
+            || isBatchSyncSheetPresented || model.appleMusicLyricsSync.isBatchSheetPresented
+            || hasPendingOverwriteDialog || model.appleMusicLyricsSync.pendingOverwrite != nil
     }
 
     var body: some View {
@@ -133,6 +137,7 @@ struct ContentView: View {
         .sheet(isPresented: $model.isAIKeyPointsPresented, onDismiss: { model.finishAIKeyPoints() }, content: {
             if let keyPointsModel = model.aiKeyPointsModel { AIKeyPointsView(model: keyPointsModel) }
         })
+        .modifier(AppleMusicLyricsSyncOverlay(syncModel: model.appleMusicLyricsSync))
         .onAppear {
             configureMainWindowPresentation()
             if hasPresentedSheet { expandForSheet(true) }
@@ -143,6 +148,11 @@ struct ContentView: View {
         .onChange(of: model.isLyricsEditorPresented) { _, shown in expandForSheet(shown) }
         .onChange(of: model.isAIStudyPreviewPresented) { _, shown in expandForSheet(shown) }
         .onChange(of: model.isAIKeyPointsPresented) { _, shown in expandForSheet(shown) }
+        .onReceive(model.appleMusicLyricsSync.$isBatchSheetPresented) { shown in
+            if isBatchSyncSheetPresented != shown { isBatchSyncSheetPresented = shown }
+            expandForSheet(shown)
+        }
+        .onReceive(model.appleMusicLyricsSync.$pendingOverwrite) { hasPendingOverwriteDialog = ($0 != nil) }
         .onChange(of: presentation) { _, mode in
             preferences.set(mode.rawValue, forKey: "player.presentationMode")
             if mode != .browser { showsPlaybackList = false }
@@ -321,7 +331,10 @@ struct ContentView: View {
 
     private func navigationMenu(compact: Bool = false) -> some View {
         MusicLibraryNavigationMenu(
-            browser: model.musicLibraryBrowser, panel: model.lyricsPanel, compact: compact,
+            browser: model.musicLibraryBrowser,
+            syncModel: model.appleMusicLyricsSync,
+            panel: model.lyricsPanel,
+            compact: compact,
             canImport: model.canBeginImport, onSelect: openPage, onNowPlaying: showNowPlaying,
             onImport: { expandBeforeAction { model.beginImport() } },
             onEdit: { expandBeforeAction { model.beginLyricsEditing() } }

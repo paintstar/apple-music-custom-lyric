@@ -27,6 +27,7 @@ final class LyricsStudyModel: ObservableObject {
     let trackHintProvider: @MainActor () -> TrackHint
     var onVocabularyChanged: (@MainActor () -> Void)?
     var onDocumentNoteSaved: (@MainActor () -> Void)?
+    var onLineQuickEditSaved: (@MainActor (UUID) -> Void)?
 
     var activeLineSourceDocument: LyricDocument?
     var activeLineProviderConfiguration: AIConfiguration?
@@ -49,6 +50,7 @@ final class LyricsStudyModel: ObservableObject {
         trackHintProvider: @escaping @MainActor () -> TrackHint,
         onVocabularyChanged: (@MainActor () -> Void)? = nil,
         onDocumentNoteSaved: (@MainActor () -> Void)? = nil,
+        onLineQuickEditSaved: (@MainActor (UUID) -> Void)? = nil,
         localDictionary: any LocalDictionaryLookupProviding = LocalDictionaryService(),
         aiClient: (any AIStudyProviding)? = nil,
         settingsStore: AIServiceSettingsStore = AIServiceSettingsStore(),
@@ -59,6 +61,7 @@ final class LyricsStudyModel: ObservableObject {
         self.trackHintProvider = trackHintProvider
         self.onVocabularyChanged = onVocabularyChanged
         self.onDocumentNoteSaved = onDocumentNoteSaved
+        self.onLineQuickEditSaved = onLineQuickEditSaved
         self.settingsStore = settingsStore
 
         let resolvedCredentials: any AICredentialStoring = credentialStore
@@ -274,6 +277,7 @@ final class LyricsStudyModel: ObservableObject {
         activeLineProviderConfiguration = nil
         onVocabularyChanged = nil
         onDocumentNoteSaved = nil
+        onLineQuickEditSaved = nil
     }
 
     private func cancelWordRequests() {

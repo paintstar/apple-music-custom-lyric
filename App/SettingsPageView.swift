@@ -1,7 +1,7 @@
 import SwiftUI
 
 // 设置页：按分类标签快速定位播放与来源、歌词获取、AI 与学习、歌词显示和本地数据。
-// - 播放与来源：授权状态（含「打开自动化权限设置」出口）、退出清理及播放诊断；
+// - 播放与来源：授权状态（含「打开自动化权限设置」出口）、退出清理、Apple Music 自定义歌词同步偏好及播放诊断；
 // - 歌词获取：网易云音乐自动获取总开关、列表勾选、待确认队列与记录；
 // - AI 与学习：AI 服务商、钥匙串密钥、注音偏好与划词窗口尺寸；
 // - 歌词显示：「显示译文」「显示注音」与注音字号与主歌词和浮窗互通，非当前歌词模糊程度与主歌词和播放器互通，悬浮字号和字距与浮窗设置互通，减少动态效果跟随系统；
@@ -124,6 +124,7 @@ struct SettingsPageView: View {
         switch selectedCategory {
         case .playback:
             sourceSection
+            AppleMusicLyricsSyncSettingsCard()
             diagnosticsSection
         case .autoFetch:
             autoFetchSection

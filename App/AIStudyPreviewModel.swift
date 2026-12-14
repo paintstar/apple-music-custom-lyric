@@ -63,6 +63,7 @@ final class AIStudyPreviewModel: ObservableObject {
     private let settingsStore: AIServiceSettingsStore
     private let credentialStore: any AICredentialStoring
     private var onApplied: (() -> Void)?
+    private var onAppliedDocument: ((UUID) -> Void)?
     private var generation = 0
     private var currentTask: Task<Void, Never>?
     private var activeBatchTask: AIStudyBatchTaskKind?
@@ -83,7 +84,8 @@ final class AIStudyPreviewModel: ObservableObject {
         credentialStore: (any AICredentialStoring)? = nil,
         draftCache: AIStudyPreviewCache? = nil,
         initialTask: TaskOption = .pronunciation,
-        onApplied: (() -> Void)? = nil
+        onApplied: (() -> Void)? = nil,
+        onAppliedDocument: ((UUID) -> Void)? = nil
     ) {
         self.selectedTaskOption = initialTask
         self.document = document
@@ -98,6 +100,7 @@ final class AIStudyPreviewModel: ObservableObject {
         let resolvedClient: any AIStudyProviding = aiClient
             ?? (isMock ? MockPreviewAIStudyClient() : OpenAICompatibleClient())
         self.onApplied = onApplied
+        self.onAppliedDocument = onAppliedDocument
 
         let storedConfig = settingsStore.load()
         let preferredLanguage = storedConfig.preferredTargetLanguage.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -198,6 +201,7 @@ final class AIStudyPreviewModel: ObservableObject {
         currentTask = nil
         generationStartedAt = nil
         onApplied = nil
+        onAppliedDocument = nil
     }
 
     func applyPreview() {
@@ -215,6 +219,7 @@ final class AIStudyPreviewModel: ObservableObject {
         currentTask = Task { [weak self] in
             guard let self else { return }
             do {
+                var appliedDocumentId: UUID?
                 switch self.commitTarget {
                 case let .storedDocument(documentId, expectedRevision):
                     _ = try await self.workflowService.applyPreviewToStore(
@@ -224,14 +229,19 @@ final class AIStudyPreviewModel: ObservableObject {
                         modelName: modelName,
                         items: lines
                     )
+                    appliedDocumentId = documentId
                 case let .importDraft(onApply):
                     try await onApply(lines, taskKind, modelName)
                 case let .editorDraft(onApply):
                     try await onApply(lines, taskKind, modelName)
                 }
                 guard self.generation == expectedGeneration else { return }
+                let appliedDocumentCallback = self.onAppliedDocument
                 self.currentTask = nil
                 self.onApplied?()
+                if let appliedDocumentId {
+                    appliedDocumentCallback?(appliedDocumentId)
+                }
             } catch {
                 guard self.generation == expectedGeneration else { return }
                 self.currentTask = nil

@@ -36,7 +36,12 @@ struct LyricsPanelView: View {
 
     var body: some View {
         if let panel = model.lyricsPanel {
-            ObservedLyricsPanelView(panel: panel, headerTrailing: headerTrailing, showsInlineMenu: showsInlineMenu)
+            ObservedLyricsPanelView(
+                panel: panel,
+                syncModel: model.appleMusicLyricsSync,
+                headerTrailing: headerTrailing,
+                showsInlineMenu: showsInlineMenu
+            )
         } else {
             VStack(alignment: .leading, spacing: 16) {
                 if let headerTrailing {
@@ -57,6 +62,7 @@ struct LyricsPanelView: View {
 private struct ObservedLyricsPanelView: View {
     @EnvironmentObject private var model: AppModel
     @ObservedObject var panel: LyricsPanelModel
+    @ObservedObject var syncModel: AppleMusicLyricsSyncModel
     var headerTrailing: AnyView?
     var showsInlineMenu: Bool
     @Environment(\.scenePhase) private var scenePhase
@@ -180,12 +186,30 @@ private struct ObservedLyricsPanelView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             if showsInlineMenu {
-                HStack {
-                    Button("编辑歌词") {
-                        model.beginLyricsEditing()
+                let canEdit = model.canBeginLyricsEditing
+                let canSync = model.canSyncCurrentLyricsToAppleMusic
+                let canUnlink = LyricsUnlinkRequest(model: model) != nil
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        Button("编辑歌词") {
+                            model.beginLyricsEditing()
+                        }
+                        .controlSize(.small)
+                        .disabled(!canEdit)
+                        .help(canEdit ? "打开歌词编辑器修改正文、译文或时间轴" : "当前无法编辑歌词")
+                        Button("解除关联") {
+                            unlinkRequest = LyricsUnlinkRequest(model: model)
+                        }
+                        .controlSize(.small)
+                        .disabled(!canUnlink)
+                        .help(canUnlink ? "解除当前曲目与这份本地歌词的关联" : "当前曲目切换或存储变更中，暂不可解除关联")
                     }
-                    .disabled(!model.canBeginLyricsEditing)
-                    unlinkButton
+                    Button(syncModel.isSyncingSingle ? "正在写入「音乐」…" : "写入「音乐」自定义歌词") {
+                        model.syncCurrentLyricsToAppleMusic()
+                    }
+                    .controlSize(.small)
+                    .disabled(!canSync)
+                    .help(untimedSyncHelp(canSync: canSync))
                 }
             }
         }
@@ -306,6 +330,8 @@ private struct ObservedLyricsPanelView: View {
             onToggleCurrentLineLoop: { model.toggleCurrentLineLoop() },
             onAIStudy: { model.beginAIStudyPreview() },
             onAIKeyPoints: { model.beginAIKeyPoints() },
+            canSyncToAppleMusic: model.canSyncCurrentLyricsToAppleMusic,
+            onSyncToAppleMusic: { model.syncCurrentLyricsToAppleMusic() },
             onUnlink: { unlinkRequest = LyricsUnlinkRequest(model: model) },
             onEdit: { model.beginLyricsEditing() }
         )
@@ -321,10 +347,17 @@ private struct ObservedLyricsPanelView: View {
     }
 
 
-    private var unlinkButton: some View {
-        Button("解除关联") {
-            unlinkRequest = LyricsUnlinkRequest(model: model)
+    private func untimedSyncHelp(canSync: Bool) -> String {
+        if syncModel.isBatchRunning {
+            return "批量同步进行中，请稍候"
         }
+        if syncModel.isSyncingSingle {
+            return "正在写入「音乐」自定义歌词，请稍候"
+        }
+        if canSync {
+            return "将当前歌词以纯文本写入「音乐」自定义歌词"
+        }
+        return "当前曲目缺少本机「音乐」曲目标识、正在切歌或「音乐」连接未就绪"
     }
 
     /// 静态行文本（默认预览前 8 行；过渡视图传 `.max` 展示全部行）。

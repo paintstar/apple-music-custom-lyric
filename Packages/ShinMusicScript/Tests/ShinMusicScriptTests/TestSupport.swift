@@ -287,3 +287,50 @@ final class NotificationCounter: @unchecked Sendable {
         lock.unlock()
     }
 }
+
+struct LyricsWriteCall: Equatable, Sendable {
+    var persistentID: String
+    var lyricsText: String
+    var overwriteExisting: Bool
+}
+
+final class LyricsWriteReaderFixture: MusicLibraryScriptReading, @unchecked Sendable {
+    private let lock = NSLock()
+    private var calls: [LyricsWriteCall] = []
+    private var nextFailure: MusicScriptFailure?
+
+    var recordedCalls: [LyricsWriteCall] { lock.withLock { calls } }
+
+    func setNextFailure(_ failure: MusicScriptFailure?) {
+        lock.withLock { nextFailure = failure }
+    }
+
+    func readPlaylists(cancellation: MusicLibraryCancellation) throws -> [MusicLibraryPlaylist] {
+        MockMusicLibrary.playlists
+    }
+
+    func readTracks(in source: MusicLibrarySource, cancellation: MusicLibraryCancellation) throws -> [MusicLibraryTrack] {
+        MockMusicLibrary.tracks
+    }
+
+    func writeCustomLyrics(
+        _ lyricsText: String,
+        persistentID: String,
+        overwriteExisting: Bool,
+        cancellation: MusicLibraryCancellation
+    ) throws -> MusicLyricsWriteOutcome {
+        try cancellation.check()
+        let failure = lock.withLock { () -> MusicScriptFailure? in
+            let current = nextFailure
+            nextFailure = nil
+            calls.append(LyricsWriteCall(
+                persistentID: persistentID,
+                lyricsText: lyricsText,
+                overwriteExisting: overwriteExisting
+            ))
+            return current
+        }
+        if let failure { throw failure }
+        return MusicLyricsWriteOutcome(persistentID: persistentID, status: .written(cloudStatus: .uploaded))
+    }
+}

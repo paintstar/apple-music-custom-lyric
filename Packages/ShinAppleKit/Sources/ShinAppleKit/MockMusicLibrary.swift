@@ -1,5 +1,19 @@
 import Foundation
 
+struct MockLyricsRejection: Sendable {
+    var cloudStatus: MusicTrackCloudStatus
+    var detail: String
+}
+
+struct MockLibraryState: Sendable {
+    var favorites: [String: Bool] = [:]
+    var playbackContext: [MusicLibraryTrack] = []
+    var importedTracks: [MusicLibraryTrack] = []
+    var customLyricsByPersistentID: [String: String] = [:]
+    var cloudStatusByPersistentID: [String: MusicTrackCloudStatus] = [:]
+    var lyricsRejectionsByPersistentID: [String: MockLyricsRejection] = [:]
+}
+
 /// 原创虚构资料库，仅供 Mock 模式；不读取用户歌曲或任何网络服务。
 public enum MockMusicLibrary {
     /// 原创 Mock 歌单的固定协议身份，与真实 Music 资料库无关。
@@ -42,7 +56,7 @@ extension MockPlaybackController: MusicLibraryBrowsing {
 
     public func loadPlaylists() async throws -> [MusicLibraryPlaylist] {
         try Task.checkCancellation()
-        let context = mockPlaybackContext.withLock { $0 }
+        let context = mockLibraryState.withLock { $0.playbackContext }
         return MockMusicLibrary.playlists + (context.isEmpty ? [] : [
             MusicLibraryPlaylist(id: MockMusicLibrary.playbackContextID, name: "ShinApple · 当前播放")
         ])
@@ -56,7 +70,7 @@ extension MockPlaybackController: MusicLibraryBrowsing {
     public func loadTracks(in source: MusicLibrarySource, offset: Int, limit: Int) async throws -> MusicLibraryTrackPage {
         try Task.checkCancellation()
         guard offset >= 0, (1...500).contains(limit) else { throw MusicLibraryError.invalidRequest }
-        let overrides = mockLibraryFavorites.withLock { $0 }
+        let overrides = mockLibraryState.withLock { $0.favorites }
         let tracks = try libraryTracks(in: source).map { track in
             var copy = track
             copy.isFavorite = overrides[track.trackRef] ?? track.isFavorite
@@ -91,7 +105,7 @@ extension MockPlaybackController: MusicLibraryBrowsing {
             guard let track = lookup[ref] else { throw MusicLibraryError.sourceUnavailable }
             return track
         }
-        mockPlaybackContext.withLock { $0 = tracks }
+        mockLibraryState.withLock { $0.playbackContext = tracks }
         try await playTrack(trackRef, in: .playlist(id: MockMusicLibrary.playbackContextID))
         if let shuffleEnabled { _ = try await setShuffleEnabled(shuffleEnabled) }
     }
@@ -111,16 +125,15 @@ extension MockPlaybackController: MusicLibraryBrowsing {
     }
 
     private func libraryTracks(in source: MusicLibrarySource) throws -> [MusicLibraryTrack] {
-        let imported = mockImportedTracks.withLock { $0 }
         if source == .playlist(id: "B000000000000005") {
-            let overrides = mockLibraryFavorites.withLock { $0 }
+            let (imported, overrides) = mockLibraryState.withLock { ($0.importedTracks, $0.favorites) }
             return (MockMusicLibrary.tracks + imported).filter { (overrides[$0.trackRef] ?? $0.isFavorite) == true }
         }
         if source == .playlist(id: MockMusicLibrary.playbackContextID) {
-            return mockPlaybackContext.withLock { $0 }
+            return mockLibraryState.withLock { $0.playbackContext }
         }
         if source == .library {
-            return MockMusicLibrary.tracks + imported
+            return MockMusicLibrary.tracks + mockLibraryState.withLock { $0.importedTracks }
         }
         return try MockMusicLibrary.tracks(in: source)
     }
@@ -142,7 +155,7 @@ extension MockPlaybackController: MusicLibraryBrowsing {
         guard try libraryTracks(in: source).contains(where: { $0.trackRef == trackRef }) else {
             throw MusicLibraryError.sourceUnavailable
         }
-        mockLibraryFavorites.withLock { $0[trackRef] = value }
+        mockLibraryState.withLock { $0.favorites[trackRef] = value }
         return value
     }
 
@@ -156,8 +169,8 @@ extension MockPlaybackController: MusicLibraryBrowsing {
         let rawTitle = standardizedURL.deletingPathExtension().lastPathComponent
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let title = rawTitle.isEmpty ? "导入曲目" : rawTitle
-        let track = mockImportedTracks.withLock { imported -> MusicLibraryTrack in
-            let nextIndex = imported.count + 1
+        let track = mockLibraryState.withLock { state -> MusicLibraryTrack in
+            let nextIndex = state.importedTracks.count + 1
             let persistentID = nextIndex <= 0xFFF
                 ? String(format: "A000000000001%03X", nextIndex)
                 : String(format: "A0000001%08X", nextIndex)
@@ -168,9 +181,128 @@ extension MockPlaybackController: MusicLibraryBrowsing {
                 isFavorite: false,
                 dateAdded: Date()
             )
-            imported.append(item)
+            state.importedTracks.append(item)
             return item
         }
         return MusicLibraryImportedTrack(track: track, resolvedFileURL: standardizedURL)
+    }
+
+    /// 供测试预设已有自定义歌词或读取写入结果（按大写 persistent ID 索引）。
+    public var mockCustomLyricsByPersistentID: [String: String] {
+        get { mockLibraryState.withLock { $0.customLyricsByPersistentID } }
+        set {
+            mockLibraryState.withLock { state in
+                let previous = state.customLyricsByPersistentID
+                var normalized: [String: String] = [:]
+                normalized.reserveCapacity(newValue.count)
+                for (key, value) in newValue where key == key.uppercased() {
+                    normalized[key] = value
+                }
+                for (key, value) in newValue where key != key.uppercased() {
+                    let upper = key.uppercased()
+                    if normalized[upper] == nil || normalized[upper] == previous[upper] {
+                        normalized[upper] = value
+                    }
+                }
+                state.customLyricsByPersistentID = normalized
+            }
+        }
+    }
+
+    /// 测试配置钩子：为指定曲目模拟「音乐」拒绝写入自定义歌词（如订阅曲目）。
+    public func setMockLyricsWriteRejection(
+        forPersistentID persistentID: String,
+        cloudStatus: MusicTrackCloudStatus = .subscription,
+        detail: String = "「音乐」未保留写入的自定义歌词（该曲目可能受 Apple Music 订阅/曲库歌词策略限制）"
+    ) {
+        let normalizedID = persistentID.uppercased()
+        mockLibraryState.withLock { state in
+            state.lyricsRejectionsByPersistentID[normalizedID] = MockLyricsRejection(
+                cloudStatus: cloudStatus,
+                detail: detail
+            )
+        }
+    }
+
+    /// 清除指定曲目的拒绝写入模拟配置。
+    public func clearMockLyricsWriteRejection(forPersistentID persistentID: String) {
+        let normalizedID = persistentID.uppercased()
+        mockLibraryState.withLock { state in
+            _ = state.lyricsRejectionsByPersistentID.removeValue(forKey: normalizedID)
+        }
+    }
+
+    /// 测试配置钩子：自定义指定曲目的模拟 iCloud 状态（默认 `.uploaded`）。
+    public func setMockCloudStatus(_ cloudStatus: MusicTrackCloudStatus, forPersistentID persistentID: String) {
+        let normalizedID = persistentID.uppercased()
+        mockLibraryState.withLock { state in
+            state.cloudStatusByPersistentID[normalizedID] = cloudStatus
+        }
+    }
+
+    public func writeCustomLyrics(
+        _ lyricsText: String,
+        for trackRef: String,
+        overwriteExisting: Bool
+    ) async throws -> MusicLyricsWriteOutcome {
+        try Task.checkCancellation()
+        guard let persistentID = SongBinding.parsePersistentID(from: trackRef),
+              lyricsText.utf8.count <= Self.maxMockLyricsUTF8Bytes,
+              !lyricsText.unicodeScalars.contains(where: { $0.value == 0 }),
+              !Self.normalizeMockLyrics(lyricsText).isEmpty else {
+            throw MusicLibraryError.invalidRequest
+        }
+        let normalizedID = persistentID.uppercased()
+        return mockLibraryState.withLock { state -> MusicLyricsWriteOutcome in
+            let allTracks = MockMusicLibrary.tracks + state.importedTracks
+            guard allTracks.contains(where: { $0.persistentID.uppercased() == normalizedID }) else {
+                return MusicLyricsWriteOutcome(persistentID: persistentID, status: .trackNotInLibrary)
+            }
+            let rejection = state.lyricsRejectionsByPersistentID[normalizedID]
+            let cloudStatus = rejection?.cloudStatus ?? state.cloudStatusByPersistentID[normalizedID] ?? .uploaded
+            let existing = state.customLyricsByPersistentID[normalizedID] ?? ""
+            let normalizedExisting = Self.normalizeMockLyrics(existing)
+            if !overwriteExisting, !normalizedExisting.isEmpty {
+                if normalizedExisting == Self.normalizeMockLyrics(lyricsText) {
+                    return MusicLyricsWriteOutcome(
+                        persistentID: persistentID,
+                        status: .alreadyUpToDate(cloudStatus: cloudStatus)
+                    )
+                }
+                return MusicLyricsWriteOutcome(
+                    persistentID: persistentID,
+                    status: .skippedExistingLyrics(
+                        existingPreview: Self.previewMockLyrics(existing),
+                        cloudStatus: cloudStatus
+                    )
+                )
+            }
+            if let rejection {
+                return MusicLyricsWriteOutcome(
+                    persistentID: persistentID,
+                    status: .rejectedByMusic(cloudStatus: rejection.cloudStatus, detail: rejection.detail)
+                )
+            }
+            state.customLyricsByPersistentID[normalizedID] = lyricsText
+            return MusicLyricsWriteOutcome(
+                persistentID: persistentID,
+                status: .written(cloudStatus: cloudStatus)
+            )
+        }
+    }
+
+    private static let maxMockLyricsUTF8Bytes = 256 * 1_024
+
+    private static func normalizeMockLyrics(_ text: String) -> String {
+        text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func previewMockLyrics(_ text: String, maxLength: Int = 120) -> String {
+        let normalized = normalizeMockLyrics(text)
+        guard normalized.count > maxLength else { return normalized }
+        return String(normalized.prefix(maxLength)) + "…"
     }
 }

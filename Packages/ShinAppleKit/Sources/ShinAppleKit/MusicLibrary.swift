@@ -100,6 +100,12 @@ public protocol MusicLibraryBrowsing: AnyObject, Sendable {
     func setFavorite(_ trackRef: String, value: Bool, in source: MusicLibrarySource) async throws -> Bool
     /// 将本地音频文件导入用户「音乐」资料库并返回入库曲目及落盘路径。
     func importAudioFile(at fileURL: URL) async throws -> MusicLibraryImportedTrack
+    /// 向「音乐」资料库指定曲目写入自定义纯文本歌词，并在写后回读校验。
+    func writeCustomLyrics(
+        _ lyricsText: String,
+        for trackRef: String,
+        overwriteExisting: Bool
+    ) async throws -> MusicLyricsWriteOutcome
 }
 
 public extension MusicLibraryBrowsing {
@@ -116,6 +122,13 @@ public extension MusicLibraryBrowsing {
         try await setFavorite(trackRef, value: value)
     }
     func importAudioFile(at fileURL: URL) async throws -> MusicLibraryImportedTrack {
+        throw MusicLibraryError.unsupported
+    }
+    func writeCustomLyrics(
+        _ lyricsText: String,
+        for trackRef: String,
+        overwriteExisting: Bool
+    ) async throws -> MusicLyricsWriteOutcome {
         throw MusicLibraryError.unsupported
     }
 }

@@ -12,6 +12,12 @@ protocol MusicLibraryScriptReading: Sendable {
     func setFavorite(persistentID: String, value: Bool, in source: MusicLibrarySource,
                      cancellation: MusicLibraryCancellation) throws -> Bool
     func importAudioFile(posixPath: String, cancellation: MusicLibraryCancellation) throws -> MusicLibraryImportedTrack
+    func writeCustomLyrics(
+        _ lyricsText: String,
+        persistentID: String,
+        overwriteExisting: Bool,
+        cancellation: MusicLibraryCancellation
+    ) throws -> MusicLyricsWriteOutcome
 }
 
 extension MusicLibraryScriptReading {
@@ -28,6 +34,14 @@ extension MusicLibraryScriptReading {
         try setFavorite(persistentID: persistentID, value: value, cancellation: cancellation)
     }
     func importAudioFile(posixPath: String, cancellation: MusicLibraryCancellation) throws -> MusicLibraryImportedTrack {
+        throw MusicLibraryError.unsupported
+    }
+    func writeCustomLyrics(
+        _ lyricsText: String,
+        persistentID: String,
+        overwriteExisting: Bool,
+        cancellation: MusicLibraryCancellation
+    ) throws -> MusicLyricsWriteOutcome {
         throw MusicLibraryError.unsupported
     }
 }
@@ -90,6 +104,20 @@ struct AppleScriptMusicLibraryReader: MusicLibraryScriptReading {
         let result = try MusicLibraryScriptExecution.execute(script, cancellation: cancellation)
         try cancellation.check()
         return try MusicLibraryDescriptorParser.importedTrack(result, fallbackFilePath: posixPath)
+    }
+
+    func writeCustomLyrics(
+        _ lyricsText: String,
+        persistentID: String,
+        overwriteExisting: Bool,
+        cancellation: MusicLibraryCancellation
+    ) throws -> MusicLyricsWriteOutcome {
+        try MusicLyricsWriteScript.execute(
+            lyricsText: lyricsText,
+            persistentID: persistentID,
+            overwriteExisting: overwriteExisting,
+            cancellation: cancellation
+        )
     }
 
     func readTracks(in source: MusicLibrarySource, cancellation: MusicLibraryCancellation) throws -> [MusicLibraryTrack] {

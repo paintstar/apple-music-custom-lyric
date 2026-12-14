@@ -104,6 +104,7 @@ final class AppModel: ObservableObject {
     @Published var isAIKeyPointsPresented = false { didSet { updateLyricsScrollSuspension() } }
     @Published var aiKeyPointsModel: AIKeyPointsModel?
     @Published var lyricsStudy: LyricsStudyModel?
+    let appleMusicLyricsSync = AppleMusicLyricsSyncModel()
     /// 上一次由播放快照触发歌词查询的曲目键与 epoch。
     private var lastLyricsTrackKey: String?
     private var lastLyricsEpoch: Int?
@@ -466,6 +467,7 @@ extension AppModel {
         aiKeyPointsModel?.invalidate()
         aiKeyPointsModel = nil
         lyricsStudy?.invalidate()
+        appleMusicLyricsSync.invalidate()
         lyricsPanel?.setAutoScrollSuspended(true)
         artworkStore.handleTrackChange(PlaybackSnapshot(), controller: controller)
         musicLibraryBrowser.cancelForTermination()

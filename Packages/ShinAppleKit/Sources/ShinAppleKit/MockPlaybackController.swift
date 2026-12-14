@@ -75,9 +75,7 @@ public final class MockPlaybackController: PlaybackController, @unchecked Sendab
     /// 契约 setQueue（只有身份、无时长）装载曲目时使用的默认时长；nil 表示未知。
     private let defaultDurationMs: Int64?
     private let state = OSAllocatedUnfairLock(initialState: State())
-    let mockLibraryFavorites = OSAllocatedUnfairLock(initialState: [String: Bool]())
-    let mockPlaybackContext = OSAllocatedUnfairLock(initialState: [MusicLibraryTrack]())
-    let mockImportedTracks = OSAllocatedUnfairLock(initialState: [MusicLibraryTrack]())
+    let mockLibraryState = OSAllocatedUnfairLock(initialState: MockLibraryState())
     let mockPlaybackOptions = MockPlaybackOptionsController()
 
     public init(
@@ -432,7 +430,7 @@ extension MockPlaybackController {
         trackKey: String, positionMs: Int64?, expected: PlaybackSnapshot?
     ) throws -> VocabularyPlaybackResult {
         try Task.checkCancellation()
-        let libraryTracks = MockMusicLibrary.tracks + mockImportedTracks.withLock { $0 }
+        let libraryTracks = MockMusicLibrary.tracks + mockLibraryState.withLock { $0.importedTracks }
         let (result, outcome) = try state.withLock { s -> (VocabularyPlaybackResult, MutationOutcome?) in
             guard !s.disposed else { throw CancellationError() }
             try Task.checkCancellation()

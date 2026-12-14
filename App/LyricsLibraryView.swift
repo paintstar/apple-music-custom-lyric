@@ -137,6 +137,13 @@ struct LyricsLibraryView: View {
             Text("本地歌词库")
                 .font(.title3.weight(.semibold))
             Spacer()
+            LibraryBatchSyncButton(
+                syncModel: model.appleMusicLyricsSync,
+                canBatchSync: model.canBatchSyncLyricsToAppleMusic,
+                hasEligibleItems: LyricsLibrarySyncEligibility.hasAnyEligibleItem(in: library.items),
+                isDeletingResources: library.isDeletingResources,
+                onTap: { model.openBatchAppleMusicLyricsSync() }
+            )
             Button {
                 Task { await library.refresh() }
             } label: {
@@ -189,14 +196,19 @@ struct LyricsLibraryView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
             } else {
                 List(library.items, id: \.documentId) { item in
+                    let hasSyncableTrack = LyricsLibrarySyncEligibility.hasValidScriptBinding(item)
                     LibraryItemRow(
                         item: item,
+                        syncModel: model.appleMusicLyricsSync,
                         canReassociate: model.currentTrackKey != nil,
+                        canBatchSync: model.canBatchSyncLyricsToAppleMusic,
+                        hasSyncableTrack: hasSyncableTrack,
                         onEdit: {
                             model.beginLyricsEditing(documentId: item.documentId)
                             dismiss()
                         },
                         onExportLRC: { Task { await library.beginLRCExport(item) } },
+                        onSyncToAppleMusic: { model.syncDocumentToAppleMusic(documentId: item.documentId) },
                         onReassociate: { reassociateTarget = item },
                         onDelete: { Task { deletionTarget = await library.requestDeletion(item) } }
                     )
@@ -291,9 +303,13 @@ struct LyricsLibraryView: View {
 
 private struct LibraryItemRow: View {
     let item: LyricsLibraryOverviewItem
+    let syncModel: AppleMusicLyricsSyncModel
     let canReassociate: Bool
+    let canBatchSync: Bool
+    let hasSyncableTrack: Bool
     let onEdit: () -> Void
     let onExportLRC: () -> Void
+    let onSyncToAppleMusic: () -> Void
     let onReassociate: () -> Void
     let onDelete: () -> Void
 
@@ -319,6 +335,14 @@ private struct LibraryItemRow: View {
             HStack(spacing: 10) {
                 Button("编辑", action: onEdit)
                 Button("导出 LRC", action: onExportLRC)
+                LibraryRowAppleMusicSyncButton(
+                    syncModel: syncModel,
+                    documentId: item.documentId,
+                    canBatchSync: canBatchSync,
+                    hasLyricsContent: item.lineCount > 0,
+                    hasValidScriptBinding: hasSyncableTrack,
+                    onTap: onSyncToAppleMusic
+                )
                 Button("重新关联当前歌曲", action: onReassociate)
                     .disabled(!canReassociate)
                     .help(canReassociate

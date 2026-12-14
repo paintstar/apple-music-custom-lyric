@@ -97,6 +97,7 @@ extension LyricsStudyModel {
                     self.lineEditPopover = current
                 case .saved:
                     self.onDocumentNoteSaved?()
+                    self.onLineQuickEditSaved?(snapshot.documentId)
                     if self.lineEditPopover?.id == targetPopoverId {
                         self.dismissLineQuickEdit(clearSelection: true)
                     }

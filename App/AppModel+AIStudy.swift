@@ -23,6 +23,9 @@ extension AppModel {
             },
             onDocumentNoteSaved: { [weak self] in
                 self?.refreshLyricsPanel()
+            },
+            onLineQuickEditSaved: { [weak self] documentId in
+                self?.triggerAutoSyncToAppleMusicIfEnabled(documentId: documentId)
             }
         )
     }
@@ -58,6 +61,9 @@ extension AppModel {
                 guard let self else { return }
                 self.isAIStudyPreviewPresented = false
                 self.refreshLyricsPanel()
+            },
+            onAppliedDocument: { [weak self] documentId in
+                self?.triggerAutoSyncToAppleMusicIfEnabled(documentId: documentId)
             }
         )
         aiStudyPreviewModel = previewModel

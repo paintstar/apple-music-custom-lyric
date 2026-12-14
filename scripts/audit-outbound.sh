@@ -280,7 +280,7 @@ fi
 echo "== 3) Music Apple Events 仅由 ShinMusicScript 发送 =="
 SCRIPT_PRIMITIVES=(
   -e '(^|[^[:alnum:]_])(NSAppleScript|NSUserAppleScriptTask|NSAppleEventDescriptor|NSAppleEventManager|SBApplication|SBObject|AESend|AESendMessage|AECreateAppleEvent|AECreateDesc|OSAExecute)([^[:alnum:]_]|$)'
-  -e 'import[[:space:]]+ScriptingBridge|executeAndReturnError|sendEventWithClass'
+  -e 'import[[:space:]]+ScriptingBridge|executeAndReturnError|executeAppleEvent|sendEventWithClass'
   -e 'tell[[:space:]]+(application|app)[[:space:]]|com\.apple\.Music|/usr/bin/osascript'
 )
 FOUND=0
@@ -300,7 +300,7 @@ fi
 # 列出实际执行入口以便复核播放边界。
 echo "  ShinMusicScript 执行入口："
 while IFS= read -r file; do
-  grep -nE '(NSAppleScript|SBApplication)[[:space:]]*\(|executeAndReturnError' "$file" \
+  grep -nE '(NSAppleScript|SBApplication)[[:space:]]*\(|executeAndReturnError|executeAppleEvent' "$file" \
     | grep -vE '^[0-9]+:[[:space:]]*//' \
     | while IFS= read -r hit; do echo "    $file:$hit"; done || true
 done < <(find Packages/ShinMusicScript/Sources -type f -name '*.swift' | LC_ALL=C sort)

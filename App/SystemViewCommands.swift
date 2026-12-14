@@ -173,6 +173,7 @@ private struct SystemViewMenuContent: View {
 struct MusicLibraryNavigationMenu: View {
     @EnvironmentObject private var model: AppModel
     @ObservedObject var browser: MusicLibraryBrowserModel
+    @ObservedObject var syncModel: AppleMusicLyricsSyncModel
     var panel: LyricsPanelModel?
     var compact = false
     let canImport: Bool
@@ -190,22 +191,18 @@ struct MusicLibraryNavigationMenu: View {
     var body: some View {
         Group {
             if let panel {
-                SyncLyricsMenu(
+                ObservedNavigationSyncMenu(
                     panel: panel,
+                    syncModel: syncModel,
                     showTranslations: $showTranslations,
                     showPronunciations: $showPronunciations,
                     isClozeMode: $isClozeMode,
                     inactiveBlurRadius: $inactiveBlurRadius,
-                    onToggleCurrentLineLoop: { model.toggleCurrentLineLoop() },
-                    onAIStudy: { model.beginAIStudyPreview() },
-                    onAIKeyPoints: { model.beginAIKeyPoints() },
                     onUnlink: requestUnlink,
                     onEdit: onEdit,
                     leadingItems: navigationItems,
                     trailingItems: settingsItems,
-                    compact: compact,
-                    accessibilityLabel: "播放器菜单",
-                    help: "资料库、歌词选项、学习与设置"
+                    compact: compact
                 )
             } else {
                 PlaybackMenu(items: navigationItems + LyricsMenuActions.items(
@@ -217,6 +214,8 @@ struct MusicLibraryNavigationMenu: View {
                     onToggleCurrentLineLoop: { model.toggleCurrentLineLoop() },
                     onAIStudy: { model.beginAIStudyPreview() },
                     onAIKeyPoints: { model.beginAIKeyPoints() },
+                    canSyncToAppleMusic: model.canSyncCurrentLyricsToAppleMusic,
+                    onSyncToAppleMusic: { model.syncCurrentLyricsToAppleMusic() },
                     onUnlink: requestUnlink,
                     onEdit: onEdit
                 ) + settingsItems, iconSize: compact ? 14 : PlaybackControlSizing.iconSize,
@@ -260,6 +259,44 @@ struct MusicLibraryNavigationMenu: View {
 
     private var settingsItems: [PlaybackMenu.Item] {
         [.separator, .init(title: "设置", symbol: "gearshape", action: { onSelect(.settings) })]
+    }
+}
+
+/// 同时观察面板加载态与 Apple Music 同步忙态，确保暂停时加载完成或开始/结束同步后顶栏菜单禁用态立即更新。
+private struct ObservedNavigationSyncMenu: View {
+    @EnvironmentObject private var model: AppModel
+    @ObservedObject var panel: LyricsPanelModel
+    @ObservedObject var syncModel: AppleMusicLyricsSyncModel
+    @Binding var showTranslations: Bool
+    @Binding var showPronunciations: Bool
+    @Binding var isClozeMode: Bool
+    @Binding var inactiveBlurRadius: Double
+    let onUnlink: () -> Void
+    let onEdit: () -> Void
+    let leadingItems: [PlaybackMenu.Item]
+    let trailingItems: [PlaybackMenu.Item]
+    let compact: Bool
+
+    var body: some View {
+        SyncLyricsMenu(
+            panel: panel,
+            showTranslations: $showTranslations,
+            showPronunciations: $showPronunciations,
+            isClozeMode: $isClozeMode,
+            inactiveBlurRadius: $inactiveBlurRadius,
+            onToggleCurrentLineLoop: { model.toggleCurrentLineLoop() },
+            onAIStudy: { model.beginAIStudyPreview() },
+            onAIKeyPoints: { model.beginAIKeyPoints() },
+            canSyncToAppleMusic: model.canSyncCurrentLyricsToAppleMusic,
+            onSyncToAppleMusic: { model.syncCurrentLyricsToAppleMusic() },
+            onUnlink: onUnlink,
+            onEdit: onEdit,
+            leadingItems: leadingItems,
+            trailingItems: trailingItems,
+            compact: compact,
+            accessibilityLabel: "播放器菜单",
+            help: "资料库、歌词选项、学习与设置"
+        )
     }
 }
 

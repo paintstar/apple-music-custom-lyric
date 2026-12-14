@@ -15,7 +15,7 @@ ShinApple 是 macOS 歌曲语言学习播放器。官方「音乐」App 负责�
 ## 播放与网络
 
 - 播放自动化只使用 Music.app 公开脚本词典与 Apple 官方支持的 AppleScript、NSAppleScript、osascript 或 Scripting Bridge。禁止私有 MediaRemote 等未公开播放 API，禁止读取、录制、下载或分发受保护音频。
-- `Packages/ShinMusicScript` 是唯一允许发送 Music Apple Events 的模块。UI 与服务层通过项目协议使用播放能力；固定脚本和受验证参数，不把歌词、歌名等用户文本拼接为可执行代码。
+- `Packages/ShinMusicScript` 是唯一允许发送 Music Apple Events 的模块。UI 与服务层通过项目协议使用播放能力；固定脚本和受验证参数，不把歌词、歌名等用户文本拼接为可执行代码。除播放控制、曲库读取与音频入库外，亦支持经静态参数化 AppleScript Handler（`NSAppleEventDescriptor`）按用户显式触发或可选开关将本机纯文本歌词写入 Music.app 公开 `track.lyrics` 字段（写前检查已有自定义歌词防静默覆盖、写后回读校验，绝不抓取或存储 Apple 官方歌词）。
 - `Packages/ShinLyricsProvider` 是唯一允许访问在线歌词 HTTP 端点的歌词获取模块，端点 host 集中定义，限于 `music.163.com`、`interface3.music.163.com` 和 `lrclib.net`。只查询歌曲信息、歌词与翻译，匿名访问，不读存登录凭据，不绕过受限内容（LRCLIB 禁用 Cookie）。
 - `Packages/ShinAIProvider` 是唯一允许向用户配置的 OpenAI 兼容 HTTPS 或本机回环 HTTP 端点发起学习文本请求及 DeepSeek 网页搜索（`/v1/tools/search`、`/v1/tools/fetch`）的模块（仅 `OpenAICompatibleClient.swift` 允许持有与调用 `URLSession`）。API Key 仅存于 macOS 钥匙串（`com.shinapple.ai-credentials`），不进入本地库、日志、UserDefaults 或导出备份；提示词仅传递必要的歌词文本、译文与曲目名称，网页搜索仅传用户输入的歌名与歌手、须由用户显式触发并经两步选源与导入预览确认后落库（不编造时间戳），不读传音乐库清单或 Cookie。
 - `Packages/ShinAppServices/Sources/ShinAppServices/AudioLinkImportService.swift` 是唯一允许使用 `Foundation.Process` 的文件，仅用于通过参数数组（禁止 shell 拼接）调用本机安装的 `yt-dlp` 与 `ffmpeg` 完成链接音频下载、可选人工 CC 字幕提取（转 LRC，不抓自动机翻字幕，失败不阻断音频导入）、元数据写入及本地导入「音乐」资料库的前置准备；入库仍经 `Packages/ShinMusicScript` 的公开 Apple Events 完成。
@@ -35,6 +35,7 @@ ShinApple 是 macOS 歌曲语言学习播放器。官方「音乐」App 负责�
 - 异步结果必须检查生命周期和请求顺序（epoch、seq 或等价机制）。切歌、取消导入或切换文档后，旧结果不得覆盖新状态；定时器、监听与动画可取消、可清理。
 - 离线本机词典（`CoreServices.DictionaryServices` + `NaturalLanguage`）默认零网络响应划词查询；AI 学习功能（逐行注音、整句解析、生词语境解析、全曲重点词汇提炼）均遵守人工成果优先原则，必须由用户主动触发、预览或确认后写入并校验 `expectedRevision` 与稳定 `lineId`，不随切歌调用或静默覆盖人工成果。文本注音仅基于歌词文字生成，不代表歌手实际演唱唱法，不读取音频推断唱法。
 - 生词本（`vocabularyEntry` / `vocabularyOccurrence`）、单句/AB 选段复读与盲听生词挖空（Cloze）复用权威播放快照与临时绘制属性；AB 复读按当前曲目键、`trackEpoch` 与文档 ID 评估回跳，不独立计时。
+- 同步至 Apple Music 自定义歌词默认关闭自动同步，采用纯文本去时间轴输出，不静默覆盖 Music.app 已有自定义歌词（同步偏好仅存于本机 `UserDefaults`，不写入本地库与备份）。
 
 ## 验证与隐私
 

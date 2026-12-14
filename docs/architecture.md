@@ -10,8 +10,8 @@ ShinApple 使用 SwiftUI 构建界面，局部使用 AppKit 管理窗口和歌�
 | `ShinAppleKit` | 领域模型（歌词与生词模型）、播放和存储协议、LRC 解析、Mock |
 | `ShinLyricsEngine` | 纯时间轴查询、歌词分组、偏移换算与单句/AB 播放区间计算 |
 | `ShinAppleData` | GRDB/SQLite 存储（含生词本和 AI 结果缓存）、事务、迁移、备份校验与恢复 |
-| `ShinAppServices` | 导入、关联、编辑与打轴计算、AI 学习协同与本机词典查询、AB 循环状态机、播放与歌词协调、导出（含生词本）与备份工作流，以及本机链接音频下载、可选 CC 字幕转 LRC 与标签封装服务 |
-| `ShinMusicScript` | 唯一 Music Apple Events 适配层，包含资料库、播放选项、封面读取与本地音频文件入库 |
+| `ShinAppServices` | 导入、关联、编辑与打轴计算、AI 学习协同与本机词典查询、AB 循环状态机、播放与歌词协调、Apple Music 自定义歌词排版与同步、导出（含生词本）与备份工作流，以及本机链接音频下载、可选 CC 字幕转 LRC 与标签封装服务 |
+| `ShinMusicScript` | 唯一 Music Apple Events 适配层，包含资料库、播放选项、封面读取、本地音频文件入库与公开自定义歌词写入 |
 | `ShinLyricsProvider` | 唯一在线歌词 HTTP 获取层（网易云与 LRCLIB），包含多源候选查询、歌词文本获取、匹配打分与双语 LRC 合成 |
 | `ShinAIProvider` | 唯一 OpenAI 兼容学习与 DeepSeek 网页搜索（`/v1/tools/search`、`/v1/tools/fetch`）HTTP 客户端（HTTPS / 本机回环端点）、提示词构造、正文提取解析与 macOS 钥匙串凭据存储 |
 
@@ -102,6 +102,8 @@ Music 脚本快照是播放状态和位置的权威来源，所有内部时间�
 ## 边界
 
 Music 脚本使用固定代码和受验证参数，不拼接用户文本为可执行代码；本地音频导入经 `ShinMusicScript` 校验安全 ASCII `.m4a` 路径并由公开 Apple Events 入库。在线歌词获取仅经 `ShinLyricsProvider` 访问集中定义的三个域名（`music.163.com`、`interface3.music.163.com` 与 `lrclib.net`），匿名、串行限速（LRCLIB 禁用 Cookie），只查询歌曲信息与歌词文本；外部端点响应异常或结构变化需明确呈现。AI 学习文本请求与 DeepSeek 网页搜索（`/v1/tools/search`、`/v1/tools/fetch`）仅经 `ShinAIProvider/OpenAICompatibleClient.swift` 访问用户配置的 HTTPS 或本地回环 OpenAI 兼容端点，禁用 Cookie 且仅允许同源重定向。
+
+Apple Music 自定义歌词同步由 `ShinAppServices` 与 `ShinMusicScript` 分层实现：`ShinAppServices` 新增无状态纯函数 `AppleMusicLyricsFormatter`，仅从权威 `document.lines` 剥离残留 LRC 时间轴、非法控制字符与内部 UI 标记，输出三档纯文本排版（「仅原文」「原文 + 译文」「原文 + 注音 + 译文」）；`AppleMusicLyricsSyncService` 经 `MusicLibraryBrowsing` 协议编排单文档（支持指定曲目、目标曲目子集与 `expectedRevision` 校验）及全库批量同步（按 persistent ID 去重、逐曲上报进度与全程支持 `Task` 取消），自动同步开关（默认关闭）与排版格式仅保存于本机 `UserDefaults`，不写入数据库或备份。底层写入由 `ShinMusicScript` 新增的 `MusicLyricsWriteScript` 在进程内 OSA 串行门中调用完全静态的 AppleScript subroutine（`write_track_lyrics`），通过 `NSAppleEventDescriptor` 传入 persistent ID、歌词文本与覆盖标志，严禁拼接任何用户文本；执行前校验 persistent ID、非纯空白、无 NUL 字符与 UTF-8 字节上限（256 KiB），写入前读取现有 `track.lyrics` 防止静默覆盖（仅空白/换行不视为冲突），写入后强制回读校验一致性，异常仅回传数字错误码并映射为固定脱敏文案，绝不抓取或存储 Apple 官方歌词。
 
 链接音频导入的子进程调用仅限 `ShinAppServices` 中的 `AudioLinkImportService.swift`，通过 `Foundation.Process` 参数数组（禁止 shell 拼接）调用本机安装的 `yt-dlp` 与 `ffmpeg` 完成音频下载、可选人工 CC 字幕提取与元数据封装；字幕提取使用 `--skip-download --write-subs --sub-format vtt/srt/best --sub-langs all,-live_chat`（不抓自动机翻字幕），任何缺失或解析失败仅提示且绝不阻断音频入库，提取到的 `.vtt` / `.srt` 由纯本地 `SubtitleToLRCConverter` 结合首尾裁剪区间滤除越界句并将起点平移对齐后转为标准 LRC，经导入预览（带 `video-subtitle` 来源注记）确认写入。若用户提供浏览器或 `cookies.txt` 来源，仅透传对应 CLI 参数或文件路径，应用不读取、日志输出或持久化 Cookie 内容。音频文件先落位到 `~/Library/Application Support/ShinApple/ImportedAudio/`，入库后若确认「音乐」App 已复制到媒体目录则清理暂存，否则保留源文件以防断链。
 

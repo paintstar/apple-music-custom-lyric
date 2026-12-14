@@ -38,6 +38,8 @@ final class LyricsEditorModel: ObservableObject {
 
     /// 保存成功后的回调（宿主用于刷新歌词面板）。
     var onDidCommit: (() -> Void)?
+    /// 保存成功后的文档 ID 回调（宿主用于按设置触发可选自动同步）。
+    var onDidCommitDocument: ((UUID) -> Void)?
     /// 打轴模式读取宿主权威播放时钟与控制的桥接（由宿主打开编辑器时安装）。
     var playbackBridge: LyricsTapSyncPlaybackBridge?
     /// 当前编辑文档的源文件偏移（毫秒）；用于打轴与试听跳转的统一换算。
@@ -269,6 +271,7 @@ final class LyricsEditorModel: ObservableObject {
             await refreshSharedBindingCount(expectedEpoch: sessionEpoch)
             guard editSessionEpoch == sessionEpoch else { return }
             onDidCommit?()
+            onDidCommitDocument?(committed.documentId)
         } catch {
             guard editSessionEpoch == sessionEpoch else { return }
             // 冲突/失败：草稿保留；冲突提示用户可重新载入或重试。
