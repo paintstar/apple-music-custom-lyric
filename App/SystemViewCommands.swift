@@ -183,6 +183,8 @@ struct MusicLibraryNavigationMenu: View {
     @AppStorage(LyricsPanelView.translationsSettingKey) private var showTranslations = true
     @AppStorage(LyricsPanelView.pronunciationsSettingKey) private var showPronunciations = true
     @AppStorage(LyricsPanelView.clozeModeSettingKey) private var isClozeMode = false
+    @AppStorage(LyricsFocusBlurSettings.radiusPreferenceKey)
+    private var inactiveBlurRadius = LyricsFocusBlurSettings.defaultRadius
     @State private var unlinkRequest: LyricsUnlinkRequest?
 
     var body: some View {
@@ -193,6 +195,7 @@ struct MusicLibraryNavigationMenu: View {
                     showTranslations: $showTranslations,
                     showPronunciations: $showPronunciations,
                     isClozeMode: $isClozeMode,
+                    inactiveBlurRadius: $inactiveBlurRadius,
                     onToggleCurrentLineLoop: { model.toggleCurrentLineLoop() },
                     onAIStudy: { model.beginAIStudyPreview() },
                     onAIKeyPoints: { model.beginAIKeyPoints() },
@@ -210,6 +213,7 @@ struct MusicLibraryNavigationMenu: View {
                     showTranslations: $showTranslations,
                     showPronunciations: $showPronunciations,
                     isClozeMode: $isClozeMode,
+                    inactiveBlurRadius: $inactiveBlurRadius,
                     onToggleCurrentLineLoop: { model.toggleCurrentLineLoop() },
                     onAIStudy: { model.beginAIStudyPreview() },
                     onAIKeyPoints: { model.beginAIKeyPoints() },

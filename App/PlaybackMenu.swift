@@ -13,6 +13,7 @@ struct PlaybackMenu: NSViewRepresentable {
         var action: (() -> Void)?
         var isSeparator = false
         var isSectionHeader = false
+        var submenu: [Item]?
 
         static let separator = Item(title: "", isSeparator: true)
     }
@@ -62,14 +63,26 @@ struct PlaybackMenu: NSViewRepresentable {
 
         init(_ parent: PlaybackMenu) { self.parent = parent }
 
-        @objc func openMenu(_ sender: MenuButton) {
-            guard sender.isEnabled else { return }
-            button = sender
+        func buildMenu() -> NSMenu {
             actions = [:]
             let menu = NSMenu()
             menu.autoenablesItems = false
             menu.delegate = self
-            for (index, item) in parent.items.enumerated() {
+            var nextTag = 0
+            populate(menu: menu, items: parent.items, nextTag: &nextTag)
+            return menu
+        }
+
+        @objc func openMenu(_ sender: MenuButton) {
+            guard sender.isEnabled else { return }
+            button = sender
+            let menu = buildMenu()
+            menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.minY - 4), in: sender)
+            sender.isMenuOpen = false
+        }
+
+        private func populate(menu: NSMenu, items: [Item], nextTag: inout Int) {
+            for item in items {
                 if item.isSeparator {
                     menu.addItem(.separator())
                     continue
@@ -84,21 +97,37 @@ struct PlaybackMenu: NSViewRepresentable {
                     }
                     continue
                 }
+                if let submenu = item.submenu {
+                    let native = NSMenuItem(title: item.title, action: nil, keyEquivalent: "")
+                    native.isEnabled = item.isEnabled
+                    applySymbol(item.symbol, to: native)
+                    if !submenu.isEmpty {
+                        let childMenu = NSMenu()
+                        childMenu.autoenablesItems = false
+                        populate(menu: childMenu, items: submenu, nextTag: &nextTag)
+                        native.submenu = childMenu
+                    }
+                    menu.addItem(native)
+                    continue
+                }
+                let tag = nextTag
+                nextTag += 1
                 let native = NSMenuItem(title: item.title, action: #selector(performAction(_:)), keyEquivalent: "")
                 native.target = self
-                native.tag = index
+                native.tag = tag
                 native.isEnabled = item.isEnabled && item.action != nil
                 native.state = item.isChecked ? .on : .off
-                if let symbol = item.symbol,
-                   let image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) {
-                    image.isTemplate = true
-                    native.image = image
-                }
-                actions[index] = item.action
+                applySymbol(item.symbol, to: native)
+                actions[tag] = item.action
                 menu.addItem(native)
             }
-            menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.minY - 4), in: sender)
-            sender.isMenuOpen = false
+        }
+
+        private func applySymbol(_ symbol: String?, to menuItem: NSMenuItem) {
+            guard let symbol,
+                  let image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) else { return }
+            image.isTemplate = true
+            menuItem.image = image
         }
 
         @objc func performAction(_ sender: NSMenuItem) { actions[sender.tag]?() }

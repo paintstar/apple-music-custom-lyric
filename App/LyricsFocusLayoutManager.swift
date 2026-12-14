@@ -4,9 +4,21 @@ import AppKit
 /// 只柔化视口内的字形，保留 TextKit 原生排版、选区和文字交互。
 @MainActor
 final class LyricsFocusLayoutManager: NSLayoutManager {
-    /// 三角核的半宽以点计，与设备像素密度无关。
-    private static let blurRadius: CGFloat = 3
     private static let colorSpace = CGColorSpaceCreateDeviceRGB()
+
+    /// 三角核的半宽以点计，与设备像素密度无关；0 表示关闭柔化、全部清晰。
+    var blurRadius: CGFloat = CGFloat(LyricsFocusBlurSettings.defaultRadius) {
+        didSet {
+            let clamped = CGFloat(LyricsFocusBlurSettings.normalizedRadius(Double(blurRadius)))
+            if blurRadius != clamped {
+                blurRadius = clamped
+                return
+            }
+            if oldValue != blurRadius, focusedRanges != nil {
+                firstTextView?.needsDisplay = true
+            }
+        }
+    }
 
     struct FocusedRange: Equatable {
         let characters: NSRange
@@ -30,7 +42,7 @@ final class LyricsFocusLayoutManager: NSLayoutManager {
     }
 
     private func drawFocusedGlyphs(_ glyphs: NSRange, at origin: NSPoint) -> Bool {
-        guard let focusedRanges, let textView = firstTextView,
+        guard blurRadius > 0, let focusedRanges, let textView = firstTextView,
               !textView.selectedRanges.contains(where: { $0.rangeValue.length > 0 }),
               let container = textView.textContainer, let context = NSGraphicsContext.current?.cgContext else {
             return false
@@ -38,7 +50,8 @@ final class LyricsFocusLayoutManager: NSLayoutManager {
 
         let visibleClip = context.boundingBoxOfClipPath.intersection(textView.visibleRect)
         guard !visibleClip.isEmpty, !visibleClip.isInfinite else { return false }
-        let paddedClip = visibleClip.insetBy(dx: -Self.blurRadius, dy: -Self.blurRadius)
+        let pad = ceil(blurRadius)
+        let paddedClip = visibleClip.insetBy(dx: -pad, dy: -pad)
         let visibleGlyphs = glyphRange(
             forBoundingRectWithoutAdditionalLayout: paddedClip.offsetBy(dx: -origin.x, dy: -origin.y), in: container
         )
@@ -78,8 +91,9 @@ final class LyricsFocusLayoutManager: NSLayoutManager {
                 bounds = bounds.union(used)
             }
         }
+        let pad = ceil(blurRadius)
         return bounds.offsetBy(dx: origin.x, dy: origin.y)
-            .insetBy(dx: -Self.blurRadius, dy: -Self.blurRadius).intersection(visible)
+            .insetBy(dx: -pad, dy: -pad).intersection(visible)
     }
 
     private func unfocusedGlyphs(in visible: NSRange, excluding focused: [NSRange]) -> [NSRange] {
@@ -99,12 +113,15 @@ final class LyricsFocusLayoutManager: NSLayoutManager {
         _ ranges: [NSRange], at origin: NSPoint, clip: CGRect, sharpness: Double, context: CGContext
     ) -> Bool {
         // 裁切边缘对齐到设备像素，过渡中的位图与最终原生字形使用相同的像素相位。
-        let deviceRect = context.convertToDeviceSpace(clip.insetBy(dx: -Self.blurRadius, dy: -Self.blurRadius)).integral
+        let pad = ceil(blurRadius)
+        let deviceRect = context.convertToDeviceSpace(clip.insetBy(dx: -pad, dy: -pad)).integral
         guard !deviceRect.isEmpty, !deviceRect.isInfinite,
               let bitmap = makeBitmap(in: deviceRect), let softened = makeBitmap(in: deviceRect),
               let sourceData = bitmap.data, let destinationData = softened.data else { return false }
         let rect = context.convertToUserSpace(deviceRect)
         let scale = deviceRect.width / rect.width
+        let scaledRadius = blurRadius * scale
+        guard scaledRadius > 0.0001 else { return false }
         bitmap.translateBy(x: -rect.minX * scale, y: rect.maxY * scale)
         bitmap.scaleBy(x: scale, y: -scale)
         NSGraphicsContext.saveGraphicsState()
@@ -116,8 +133,7 @@ final class LyricsFocusLayoutManager: NSLayoutManager {
                                    width: vImagePixelCount(bitmap.width), rowBytes: bitmap.bytesPerRow)
         var destination = vImage_Buffer(data: destinationData, height: vImagePixelCount(softened.height),
                                         width: vImagePixelCount(softened.width), rowBytes: softened.bytesPerRow)
-        let radius = Int((Self.blurRadius * scale).rounded())
-        let result = soften(source: &source, destination: &destination, radius: radius, sharpness: Float(sharpness))
+        let result = soften(source: &source, destination: &destination, scaledRadius: scaledRadius, sharpness: Float(sharpness))
         guard result == kvImageNoError, let image = softened.makeImage() else { return false }
         context.saveGState()
         context.clip(to: clip)
@@ -130,17 +146,23 @@ final class LyricsFocusLayoutManager: NSLayoutManager {
     }
 
     private func soften(
-        source: inout vImage_Buffer, destination: inout vImage_Buffer, radius: Int, sharpness: Float
+        source: inout vImage_Buffer, destination: inout vImage_Buffer, scaledRadius: CGFloat, sharpness: Float
     ) -> vImage_Error {
-        let size = UInt32(radius * 2 + 1)
+        guard scaledRadius > 0.0001 else { return kvImageInvalidParameter }
         let flags = vImage_Flags(kvImageEdgeExtend)
-        if sharpness == 0 {
+        let roundedRadius = Int(scaledRadius.rounded())
+        if sharpness == 0, abs(scaledRadius - scaledRadius.rounded()) < 0.001, roundedRadius >= 1 {
+            let size = UInt32(roundedRadius * 2 + 1)
             return vImageTentConvolve_ARGB8888(&source, &destination, nil, 0, 0, size, size, nil, flags)
         }
-        // 在完整三角核与原像素之间连续调节权重，每帧只有一个字形图像。
-        let peak = radius + 1
-        let weight = (1 - sharpness) / Float(peak * peak)
-        var kernel = (-radius...radius).map { Float(peak - abs($0)) * weight }
+        // 在完整三角核与原像素之间连续调节权重，并兼容小数像素半径，每帧只有一个字形图像。
+        let radius = max(1, Int(ceil(scaledRadius)))
+        let size = UInt32(radius * 2 + 1)
+        let span = Float(scaledRadius) + 1
+        let raw = (-radius...radius).map { max(0 as Float, span - Float(abs($0))) }
+        let sum = raw.reduce(0, +)
+        guard sum > 0 else { return kvImageInvalidParameter }
+        var kernel = raw.map { ($0 / sum) * (1 - sharpness) }
         kernel[radius] += sharpness
         return vImageSepConvolve_ARGB8888(&source, &destination, nil, 0, 0, kernel, size, kernel, size, 0, nil, flags)
     }

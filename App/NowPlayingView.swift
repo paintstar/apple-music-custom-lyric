@@ -158,6 +158,8 @@ private struct NowPlayingLyricsColumn: View {
     @AppStorage(LyricsPanelView.translationsSettingKey) private var showsTranslations = true
     @AppStorage(LyricsPanelView.pronunciationsSettingKey) private var showsPronunciations = true
     @AppStorage(LyricsPanelView.clozeModeSettingKey) private var isClozeMode = false
+    @AppStorage(LyricsFocusBlurSettings.radiusPreferenceKey)
+    private var inactiveBlurRadius = LyricsFocusBlurSettings.defaultRadius
     @State private var showsPlaybackList = false
 
     var body: some View {
@@ -201,7 +203,8 @@ private struct NowPlayingLyricsColumn: View {
             .init(title: "显示注音", symbol: "captions.bubble", isChecked: showsPronunciations,
                   action: { showsPronunciations.toggle() }),
             .init(title: "盲听生词挖空", symbol: "eye.slash", isChecked: isClozeMode,
-                  action: { isClozeMode.toggle() })
+                  action: { isClozeMode.toggle() }),
+            LyricsMenuActions.focusBlurMenuItem(inactiveBlurRadius: $inactiveBlurRadius)
         ]
     }
 }

@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import SwiftUI
 import ShinAppleKit
 import ShinAppleData
 import ShinAppServices
@@ -11,6 +12,7 @@ enum LyricsMotionUICheck {
     static func run() async throws {
         runCompactWaitingChecks()
         checkGlyphPixelAlignment()
+        try await checkConfigurableFocusBlur()
         try await checkPlaybackFocus()
         try await checkContinuousMotion()
         try await checkNarrowLongMotion()
@@ -207,6 +209,307 @@ enum LyricsMotionUICheck {
             }
         }
         print("PASS 1x/2x 非整数视口下，原文与译文切回全清晰时像素一致")
+    }
+
+    private static func checkConfigurableFocusBlur() async throws {
+        // 1. 归一化边界与步进检查
+        precondition(LyricsFocusBlurSettings.normalizedRadius(0) == 0, "0 点应保持关闭状态")
+        precondition(LyricsFocusBlurSettings.normalizedRadius(3) == 3, "默认 3 点应保持不变")
+        precondition(LyricsFocusBlurSettings.normalizedRadius(6) == 6, "最大 6 点应保持不变")
+        precondition(LyricsFocusBlurSettings.normalizedRadius(-2.5) == 0, "负值应裁剪到 0")
+        precondition(LyricsFocusBlurSettings.normalizedRadius(9.4) == 6, "超出上限的值应裁剪到 6")
+        precondition(LyricsFocusBlurSettings.normalizedRadius(.nan) == LyricsFocusBlurSettings.defaultRadius, "NaN 应回退默认值")
+        precondition(LyricsFocusBlurSettings.normalizedRadius(.infinity) == LyricsFocusBlurSettings.defaultRadius, "正无穷应回退默认值")
+        precondition(LyricsFocusBlurSettings.normalizedRadius(-.infinity) == LyricsFocusBlurSettings.defaultRadius, "负无穷应回退默认值")
+        for (input, expected) in [(0.24, 0.0), (0.25, 0.5), (1.26, 1.5), (2.74, 2.5), (4.8, 5.0), (5.75, 6.0)] {
+            precondition(LyricsFocusBlurSettings.normalizedRadius(input) == expected, "0.5 点步进归一化结果不正确：\(input)")
+        }
+
+        // 2. LayoutManager 多档半径（1x / 2x）像素级校验
+        let currentText = "紙の舟が岸を渡る Clear sky\n"
+        let inactiveText = "水面に小さな灯りが揺れる Distant tide\n"
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.paragraphSpacing = 32
+        let text = NSTextStorage(string: currentText + inactiveText, attributes: [
+            .foregroundColor: NSColor.white.withAlphaComponent(0.9),
+            .font: NSFont.systemFont(ofSize: 26, weight: .bold),
+            .paragraphStyle: paragraph
+        ])
+        let manager = LyricsFocusLayoutManager()
+        manager.blurRadius = -1
+        precondition(manager.blurRadius == 0, "LayoutManager 负半径应归一化为 0")
+        manager.blurRadius = 10
+        precondition(manager.blurRadius == 6, "LayoutManager 超界半径应归一化为 6")
+        manager.blurRadius = .nan
+        precondition(manager.blurRadius == CGFloat(LyricsFocusBlurSettings.defaultRadius), "LayoutManager NaN 半径应回退默认值")
+        manager.blurRadius = 1.7
+        precondition(manager.blurRadius == 1.5, "LayoutManager 小数半径应按 0.5 点步进归一化")
+
+        let container = NSTextContainer(size: NSSize(width: 460, height: 220))
+        text.addLayoutManager(manager)
+        manager.addTextContainer(container)
+        let textView = NSTextView(frame: NSRect(x: 0, y: 0, width: 480, height: 220), textContainer: container)
+        textView.drawsBackground = false
+        let allGlyphs = manager.glyphRange(for: container)
+        let currentRange = NSRange(location: 0, length: currentText.utf16.count - 1)
+        let inactiveRange = NSRange(location: currentText.utf16.count, length: inactiveText.utf16.count - 1)
+        let origin = NSPoint(x: 16, y: 20)
+        let currentRect = manager.boundingRect(
+            forGlyphRange: manager.glyphRange(forCharacterRange: currentRange, actualCharacterRange: nil),
+            in: container
+        ).offsetBy(dx: origin.x, dy: origin.y)
+        let inactiveRect = manager.boundingRect(
+            forGlyphRange: manager.glyphRange(forCharacterRange: inactiveRange, actualCharacterRange: nil),
+            in: container
+        ).offsetBy(dx: origin.x, dy: origin.y).insetBy(dx: -8, dy: -8)
+
+        func cropRegion(_ bitmap: NSBitmapImageRep, userRect: CGRect, scale: Int) -> Data {
+            let scaleFactor = CGFloat(scale)
+            let x = max(0, floor(userRect.minX * scaleFactor))
+            let y = max(0, floor(userRect.minY * scaleFactor))
+            let width = min(CGFloat(bitmap.pixelsWide) - x, ceil(userRect.width * scaleFactor))
+            let height = min(CGFloat(bitmap.pixelsHigh) - y, ceil(userRect.height * scaleFactor))
+            let cropped = bitmap.cgImage!.cropping(to: CGRect(x: x, y: y, width: width, height: height))!
+            return NSBitmapImageRep(cgImage: cropped).representation(using: .png, properties: [:])!
+        }
+
+        func renderRows(scale: Int, radius: CGFloat, focused: [LyricsFocusLayoutManager.FocusedRange]?) -> (current: Data, inactive: Data) {
+            manager.blurRadius = radius
+            manager.focusedRanges = focused
+            let bitmap = NSBitmapImageRep(
+                bitmapDataPlanes: nil, pixelsWide: Int(textView.bounds.width) * scale, pixelsHigh: Int(textView.bounds.height) * scale,
+                bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+            )!
+            let context = NSGraphicsContext(bitmapImageRep: bitmap)!.cgContext
+            context.setFillColor(NSColor.black.cgColor)
+            context.fill(NSRect(x: 0, y: 0, width: bitmap.pixelsWide, height: bitmap.pixelsHigh))
+            context.translateBy(x: 0, y: CGFloat(bitmap.pixelsHigh))
+            context.scaleBy(x: CGFloat(scale), y: -CGFloat(scale))
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: true)
+            manager.drawGlyphs(forGlyphRange: allGlyphs, at: origin)
+            NSGraphicsContext.restoreGraphicsState()
+            return (cropRegion(bitmap, userRect: currentRect, scale: scale),
+                    cropRegion(bitmap, userRect: inactiveRect, scale: scale))
+        }
+
+        let focusedCurrent: [LyricsFocusLayoutManager.FocusedRange] = [.init(characters: currentRange, sharpness: 1)]
+        for scale in [1, 2] {
+            let baseline = renderRows(scale: scale, radius: 3.0, focused: nil)
+            var inactiveSamples: [Data] = []
+            for radius: CGFloat in [0, 1.5, 3.0, 5.0] {
+                let sample = renderRows(scale: scale, radius: radius, focused: focusedCurrent)
+                precondition(sample.current == baseline.current,
+                             "当前行（sharpness=1）在 \(scale)x、半径 \(radius) 下必须与全清晰像素一致")
+                if radius == 0 {
+                    precondition(sample.inactive == baseline.inactive,
+                                 "blurRadius=0 在 \(scale)x 下非当前行必须与全清晰像素完全一致")
+                }
+                inactiveSamples.append(sample.inactive)
+            }
+            precondition(Set(inactiveSamples).count == 4,
+                         "\(scale)x 下 0 / 1.5 / 3.0 / 5.0 必须产出彼此不同的非当前行柔化像素")
+            let softest = renderRows(scale: scale, radius: 0.5, focused: focusedCurrent)
+            precondition(softest.current == baseline.current && softest.inactive != baseline.inactive,
+                         "\(scale)x 下最小 0.5 点柔化必须真实生效且不影响当前行")
+        }
+
+        // 3. LyricsScrollView.configure 动态切换 3.0 -> 0 -> 5.0 且不重建 textLayout
+        let document = LyricDocument(lines: [
+            LyricLine(startMs: 0, text: "紙の舟が静かな川を渡る", translations: ["zh-Hans": Translation(text: "纸船渡过安静的河面。")]),
+            LyricLine(startMs: 2_000, text: "窓のそばに小さな灯りが点く", translations: ["zh-Hans": Translation(text: "窗边点亮一盏小灯。")]),
+            LyricLine(startMs: 4_000, text: "遠い岸へやさしい風が吹く")
+        ])
+        let (window, view) = try await makeWindow(size: NSSize(width: 560, height: 620))
+        defer { view.prepareForRemoval(); window.orderOut(nil) }
+        view.textLayout.textView.onHoverLine = nil
+        let anchorRequest = LyricsPanelModel.ScrollAnchorRequest(requestId: UUID(), lineId: document.lines[0].id)
+        func configure(focused: Bool, radius: CGFloat) {
+            view.configure(NativeLyricsScrollView(
+                document: document, typography: .resolved(line: 30, translation: 15, width: view.frame.width),
+                showTranslations: true, currentLineIds: [document.lines[0].id],
+                request: anchorRequest, followsPlayback: true, reduceMotion: true,
+                onInteraction: {}, onDragStateChange: { _ in }, onTapLine: { _ in },
+                focusesPlayback: focused, focusBlurRadius: radius
+            ))
+            view.layoutSubtreeIfNeeded()
+        }
+
+        configure(focused: false, radius: 3.0)
+        let frames = view.textLayout.rows.map(\.frame)
+        let interactionFrames = view.textLayout.rows.map(\.interactionFrame)
+        let initialOffset = view.contentView.bounds.minY
+        func rowPixels(_ index: Int) -> Data {
+            let row = view.convert(interactionFrames[index], from: view.textLayout.textView).intersection(view.bounds).integral
+            return pixels(of: view, inside: row)
+        }
+        let sharpRow0 = rowPixels(0)
+        let sharpRow1 = rowPixels(1)
+
+        var storageEdits = 0
+        let observer = NotificationCenter.default.addObserver(
+            forName: NSTextStorage.didProcessEditingNotification,
+            object: view.textLayout.storage,
+            queue: nil
+        ) { _ in
+            MainActor.assumeIsolated { storageEdits += 1 }
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+
+        configure(focused: true, radius: 3.0)
+        precondition(view.textLayout.manager.blurRadius == 3.0 && view.textLayout.focusesPlayback
+                     && view.textLayout.manager.focusedRanges != nil, "3.0 档位应启用播放焦点与默认半径")
+        let blur3Row1 = rowPixels(1)
+        precondition(rowPixels(0) == sharpRow0 && blur3Row1 != sharpRow1, "3.0 档位应保持当前行清晰、柔化非当前行")
+
+        configure(focused: true, radius: 0)
+        precondition(view.textLayout.manager.blurRadius == 0 && !view.textLayout.focusesPlayback
+                     && view.textLayout.manager.focusedRanges == nil, "focusBlurRadius=0 时应关闭 focusesPlayback 且清空焦点范围")
+        precondition(rowPixels(0) == sharpRow0 && rowPixels(1) == sharpRow1, "focusBlurRadius=0 时所有行应立即恢复全清晰")
+
+        configure(focused: true, radius: 5.0)
+        precondition(view.textLayout.manager.blurRadius == 5.0 && view.textLayout.focusesPlayback
+                     && view.textLayout.manager.focusedRanges != nil, "切回 5.0 档位应重新启用播放焦点并立即生效")
+        let blur5Row1 = rowPixels(1)
+        precondition(rowPixels(0) == sharpRow0 && blur5Row1 != sharpRow1 && blur5Row1 != blur3Row1,
+                     "5.0 档位应保持当前行清晰并产出区别于 3.0 的更强柔化像素")
+        precondition(storageEdits == 0 && view.textLayout.rows.map(\.frame) == frames
+                     && abs(view.contentView.bounds.minY - initialOffset) < 0.01,
+                     "动态调整模糊程度绝不能重建 textLayout、改变排版或重置滚动位置")
+
+        // 4. 5 档离散预设映射与歌词选项原生子菜单回归
+        try await checkFocusBlurLevelAndMenu(document: document)
+        print("PASS 非当前歌词模糊程度归一化、5档预设与子菜单、1x/2x 多档柔化像素区分与动态切换无重建回归")
+    }
+
+    private static func checkFocusBlurLevelAndMenu(document: LyricDocument) async throws {
+        // 4.1 全部 5 档精确值、0.5 步进中间值、细碎小数与异常边界映射
+        let levelCases: [(Double, LyricsFocusBlurLevel)] = [
+            (0.0, .off), (1.5, .subtle), (3.0, .standard), (4.5, .strong), (6.0, .intense),
+            (0.5, .off), (1.0, .subtle), (2.0, .subtle), (2.5, .standard),
+            (3.5, .standard), (4.0, .strong), (5.0, .strong), (5.5, .intense),
+            (-3.0, .off), (0.2, .off), (0.8, .subtle), (2.3, .standard),
+            (3.8, .strong), (5.3, .intense), (9.5, .intense),
+            (.nan, .standard), (.infinity, .standard), (-.infinity, .standard)
+        ]
+        for (input, expected) in levelCases {
+            precondition(LyricsFocusBlurLevel.nearest(to: input) == expected,
+                         "LyricsFocusBlurLevel.nearest(to: \(input)) 应映射到 \(expected)")
+        }
+
+        // 4.2 focusBlurMenuItem 独立验证：图标、顺序、勾选、点击改值、禁用
+        var blurRadius = 2.0
+        let blurBinding = Binding(get: { blurRadius }, set: { blurRadius = $0 })
+        let directItem = LyricsMenuActions.focusBlurMenuItem(inactiveBlurRadius: blurBinding)
+        precondition(directItem.title == "非当前歌词模糊" && directItem.isEnabled && directItem.action == nil,
+                     "focusBlurMenuItem 应生成启用的子菜单父项")
+        guard let directSymbol = directItem.symbol,
+              NSImage(systemSymbolName: directSymbol, accessibilityDescription: nil) != nil else {
+            preconditionFailure("「非当前歌词模糊」菜单项图标应可加载")
+        }
+        guard let directChildren = directItem.submenu, directChildren.count == LyricsFocusBlurLevel.allCases.count else {
+            preconditionFailure("「非当前歌词模糊」子菜单必须包含全部 5 档预设")
+        }
+        precondition(directChildren.map(\.title) == LyricsFocusBlurLevel.allCases.map(\.title),
+                     "5 档模糊子菜单标题顺序应与 LyricsFocusBlurLevel.allCases 一致")
+        precondition(directChildren.map(\.isChecked) == [false, true, false, false, false],
+                     "非标准半径 2.0 应就近勾选「轻柔」档位")
+        for (index, level) in LyricsFocusBlurLevel.allCases.enumerated() {
+            let refreshed = LyricsMenuActions.focusBlurMenuItem(inactiveBlurRadius: blurBinding)
+            refreshed.submenu?[index].action?()
+            precondition(blurRadius == level.radius, "点击子项「\(level.title)」应将绑定半径更新为 \(level.radius)")
+            let afterClick = LyricsMenuActions.focusBlurMenuItem(inactiveBlurRadius: blurBinding)
+            let checkedIndices = (afterClick.submenu ?? []).enumerated().compactMap { $0.element.isChecked ? $0.offset : nil }
+            precondition(checkedIndices == [index], "切换至「\(level.title)」后应仅勾选该项")
+        }
+        let disabledDirect = LyricsMenuActions.focusBlurMenuItem(inactiveBlurRadius: blurBinding, isEnabled: false)
+        precondition(!disabledDirect.isEnabled && (disabledDirect.submenu ?? []).allSatisfy { !$0.isEnabled },
+                     "禁用态下父项与 5 个子项均应禁用")
+
+        // 4.3 LyricsMenuActions.items 与原生 NSMenu 子菜单联动（无文档 / 就绪 / 挂起）
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("shin-blur-menu-\(UUID())")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = try GRDBLyricsStore(path: directory.appendingPathComponent("lyrics.sqlite").path)
+        let binding = SongBinding(persistentID: "ABC90201", lyricDocumentId: document.id)
+        try await store.save(document: document, binding: binding)
+        let panel = LyricsPanelModel(store: store)
+        let coordinator = PlaybackLyricsCoordinator(onDisplayChange: { _ in })
+        let snapshot = PlaybackSnapshot(trackEpoch: 1, title: "原创模糊菜单测试", positionMs: 500, durationMs: 12_000,
+                                        status: .playing, seq: 1, sessionEpoch: 1, trackRef: binding.trackKey)
+        coordinator.update(snapshot: snapshot)
+        panel.attach(coordinator: coordinator)
+        await panel.refresh(trackKey: binding.trackKey, trackEpoch: 1)
+        panel.apply(display: coordinator.currentDisplay())
+
+        var showTranslations = true
+        blurRadius = LyricsFocusBlurSettings.defaultRadius
+        func menuItems(for target: LyricsPanelModel?) -> [PlaybackMenu.Item] {
+            LyricsMenuActions.items(
+                panel: target,
+                showTranslations: Binding(get: { showTranslations }, set: { showTranslations = $0 }),
+                inactiveBlurRadius: blurBinding,
+                onUnlink: {},
+                onEdit: {}
+            )
+        }
+
+        let noDocItems = menuItems(for: nil)
+        guard let noDocBlur = noDocItems.first(where: { $0.title == "非当前歌词模糊" }) else {
+            preconditionFailure("无文档菜单应保留「非当前歌词模糊」项并置灰")
+        }
+        precondition(!noDocBlur.isEnabled && (noDocBlur.submenu ?? []).allSatisfy { !$0.isEnabled },
+                     "无文档时「非当前歌词模糊」父项与子项均应自动禁用")
+
+        let readyItems = menuItems(for: panel)
+        guard let clozeIndex = readyItems.firstIndex(where: { $0.title == "盲听生词挖空" }),
+              let blurIndex = readyItems.firstIndex(where: { $0.title == "非当前歌词模糊" }) else {
+            preconditionFailure("就绪菜单应包含「盲听生词挖空」与「非当前歌词模糊」")
+        }
+        precondition(blurIndex == clozeIndex + 1 && readyItems[blurIndex + 1].isSeparator,
+                     "「非当前歌词模糊」应位于「盲听生词挖空」之后、分隔线之前")
+        let readyBlur = readyItems[blurIndex]
+        precondition(readyBlur.isEnabled && readyBlur.submenu?.count == 5, "就绪状态下子菜单应可用且含 5 档")
+
+        let menuCoordinator = PlaybackMenu.Coordinator(PlaybackMenu(
+            items: readyItems, accessibilityLabel: "歌词选项", help: ""
+        ))
+        let nativeMenu = menuCoordinator.buildMenu()
+        guard let nativeBlurItem = nativeMenu.items.first(where: { $0.title == "非当前歌词模糊" }),
+              let nativeSubmenu = nativeBlurItem.submenu else {
+            preconditionFailure("PlaybackMenu 必须为子菜单项生成原生 NSMenu.submenu")
+        }
+        precondition(nativeBlurItem.isEnabled && nativeBlurItem.image != nil && nativeSubmenu.items.count == 5,
+                     "原生模糊子菜单父项应启用、带图标并挂载 5 个子项")
+        precondition(nativeSubmenu.items.map(\.state) == [.off, .off, .on, .off, .off],
+                     "默认 3.0 半径在原生子菜单中应勾选「标准（默认）」")
+        // 通过原生 performAction 依次点击子项与外层项，确认内外层 tag 无冲突
+        let nativeOffItem = nativeSubmenu.items[0]
+        menuCoordinator.performAction(nativeOffItem)
+        precondition(blurRadius == LyricsFocusBlurLevel.off.radius, "点击原生子菜单「关闭」应将半径设为 0")
+        let nativeIntenseItem = nativeSubmenu.items[4]
+        menuCoordinator.performAction(nativeIntenseItem)
+        precondition(blurRadius == LyricsFocusBlurLevel.intense.radius, "点击原生子菜单「浓郁」应将半径设为 6.0")
+        guard let nativeTranslationItem = nativeMenu.items.first(where: { $0.title == "显示译文" }) else {
+            preconditionFailure("原生菜单应包含「显示译文」外层项")
+        }
+        menuCoordinator.performAction(nativeTranslationItem)
+        precondition(!showTranslations, "子菜单 tag 分配不得覆盖或干扰外层菜单动作")
+
+        panel.setAutoScrollSuspended(true)
+        let suspendedItems = menuItems(for: panel)
+        guard let suspendedBlur = suspendedItems.first(where: { $0.title == "非当前歌词模糊" }) else {
+            preconditionFailure("挂起状态菜单应包含「非当前歌词模糊」项")
+        }
+        precondition(!suspendedBlur.isEnabled && (suspendedBlur.submenu ?? []).allSatisfy { !$0.isEnabled },
+                     "挂起时「非当前歌词模糊」父项与子项均应自动禁用")
+        let suspendedNativeMenu = PlaybackMenu.Coordinator(PlaybackMenu(
+            items: suspendedItems, accessibilityLabel: "歌词选项", help: ""
+        )).buildMenu()
+        precondition(suspendedNativeMenu.items.first(where: { $0.title == "非当前歌词模糊" })?.isEnabled == false,
+                     "挂起时原生子菜单父项应处于禁用态")
+        panel.setAutoScrollSuspended(false)
     }
 
     private static func checkPlaybackFocus() async throws {

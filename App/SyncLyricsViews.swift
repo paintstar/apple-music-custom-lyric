@@ -20,6 +20,53 @@ enum LyricsPronunciationDisplaySettings {
     }
 }
 
+/// 非当前歌词模糊程度偏好：作用于主歌词面板与播放器同步歌词区。
+enum LyricsFocusBlurSettings {
+    static let radiusPreferenceKey = "lyrics.inactiveBlurRadius"
+    /// 默认 3.0 点（与既有柔化强度一致）；0 表示关闭模糊、全部清晰。
+    static let defaultRadius = 3.0
+    static let radiusRange: ClosedRange<Double> = 0...6
+    static let radiusStep = 0.5
+
+    static func normalizedRadius(_ value: Double) -> Double {
+        guard value.isFinite else { return defaultRadius }
+        let clamped = min(max(value, radiusRange.lowerBound), radiusRange.upperBound)
+        return (clamped / radiusStep).rounded() * radiusStep
+    }
+}
+
+/// 非当前歌词模糊档位预设（同时用于设置页下拉框与歌词选项子菜单）。
+enum LyricsFocusBlurLevel: String, CaseIterable, Identifiable {
+    case off, subtle, standard, strong, intense
+
+    var id: String { rawValue }
+
+    var radius: Double {
+        switch self {
+        case .off: return 0.0
+        case .subtle: return 1.5
+        case .standard: return 3.0
+        case .strong: return 4.5
+        case .intense: return 6.0
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .off: return "关闭（全部清晰）"
+        case .subtle: return "轻柔"
+        case .standard: return "标准（默认）"
+        case .strong: return "较强"
+        case .intense: return "浓郁"
+        }
+    }
+
+    static func nearest(to radius: Double) -> Self {
+        let normalized = LyricsFocusBlurSettings.normalizedRadius(radius)
+        return allCases.min { abs($0.radius - normalized) < abs($1.radius - normalized) } ?? .standard
+    }
+}
+
 /// 歌词行排版档位（对标 Apple Music 歌词页）：
 /// 数值为项目默认排版参数，随用户文字大小设置缩放
 /// （@ScaledMetric），mini 窗口再整体缩 15%。
@@ -89,11 +136,33 @@ extension EnvironmentValues {
 /// 顶栏与独立侧栏共用歌词动作，状态变化后重新计算启用状态。
 @MainActor
 enum LyricsMenuActions {
+    static func focusBlurMenuItem(
+        inactiveBlurRadius: Binding<Double>,
+        isEnabled: Bool = true
+    ) -> PlaybackMenu.Item {
+        let current = LyricsFocusBlurLevel.nearest(to: inactiveBlurRadius.wrappedValue)
+        let children = LyricsFocusBlurLevel.allCases.map { level in
+            PlaybackMenu.Item(
+                title: level.title,
+                isEnabled: isEnabled,
+                isChecked: level == current,
+                action: { inactiveBlurRadius.wrappedValue = level.radius }
+            )
+        }
+        return PlaybackMenu.Item(
+            title: "非当前歌词模糊",
+            symbol: "camera.aperture",
+            isEnabled: isEnabled,
+            submenu: children
+        )
+    }
+
     static func items(
         panel: LyricsPanelModel?,
         showTranslations: Binding<Bool>,
         showPronunciations: Binding<Bool> = .constant(true),
         isClozeMode: Binding<Bool> = .constant(false),
+        inactiveBlurRadius: Binding<Double> = .constant(LyricsFocusBlurSettings.defaultRadius),
         onToggleCurrentLineLoop: (() -> Void)? = nil,
         onAIStudy: (() -> Void)? = nil,
         onAIKeyPoints: (() -> Void)? = nil,
@@ -123,6 +192,7 @@ enum LyricsMenuActions {
                   isChecked: showPronunciations.wrappedValue, action: { showPronunciations.wrappedValue.toggle() }),
             .init(title: "盲听生词挖空", symbol: "eye.slash", isEnabled: hasDocument,
                   isChecked: isClozeMode.wrappedValue, action: { isClozeMode.wrappedValue.toggle() }),
+            focusBlurMenuItem(inactiveBlurRadius: inactiveBlurRadius, isEnabled: hasDocument),
             .separator
         ]
         result.append(contentsOf: loopItems(
@@ -207,6 +277,7 @@ struct SyncLyricsMenu: View {
     @Binding var showTranslations: Bool
     @Binding var showPronunciations: Bool
     @Binding var isClozeMode: Bool
+    @Binding var inactiveBlurRadius: Double
     var onToggleCurrentLineLoop: (() -> Void)?
     var onAIStudy: (() -> Void)?
     var onAIKeyPoints: (() -> Void)?
@@ -216,7 +287,7 @@ struct SyncLyricsMenu: View {
     var trailingItems: [PlaybackMenu.Item] = []
     var compact = false
     var accessibilityLabel = "歌词选项"
-    var help = "回到当前歌词、偏移调整、显示译文、显示注音、盲听挖空、AB 循环、AI 学习、编辑与解除关联"
+    var help = "回到当前歌词、偏移调整、显示译文、显示注音、盲听挖空、非当前歌词模糊、AB 循环、AI 学习、编辑与解除关联"
 
     var body: some View {
         PlaybackMenu(items: leadingItems + LyricsMenuActions.items(
@@ -224,6 +295,7 @@ struct SyncLyricsMenu: View {
             showTranslations: $showTranslations,
             showPronunciations: $showPronunciations,
             isClozeMode: $isClozeMode,
+            inactiveBlurRadius: $inactiveBlurRadius,
             onToggleCurrentLineLoop: onToggleCurrentLineLoop,
             onAIStudy: onAIStudy,
             onAIKeyPoints: onAIKeyPoints,
@@ -312,6 +384,8 @@ struct SyncLyricsArea<MenuContent: View>: View {
     @State private var clearSelectionToken = 0
     @AppStorage(LyricsPronunciationDisplaySettings.fontSizePreferenceKey)
     private var pronunciationFontSize = LyricsPronunciationDisplaySettings.defaultFontSize
+    @AppStorage(LyricsFocusBlurSettings.radiusPreferenceKey)
+    private var inactiveBlurRadius = LyricsFocusBlurSettings.defaultRadius
     @ScaledMetric(relativeTo: .largeTitle) private var lineSize: CGFloat = 30
     @ScaledMetric(relativeTo: .subheadline)
     private var pronunciationScaleBase: CGFloat = CGFloat(LyricsPronunciationDisplaySettings.defaultFontSize)
@@ -324,6 +398,7 @@ struct SyncLyricsArea<MenuContent: View>: View {
             let resolvedPronunciationSize =
                 CGFloat(LyricsPronunciationDisplaySettings.normalizedFontSize(pronunciationFontSize))
                 * pronunciationScale
+            let resolvedBlurRadius = CGFloat(LyricsFocusBlurSettings.normalizedRadius(inactiveBlurRadius))
             let typography = LyricsTypography.resolved(
                 line: lineSize,
                 pronunciation: resolvedPronunciationSize,
@@ -352,7 +427,8 @@ struct SyncLyricsArea<MenuContent: View>: View {
                 waitingInterval: panel.syncDisplay.waitingInterval,
                 waitingPosition: waitingPosition,
                 waitingIsPlaying: isPlaying,
-                focusesPlayback: isPlaying && contrast != .increased && !isStudyPopoverOpen,
+                focusesPlayback: isPlaying && contrast != .increased && !isStudyPopoverOpen && resolvedBlurRadius > 0,
+                focusBlurRadius: resolvedBlurRadius,
                 userDelayMs: panel.syncDisplay.userDelayMs,
                 vocabularyOccurrences: panel.documentOccurrences,
                 isClozeMode: isClozeMode,

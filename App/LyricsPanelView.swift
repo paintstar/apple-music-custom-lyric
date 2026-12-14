@@ -70,6 +70,8 @@ private struct ObservedLyricsPanelView: View {
     private var showPronunciations = true
     @AppStorage(LyricsPanelView.clozeModeSettingKey)
     private var isClozeMode = false
+    @AppStorage(LyricsFocusBlurSettings.radiusPreferenceKey)
+    private var inactiveBlurRadius = LyricsFocusBlurSettings.defaultRadius
 
     var body: some View {
         VStack(alignment: .leading, spacing: headerTrailing == nil ? 8 : 16) {
@@ -300,6 +302,7 @@ private struct ObservedLyricsPanelView: View {
             showTranslations: $showTranslations,
             showPronunciations: $showPronunciations,
             isClozeMode: $isClozeMode,
+            inactiveBlurRadius: $inactiveBlurRadius,
             onToggleCurrentLineLoop: { model.toggleCurrentLineLoop() },
             onAIStudy: { model.beginAIStudyPreview() },
             onAIKeyPoints: { model.beginAIKeyPoints() },

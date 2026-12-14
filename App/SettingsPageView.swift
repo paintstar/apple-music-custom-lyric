@@ -4,7 +4,7 @@ import SwiftUI
 // - 播放与来源：授权状态（含「打开自动化权限设置」出口）、退出清理及播放诊断；
 // - 歌词获取：网易云音乐自动获取总开关、列表勾选、待确认队列与记录；
 // - AI 与学习：AI 服务商、钥匙串密钥、注音偏好与划词窗口尺寸；
-// - 歌词显示：「显示译文」「显示注音」与注音字号与主歌词和浮窗互通，悬浮字号和字距与浮窗设置互通，减少动态效果跟随系统；
+// - 歌词显示：「显示译文」「显示注音」与注音字号与主歌词和浮窗互通，非当前歌词模糊程度与主歌词和播放器互通，悬浮字号和字距与浮窗设置互通，减少动态效果跟随系统；
 // - 本地数据：保存位置、歌词资源和备份与导出。
 
 struct SettingsPageView: View {
@@ -23,6 +23,8 @@ struct SettingsPageView: View {
     private var showPronunciations = true
     @AppStorage(LyricsPronunciationDisplaySettings.fontSizePreferenceKey)
     private var pronunciationFontSize = LyricsPronunciationDisplaySettings.defaultFontSize
+    @AppStorage(LyricsFocusBlurSettings.radiusPreferenceKey)
+    private var inactiveLyricsBlurRadius = LyricsFocusBlurSettings.defaultRadius
     @AppStorage(FloatingLyricsUnlockSettings.delayPreferenceKey)
     private var floatingLyricsUnlockDelay = FloatingLyricsUnlockSettings.defaultDelay
     @AppStorage(LyricsReadingSettings.resumeDelayPreferenceKey)
@@ -32,6 +34,7 @@ struct SettingsPageView: View {
     @AppStorage(FloatingLyricsSettings.characterSpacingPreferenceKey)
     private var floatingLyricsCharacterSpacing = FloatingLyricsSettings.defaultCharacterSpacing
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @State private var selectedCategory: SettingsCategory
     @State private var isDiagnosticsExpanded = false
     @State private var isResourceManagementPresented = false
@@ -240,6 +243,10 @@ struct SettingsPageView: View {
             Text("作用于主歌词面板与悬浮歌词的逐行注音，调整立即生效。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+            LyricsFocusBlurSettingsControl(
+                radius: $inactiveLyricsBlurRadius,
+                isHighContrast: colorSchemeContrast == .increased
+            )
             Stepper(value: Binding(
                 get: { LyricsReadingSettings.normalized(lyricsResumeDelay) },
                 set: { lyricsResumeDelay = LyricsReadingSettings.normalized($0) }
@@ -308,4 +315,41 @@ struct SettingsPageView: View {
 /// 跨页面导航通知（设置页 → 主视图切到学习歌曲页；避免向下传绑定的绕线）。
 extension Notification.Name {
     static let shinSelectLibraryPage = Notification.Name("shin.selectLibraryPage")
+}
+
+/// 非当前歌词模糊程度调节控件：提供 5 档预设下拉菜单，与歌词选项子菜单共用偏好键。
+private struct LyricsFocusBlurSettingsControl: View {
+    @Binding var radius: Double
+    let isHighContrast: Bool
+
+    private var levelBinding: Binding<LyricsFocusBlurLevel> {
+        Binding(
+            get: { LyricsFocusBlurLevel.nearest(to: radius) },
+            set: { radius = $0.radius }
+        )
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                Text("非当前歌词模糊：")
+                Picker("非当前歌词模糊", selection: levelBinding) {
+                    ForEach(LyricsFocusBlurLevel.allCases) { level in
+                        Text(level.title).tag(level)
+                    }
+                }
+                .pickerStyle(.menu)
+                .labelsHidden()
+                .frame(width: 176, alignment: .leading)
+                .accessibilityLabel("非当前歌词模糊程度")
+                .help("调节播放跟随期间非当前歌词的模糊程度，选择关闭时保持全部清晰；也可在歌词选项菜单中随时切换")
+            }
+            Text(isHighContrast
+                ? "当前系统已开启「增强对比度」，非当前歌词将自动保持清晰。"
+                : "播放并跟随当前歌词时生效，也可在歌词右上角选项菜单中快速切换；暂停、手动浏览或划词时自动恢复清晰。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
 }

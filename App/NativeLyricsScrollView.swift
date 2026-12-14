@@ -25,6 +25,7 @@ struct NativeLyricsScrollView: NSViewRepresentable {
     var waitingPosition: (() -> Int64?)?
     var waitingIsPlaying = false
     var focusesPlayback = false
+    var focusBlurRadius: CGFloat = CGFloat(LyricsFocusBlurSettings.defaultRadius)
     var userDelayMs: Int64 = 0
     var vocabularyOccurrences: [VocabularyOccurrence] = []
     var isClozeMode = false
@@ -244,7 +245,9 @@ final class LyricsScrollView: NSScrollView {
             isClozeMode: value.isClozeMode,
             didRebuild: didRebuild
         )
-        let focusesPlayback = value.focusesPlayback && value.followsPlayback && value.waitingInterval == nil
+        textLayout.manager.blurRadius = value.focusBlurRadius
+        let focusesPlayback = value.focusesPlayback && textLayout.manager.blurRadius > 0
+            && value.followsPlayback && value.waitingInterval == nil
         let animatesFocus = textLayout.focusesPlayback && focusesPlayback && !value.reduceMotion
             && !didRebuild && !interactionChanged && jump?.positioned != false
             && window?.occlusionState.contains(.visible) == true && !textLayout.textView.hasTextSelection
@@ -393,24 +396,31 @@ final class LyricsScrollView: NSScrollView {
         configuration?.onInteraction()
     }
 
-    private func replayableRow(at point: NSPoint) -> LyricsTextLayout.Row? {
+    deinit {
+        frameLink?.invalidate()
+        geometryTimer?.invalidate()
+    }
+}
+
+private extension LyricsScrollView {
+    func replayableRow(at point: NSPoint) -> LyricsTextLayout.Row? {
         guard configuration?.canSeek == true, let row = textLayout.row(at: point), row.timed, !row.isBlank else { return nil }
         return row
     }
 
-    private func hoverableRow(at point: NSPoint) -> LyricsTextLayout.Row? {
+    func hoverableRow(at point: NSPoint) -> LyricsTextLayout.Row? {
         if let replayable = replayableRow(at: point) { return replayable }
         guard textLayout.clozeEnabled || textLayout.focusesPlayback else { return nil }
         return textLayout.nonBlankRow(at: point)
     }
 
-    private func visibleReplayRows() -> ArraySlice<LyricsTextLayout.Row> {
+    func visibleReplayRows() -> ArraySlice<LyricsTextLayout.Row> {
         guard !needsTextLayout, configuration?.canSeek == true else { return [] }
         let visible = contentView.bounds.offsetBy(dx: 0, dy: -textTopInset).insetBy(dx: 0, dy: -40)
         return ArraySlice(textLayout.visibleRows(in: visible).filter { $0.timed && !$0.isBlank })
     }
 
-    private func updateAccessibilityRows() {
+    func updateAccessibilityRows() {
         let rows = visibleReplayRows()
         let visibleIds = Set(rows.map(\.id))
         for id in Set(accessibilityRows.keys).subtracting(visibleIds) { accessibilityRows.removeValue(forKey: id) }
@@ -437,10 +447,5 @@ final class LyricsScrollView: NSScrollView {
         let waitingChildren: [NSView] = waitingIndicator.isHidden ? [] : [waitingIndicator]
         canvas.setAccessibilityChildren([textLayout.textView] + waitingChildren + rows.compactMap { accessibilityRows[$0.id] })
         window?.invalidateCursorRects(for: textLayout.textView)
-    }
-
-    deinit {
-        frameLink?.invalidate()
-        geometryTimer?.invalidate()
     }
 }
