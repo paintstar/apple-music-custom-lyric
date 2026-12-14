@@ -47,16 +47,19 @@ struct LyricsTapSyncClockBadge: View {
             Text(formattedClock)
                 .font(.callout.monospacedDigit().weight(.semibold))
                 .foregroundStyle(clockColor)
+                .lineLimit(1)
                 .frame(minWidth: 74, alignment: .leading)
             if let durationMs, durationMs > 0 {
                 Text("/ \(PlayerBarView.formatDuration(durationMs))")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 4)
         .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 6))
+        .fixedSize()
         .help("当前权威播放进度（拖动下方进度条可快速跳转；未知时显示 --:--.---）")
     }
 
