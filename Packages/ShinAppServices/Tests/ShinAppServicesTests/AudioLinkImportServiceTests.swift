@@ -112,7 +112,7 @@ struct AudioLinkImportServiceTests {
         }
 
         let calls1 = runner.recordedCalls
-        #expect(calls1.count == 2)
+        #expect(calls1.count == 3)
 
         let ytdlpCall = calls1[0]
         #expect(ytdlpCall.executableURL.lastPathComponent == "yt-dlp")
@@ -121,7 +121,14 @@ struct AudioLinkImportServiceTests {
         #expect(containsPair(ytdlpCall.arguments, "--ffmpeg-location", "/mock/bin/ffmpeg"))
         #expect(ytdlpCall.arguments.suffix(2) == ["--", "https://www.bilibili.com/video/BV1test123"])
 
-        let ffmpegCall = calls1[1]
+        let subtitleCall = calls1[1]
+        #expect(subtitleCall.executableURL.lastPathComponent == "yt-dlp")
+        #expect(subtitleCall.arguments.contains("--skip-download"))
+        #expect(subtitleCall.arguments.contains("--write-subs"))
+        #expect(!subtitleCall.arguments.contains("--write-auto-subs"))
+        #expect(containsPair(subtitleCall.arguments, "--cookies-from-browser", "firefox"))
+
+        let ffmpegCall = calls1[2]
         #expect(ffmpegCall.executableURL.lastPathComponent == "ffmpeg")
         #expect(containsPair(ffmpegCall.arguments, "-metadata", "title=Crack0day/Caribdis"))
         #expect(containsPair(ffmpegCall.arguments, "-metadata", "artist=Who are you/Eternum-0.9 \"Remix\""))
@@ -132,6 +139,7 @@ struct AudioLinkImportServiceTests {
         let recordedStages = stages.withLock { $0 }
         #expect(recordedStages.contains(.validating))
         #expect(recordedStages.contains(.downloading(progress: 0.423, detail: "[download]  42.3% of 10.00MiB at 2.00MiB/s")))
+        #expect(recordedStages.contains(.extractingSubtitles))
         #expect(recordedStages.contains(.tagging))
         #expect(recordedStages.contains(.importingToMusic))
 
@@ -182,7 +190,10 @@ struct AudioLinkImportServiceTests {
         #expect(!ytdlpArgs.contains("--add-metadata"))
         #expect(containsPair(ytdlpArgs, "--proxy", "http://127.0.0.1:7890"))
 
-        let ffmpegArgs = runner.recordedCalls[1].arguments
+        let subtitleArgs = runner.recordedCalls[1].arguments
+        #expect(containsPair(subtitleArgs, "--proxy", "http://127.0.0.1:7890"))
+
+        let ffmpegArgs = runner.recordedCalls[2].arguments
         #expect(containsPair(ffmpegArgs, "-ss", "00:05"))
         #expect(containsPair(ffmpegArgs, "-to", "03:45"))
         #expect(containsPair(ffmpegArgs, "-avoid_negative_ts", "make_zero"))

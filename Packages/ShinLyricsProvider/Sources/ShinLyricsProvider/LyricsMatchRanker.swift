@@ -115,7 +115,7 @@ public enum LyricsMatchRanker {
             .map { $0.ranked }
     }
 
-    private static func isInstrumentalVersion(_ title: String) -> Bool {
+    static func isInstrumentalVersion(_ title: String) -> Bool {
         let normalized = title.precomposedStringWithCompatibilityMapping.lowercased()
         return instrumentalVersionPatterns.contains {
             normalized.range(of: $0, options: .regularExpression) != nil
@@ -124,11 +124,33 @@ public enum LyricsMatchRanker {
 
     /// 单个候选打分。
     public static func score(candidate: NeteaseSongCandidate, query: LyricsMatchQuery) -> LyricsMatchScore {
-        let titleMatch = evaluateTitleMatch(candidate: candidate, query: query)
-        let artistMatch = evaluateArtistMatch(candidate: candidate, query: query)
+        scoreCore(
+            input: ScoreInput(
+                title: candidate.title,
+                artists: candidate.artists,
+                durationMs: candidate.durationMs,
+                aliases: candidate.aliases,
+                hasSyncedLyrics: nil
+            ),
+            query: query
+        )
+    }
+
+    struct ScoreInput {
+        let title: String
+        let artists: [String]
+        let durationMs: Int64?
+        let aliases: [String]
+        let hasSyncedLyrics: Bool?
+    }
+
+    /// 多源共享的核心打分实现；`hasSyncedLyrics == false` 时阻断自动高置信并限制置信度最高为 `.medium`。
+    static func scoreCore(input: ScoreInput, query: LyricsMatchQuery) -> LyricsMatchScore {
+        let titleMatch = evaluateTitleMatch(title: input.title, aliases: input.aliases, query: query)
+        let artistMatch = evaluateArtistMatch(artists: input.artists, query: query)
 
         var durationDelta: Int64?
-        if let local = query.durationMs, let remote = candidate.durationMs {
+        if let local = query.durationMs, let remote = input.durationMs {
             durationDelta = abs(local - remote)
         }
 
@@ -146,13 +168,15 @@ public enum LyricsMatchRanker {
         // 自动落位门槛：
         // 1) 歌名精确 + 歌手精确 + 时长不冲突（未知视为通过）；
         // 2) 标题或歌手任一使用跨文字音译匹配（另一项精确或音译）+ 双方时长均已知且差值 ≤3s。
+        // 明确无时间轴的纯文本歌词（hasSyncedLyrics == false）一律不得自动落位，且置信度最高不超过 .medium。
         let durationConflicts = durationDelta.map { $0 > closeDurationToleranceMs } ?? false
         let durationCloseConfirmed = durationDelta.map { $0 <= closeDurationToleranceMs } ?? false
         let exactAutoEligible = titleMatch.exact && artistMatch.exact && !durationConflicts
         let transliterationAutoEligible = (titleMatch.exact || titleMatch.transliteration)
             && (artistMatch.exact || artistMatch.transliteration)
             && durationCloseConfirmed
-        let autoEligible = exactAutoEligible || transliterationAutoEligible
+        let allowsAutoHigh = input.hasSyncedLyrics != false
+        let autoEligible = allowsAutoHigh && (exactAutoEligible || transliterationAutoEligible)
 
         let confidence: MatchConfidence
         if autoEligible {
@@ -191,11 +215,11 @@ public enum LyricsMatchRanker {
     }
 
     private static func evaluateArtistMatch(
-        candidate: NeteaseSongCandidate,
+        artists: [String],
         query: LyricsMatchQuery
     ) -> ArtistMatchResult {
         let queryArtists = artistTokens(query.artist)
-        let candidateArtists = candidate.artists.flatMap(artistTokens)
+        let candidateArtists = artists.flatMap(artistTokens)
         let artistExact = !queryArtists.isEmpty
             && !candidateArtists.isEmpty
             && !Set(queryArtists).isDisjoint(with: candidateArtists)
@@ -203,7 +227,7 @@ public enum LyricsMatchRanker {
         let artistTransliteration: Bool
         if !artistExact {
             let queryRaw = rawArtistSegments(query.artist)
-            let candidateRaw = candidate.artists.flatMap(rawArtistSegments)
+            let candidateRaw = artists.flatMap(rawArtistSegments)
             artistTransliteration = !queryRaw.isEmpty
                 && !candidateRaw.isEmpty
                 && queryRaw.contains { querySegment in
@@ -244,11 +268,12 @@ public enum LyricsMatchRanker {
     }
 
     private static func evaluateTitleMatch(
-        candidate: NeteaseSongCandidate,
+        title: String,
+        aliases: [String],
         query: LyricsMatchQuery
     ) -> TitleMatchResult {
         let queryTitle = normalizeTitle(query.title)
-        let candidateTitle = normalizeTitle(candidate.title)
+        let candidateTitle = normalizeTitle(title)
         let titleExact = !queryTitle.isEmpty && queryTitle == candidateTitle
         let titleContains = !titleExact
             && !queryTitle.isEmpty && !candidateTitle.isEmpty
@@ -263,14 +288,14 @@ public enum LyricsMatchRanker {
             .map(normalizeTitle)
             .flatMap { $0.isEmpty ? nil : $0 }
         let candidateKana = JapaneseRomajiTransliterator
-            .toHiraganaIfLikelyRomaji(candidate.title)
+            .toHiraganaIfLikelyRomaji(title)
             .map(normalizeTitle)
             .flatMap { $0.isEmpty ? nil : $0 }
 
         let titleTransliteration = (!candidateTitle.isEmpty && queryKana == candidateTitle)
             || (!queryTitle.isEmpty && candidateKana == queryTitle)
 
-        let titleAlias = candidate.aliases.contains { alias in
+        let titleAlias = aliases.contains { alias in
             let normalizedAlias = normalizeTitle(alias)
             guard !normalizedAlias.isEmpty else { return false }
             if normalizedAlias == queryTitle || queryKana == normalizedAlias {

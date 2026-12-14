@@ -10,10 +10,10 @@ ShinApple 使用 SwiftUI 构建界面，局部使用 AppKit 管理窗口和歌�
 | `ShinAppleKit` | 领域模型（歌词与生词模型）、播放和存储协议、LRC 解析、Mock |
 | `ShinLyricsEngine` | 纯时间轴查询、歌词分组、偏移换算与单句/AB 播放区间计算 |
 | `ShinAppleData` | GRDB/SQLite 存储（含生词本和 AI 结果缓存）、事务、迁移、备份校验与恢复 |
-| `ShinAppServices` | 导入、关联、编辑、AI 学习协同与本机词典查询、AB 循环状态机、播放与歌词协调、导出（含生词本）与备份工作流，以及本机链接音频下载与标签封装服务 |
+| `ShinAppServices` | 导入、关联、编辑与打轴计算、AI 学习协同与本机词典查询、AB 循环状态机、播放与歌词协调、导出（含生词本）与备份工作流，以及本机链接音频下载、可选 CC 字幕转 LRC 与标签封装服务 |
 | `ShinMusicScript` | 唯一 Music Apple Events 适配层，包含资料库、播放选项、封面读取与本地音频文件入库 |
-| `ShinLyricsProvider` | 唯一网易云 HTTP 获取层，包含候选查询、歌词文本获取、匹配和双语 LRC 合成 |
-| `ShinAIProvider` | 唯一 OpenAI 兼容学习 HTTP 客户端（HTTPS / 本机回环端点）、提示词构造、结构化解析与 macOS 钥匙串凭据存储 |
+| `ShinLyricsProvider` | 唯一在线歌词 HTTP 获取层（网易云与 LRCLIB），包含多源候选查询、歌词文本获取、匹配打分与双语 LRC 合成 |
+| `ShinAIProvider` | 唯一 OpenAI 兼容学习与 DeepSeek 网页搜索（`/v1/tools/search`、`/v1/tools/fetch`）HTTP 客户端（HTTPS / 本机回环端点）、提示词构造、正文提取解析与 macOS 钥匙串凭据存储 |
 
 界面和服务通过注入协议调用播放、存储与歌词获取能力。领域模型和歌词引擎不依赖 SwiftUI、AppKit、播放系统、数据库或网络；网络层不直接写数据库，获取结果复用歌词导入与确认流程。
 
@@ -43,7 +43,7 @@ Music 脚本快照是播放状态和位置的权威来源，所有内部时间�
 
 播放上下文错误以固定阶段和可选数字错误码跨层传递，不携带系统原始错误、曲目字段或脚本文本。建立、启动及随机确认失败与原来源不可用分别说明；建立失败后继续读取 Music 的实际当前列表，不把浏览页的筛选结果当成已经生效的待播列表。
 
-文件 `sourceOffsetMs` 与用户 `userDelayMs` 独立保存，生效时间为 `line.startMs − sourceOffsetMs + userDelayMs`。正用户偏移表示延后；显示、点击跳转和导出共用换算。未打轴的行保留为静态文本，不冒充同步行。
+文件 `sourceOffsetMs` 与用户 `userDelayMs` 独立保存，生效时间为 `line.startMs − sourceOffsetMs + userDelayMs`。正用户偏移表示延后；显示、点击跳转、打轴和导出共用换算。未打轴的行保留为静态文本，不冒充同步行。
 
 用户偏移命令捕获当前绑定与文档 revision，并按调用顺序保存。存储事务重验目标，仅修改仍匹配的现有绑定偏移；换绑、解绑或人工编辑后拒绝旧命令，不创建绑定或回写关联字段。切歌后已提交的合法命令仍保存原歌词，错误提示按界面生命周期失效，不影响新歌曲。
 
@@ -67,7 +67,7 @@ Music 脚本快照是播放状态和位置的权威来源，所有内部时间�
 
 歌词文档和行使用稳定 UUID，翻译绑定具体行及文本 revision，不能依赖数组位置。Music persistent ID 使用 `music-script:persistent:` 命名空间；旧备份的目录身份仍可读，不将两类标识混用，也不按歌名自动合并。
 
-网络歌词包含来源、外部引用、匹配方式和获取时 revision 等注记。手动与自动获取统一排除标题明确标注伴奏、伴奏版或独立英文单词 Instrument / Instrumental（可接「版」）的候选，不根据歌手或专辑推断。其余候选保留歌名中的版本文本，总分相同时按未舍入的时长差从小到大排列，已知差值优先，仍相同则保留搜索返回顺序。自动获取只处理用户已配置播放列表的成员变化，有绑定的歌曲跳过；低置信匹配进入待确认列表。移出全部已选播放列表时，只有自动落位、获取后未编辑且没有人工翻译的文档可被自动清理。手动导入、用户确认和人工编辑内容均受保护。
+歌词库获取、DeepSeek 网页搜索与视频字幕导入的歌词均通过 `FetchProvenance` 记录来源（`netease`、`lrclib`、`deepseek-web`、`video-subtitle`）、带命名空间的外部引用（如 `netease:song:<id>`、`lrclib:track:<id>`）、匹配方式与获取时 revision 等注记，界面据此展示统一来源名称。在线获取弹窗分为「歌词库」与「DeepSeek 网页搜索」两种模式，「歌词库」支持在「全部来源 / 网易云 / LRCLIB」间切换并展示来源与同步/纯文本标识；手动与自动获取统一排除标题明确标注伴奏、伴奏版或独立英文单词 Instrument / Instrumental（可接「版」）的候选，不根据歌手或专辑推断。其余候选保留歌名中的版本文本，多源总分相同时优先有时间轴（非明确纯文本）候选，其次按未舍入的时长差从小到大排列（已知差值优先），仍相同则保留输入顺序。自动获取只处理用户已配置播放列表的成员变化，有绑定的歌曲跳过；检索优先查网易云（含日语罗马音转假名回退），未命中高置信同步词时再回退查 LRCLIB 合并打分。仅带同步时间轴的候选允许高置信自动落位，明确无时间轴的纯文本歌词强制不进入自动落位（最高降至中置信），与低置信匹配一并进入待确认列表。移出全部已选播放列表时，只有自动落位、获取后未编辑且没有人工翻译的文档可被自动清理。手动导入、用户确认和人工编辑内容均受保护。
 
 当前歌词面板同时订阅数据层提供的数据库文件变更流。数据库与 WAL 的文件事件合并为有限通知，并监视目录以重新绑定被重建的文件；同连接、其他连接及同机其他实例的提交都能触发当前曲目关联重读，不依赖切歌或整轮自动获取完成。订阅随换库、退出和模型释放取消；刷新任务核对当前面板、曲目键和 epoch，旧库通知不进入新面板。普通播放位置采样仍只更新同步协调器，不读取数据库，也没有定时轮询。无本地歌词时提供只重读本地关联的手动入口，不联网获取或按歌名匹配。
 
@@ -81,7 +81,9 @@ Music 脚本快照是播放状态和位置的权威来源，所有内部时间�
 
 `ShinAIProvider` 将网络出站严格限定在 `OpenAICompatibleClient.swift`（采用 ephemeral `URLSession`，测试经 `URLProtocol` 拦截），并由 `validatedEndpointURL` 校验仅接受 `https` 协议或本地回环地址（`localhost` / `127.0.0.1` / `::1`）的 `http` 协议，禁止内嵌凭据。API Key 由 `SystemKeychainCredentialStore` 保存在 macOS 钥匙串（Service 常量 `com.shinapple.ai-credentials`），不写入 `UserDefaults`、`lyrics.sqlite`、JSON 备份或日志；非敏感预设、Base URL、模型名与注音偏好独立保存在 `UserDefaults`（`AIServiceSettingsStore`）。发送给 AI 服务的内容限于当前任务所需的歌词、学习上下文和用户问题，搜词任务仅使用曲目名称和作者。请求不读取或发送音乐库清单或 Cookie。Mock 模式使用 `InMemoryAICredentialStore` 与内置虚构学习客户端，不触碰真实钥匙串或网络。
 
-导入预览、歌词编辑器与歌词面板菜单均可主动生成注音与译文。批量任务默认补齐缺失项，已有内容会直接展示，逐行选中后可请求重新生成。`AIStudyWorkflowService` 与 `LyricsStudyService` 按稳定 `lineId` 对齐结果，确认写入时核对文档 `expectedRevision`。修改原文后，对应译文、逐行注音与整句笔记标记为待复核。
+当歌词库未命中且当前 AI 配置为 DeepSeek 预设、官方主机 `api.deepseek.com` 或自定义本地回环端点时，用户可在在线获取弹窗主动切换至「DeepSeek 网页搜索」模式。该能力仍严格经 `OpenAICompatibleClient.swift` 调用 `/v1/tools/search` 与 `/v1/tools/fetch` 并分两步执行：第一步仅以用户输入的歌名和歌手检索候选网页（校验 `http`/`https` 地址并拒绝内嵌凭据），展示页面标题、域名与摘要供用户人工选源；第二步抓取选定页面 Markdown 正文（空内容或短于 20 字符直接拦截，超过 24,000 字符截断并告警）后交由模型仅提取歌词正文与可选双语拆分，严禁补全缺失段落或捏造时间戳，若源网页无时间标签而模型擅自生成 `[mm:ss]` 时间戳则由 `AIWebLyricsCodec` 自动剥离并告警。结果附 `deepseek-web`（展示名「DeepSeek 网页搜索」）来源注记进入导入预览，经用户确认后落库；Mock 模式纯离线返回虚构网页候选与纯文本歌词。
+
+导入预览、歌词编辑器与歌词面板菜单均可主动生成注音与译文。导入预览页顶部以状态胶囊直观展示行数、时间轴、译文与注音就绪状态，并通过快速补全入口直达「AI 生成译文」「AI 生成注音」；当歌词包含未打轴行时，底栏提供「保存并开始打轴」主按钮，保存后由导入弹窗收起回调（`handleImportSheetDismissed`）无缝打开歌词编辑器并直接进入「空格打轴」模式。批量任务默认补齐缺失项，已有内容会直接展示，逐行选中后可请求重新生成。`AIStudyWorkflowService` 与 `LyricsStudyService` 按稳定 `lineId` 对齐结果，确认写入时核对文档 `expectedRevision`。修改原文后，对应译文、逐行注音与整句笔记标记为待复核。
 
 `lyrics.sqlite` v5 添加 `aiStudyCache`，按文档 ID 与任务输入摘要保存校验通过的生成结果。摘要覆盖实际发送的行 ID、文本与上下文、任务参数、服务端点、模型和提示词版本。缓存按 7 天有效期和每库 20 MiB 结果载荷上限淘汰，随文档删除清理。学习资料备份和搬运学习资料到空目录均排除缓存。v6 新增缓存代次，清空缓存的事务同时更新代次。清空前已发出的请求返回后，其结果仅供当前预览使用。
 
@@ -95,10 +97,12 @@ Music 脚本快照是播放状态和位置的权威来源，所有内部时间�
 
 单句循环与 AB 选段复读共用时间轴引擎与权威播放快照：`LyricsTimelineIndex.playbackSegment` 按统一公式 `line.startMs − sourceOffsetMs + userDelayMs` 计算生效 `[startMs, endMs)` 区间（末句要求已知 `durationMs`）；`LyricsABLoopEvaluator` 仅在 `.playing` 且匹配当前曲目键、`trackEpoch` 与 `documentId` 时，于越过区间终点后按冷却时间防抖发出 `seekTo`，切歌、换绑或编辑挂起时自动清除循环状态。
 
+歌词编辑器提供显式「空格打轴」模式，无时间轴歌词面板顶部亦展示快捷行动条，可一键进入「空格打轴」或直达 AI 补齐译文/注音。打轴模式通过 `LyricsTapSyncPlaybackBridge` 复用宿主权威播放快照与有上限单调时钟插值（未知播放位置返回 `nil`，绝不伪造 0），并由 `LyricsTapSyncCalculator` 直接复用 `LyricsTimelineIndex` 的统一偏移换算逻辑反算行存储时间（`max(0, playbackPositionMs − reactionCompensationMs + sourceOffsetMs − userDelayMs)`）与正向换算试听跳转目标。普通编辑模式不注册窗口级空格热键；仅显式进入打轴模式后安装 `LyricsTapSyncKeyMonitor`（AppKit 本地键盘监听），限定编辑器为关键窗口、无模态弹窗/子 sheet 且无文本输入焦点时响应空格打轴推进、提前补偿、跳过空行、上下切行、退格清除/回退、快退 3 秒与草稿撤销/重做，退出模式、窗口消失或对象释放时立即 `NSEvent.removeMonitor` 清理。每次打轴经 `LyricsEditingService.setLineStartMs`（默认 `coalesce = false`）按稳定 `lineId` 生成独立草稿撤销点，支持串行撤销与显式保存提交；全部目标行打轴完成后展示完成条，可顺手一键触发 AI 生成译文/注音或直接保存。
+
 ## 边界
 
-Music 脚本使用固定代码和受验证参数，不拼接用户文本为可执行代码；本地音频导入经 `ShinMusicScript` 校验安全 ASCII `.m4a` 路径并由公开 Apple Events 入库。网易云获取仅经 `ShinLyricsProvider` 访问集中定义的两个域名，匿名、限速，只查询歌曲信息与歌词文本；歌词端点并非官方公开 API，失败需明确呈现。AI 学习文本请求仅经 `ShinAIProvider/OpenAICompatibleClient.swift` 访问用户配置的 HTTPS 或本地回环 OpenAI 兼容端点。
+Music 脚本使用固定代码和受验证参数，不拼接用户文本为可执行代码；本地音频导入经 `ShinMusicScript` 校验安全 ASCII `.m4a` 路径并由公开 Apple Events 入库。在线歌词获取仅经 `ShinLyricsProvider` 访问集中定义的三个域名（`music.163.com`、`interface3.music.163.com` 与 `lrclib.net`），匿名、串行限速（LRCLIB 禁用 Cookie），只查询歌曲信息与歌词文本；外部端点响应异常或结构变化需明确呈现。AI 学习文本请求与 DeepSeek 网页搜索（`/v1/tools/search`、`/v1/tools/fetch`）仅经 `ShinAIProvider/OpenAICompatibleClient.swift` 访问用户配置的 HTTPS 或本地回环 OpenAI 兼容端点，禁用 Cookie 且仅允许同源重定向。
 
-链接音频导入的子进程调用仅限 `ShinAppServices` 中的 `AudioLinkImportService.swift`，通过 `Foundation.Process` 参数数组（禁止 shell 拼接）调用本机安装的 `yt-dlp` 与 `ffmpeg` 完成下载与元数据封装；若用户提供浏览器或 `cookies.txt` 来源，仅透传对应 CLI 参数或文件路径，应用不读取、日志输出或持久化 Cookie 内容。音频文件先落位到 `~/Library/Application Support/ShinApple/ImportedAudio/`，入库后若确认「音乐」App 已复制到媒体目录则清理暂存，否则保留源文件以防断链。
+链接音频导入的子进程调用仅限 `ShinAppServices` 中的 `AudioLinkImportService.swift`，通过 `Foundation.Process` 参数数组（禁止 shell 拼接）调用本机安装的 `yt-dlp` 与 `ffmpeg` 完成音频下载、可选人工 CC 字幕提取与元数据封装；字幕提取使用 `--skip-download --write-subs --sub-format vtt/srt/best --sub-langs all,-live_chat`（不抓自动机翻字幕），任何缺失或解析失败仅提示且绝不阻断音频入库，提取到的 `.vtt` / `.srt` 由纯本地 `SubtitleToLRCConverter` 结合首尾裁剪区间滤除越界句并将起点平移对齐后转为标准 LRC，经导入预览（带 `video-subtitle` 来源注记）确认写入。若用户提供浏览器或 `cookies.txt` 来源，仅透传对应 CLI 参数或文件路径，应用不读取、日志输出或持久化 Cookie 内容。音频文件先落位到 `~/Library/Application Support/ShinApple/ImportedAudio/`，入库后若确认「音乐」App 已复制到媒体目录则清理暂存，否则保留源文件以防断链。
 
 学习资料与获取结果存于本机，无遥测或上传。数据操作使用事务、revision 与增量迁移，细节见 [数据迁移](migration.md)。测试通过 Mock 和注入会话隔离 Music、网络、外部工具与真实用户数据。

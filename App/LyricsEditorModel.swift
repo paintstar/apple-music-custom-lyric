@@ -33,14 +33,24 @@ final class LyricsEditorModel: ObservableObject {
     @Published var lineMessages: [UUID: String] = [:]
     /// 时间输入框的原始文本（key = line.id）；正在编辑的行保留用户原文。
     @Published private(set) var timeInputs: [UUID: String] = [:]
+    /// 随播放敲空格打轴状态（普通编辑模式下保持关闭，绝不干扰输入）。
+    @Published var tapSync = LyricsTapSyncState()
 
     /// 保存成功后的回调（宿主用于刷新歌词面板）。
     var onDidCommit: (() -> Void)?
+    /// 打轴模式读取宿主权威播放时钟与控制的桥接（由宿主打开编辑器时安装）。
+    var playbackBridge: LyricsTapSyncPlaybackBridge?
+    /// 当前编辑文档的源文件偏移（毫秒）；用于打轴与试听跳转的统一换算。
+    var documentSourceOffsetMs: Int64 = 0
+    /// 编辑会话代际与串行打轴写入链，确保快速连敲空格顺序一致且关闭/重开不污染新会话。
+    var editSessionEpoch: UInt64 = 0
+    var tapSyncSerialTask: Task<Void, Never>?
+    var pendingTapSyncStartMs: [UUID: Int64?] = [:]
 
     let store: GRDBLyricsStore
     let isMock: Bool
     private(set) var aiStudyDraftCache = AIStudyPreviewCache()
-    private let service: LyricsEditingService
+    let service: LyricsEditingService
     /// 最近一次打开的文档 id（冲突后「重新载入」复用）。
     private var lastOpenedDocumentId: UUID?
 
@@ -73,19 +83,30 @@ final class LyricsEditorModel: ObservableObject {
     // MARK: - 打开 / 关闭 / 放弃
 
     /// 打开编辑器（读取库内文档生成草稿）。
-    func open(documentId: UUID) async {
+    func open(documentId: UUID, enterTapSyncOnOpen: Bool = false) async {
+        let sessionEpoch = resetTapSyncSession(exitMode: true)
         aiStudyDraftCache = AIStudyPreviewCache()
+        isSaving = false
         phase = .loading
         alertMessage = nil
         lineMessages = [:]
+        sharedBindingCount = 0
+        documentSourceOffsetMs = 0
         lastOpenedDocumentId = documentId
         do {
             let opened = try await service.openEditor(documentId: documentId)
+            guard editSessionEpoch == sessionEpoch else { return }
+            documentSourceOffsetMs = await service.currentWorkingDocument()?.sourceOffsetMs ?? 0
+            guard editSessionEpoch == sessionEpoch else { return }
             snapshot = opened
             timeInputs = Self.initialTimeInputs(for: opened)
             phase = .editing
-            await refreshSharedBindingCount()
+            if enterTapSyncOnOpen {
+                enterTapSyncMode()
+            }
+            await refreshSharedBindingCount(expectedEpoch: sessionEpoch)
         } catch {
+            guard editSessionEpoch == sessionEpoch else { return }
             snapshot = nil
             phase = .closed
             alertMessage = "无法打开歌词编辑器：\(ErrorText.describe(error))"
@@ -93,25 +114,33 @@ final class LyricsEditorModel: ObservableObject {
     }
 
     /// 结束编辑会话（放弃未保存修改——调用方必须已通过确认或无修改）。
-    /// 幂等。
+    /// 幂等。先同步推进会话代际并清空 UI 状态，再释放服务层草稿，防止覆盖后续新会话。
     func close() async {
+        _ = resetTapSyncSession(exitMode: true)
         aiStudyDraftCache = AIStudyPreviewCache()
-        await service.closeEditor()
+        isSaving = false
         snapshot = nil
         timeInputs = [:]
         lineMessages = [:]
+        sharedBindingCount = 0
+        documentSourceOffsetMs = 0
         phase = .closed
+        await service.closeEditor()
     }
 
     /// 放弃未保存修改（不关闭编辑器）：回到打开时（或上次保存后）的状态。
     func discardEdits() async {
+        let sessionEpoch = resetTapSyncSession(exitMode: false)
         aiStudyDraftCache = AIStudyPreviewCache()
         await service.discard()
-        guard let restored = await service.currentSnapshot() else { return }
+        guard editSessionEpoch == sessionEpoch else { return }
+        guard let restored = await service.currentSnapshot(),
+              editSessionEpoch == sessionEpoch else { return }
         snapshot = restored
         timeInputs = Self.initialTimeInputs(for: restored)
         lineMessages = [:]
         alertMessage = nil
+        reconcileTapSyncCursor()
     }
 
     /// 冲突等场景下的「载入库中最新版本」：关闭会话后按原文档重新打开
@@ -213,17 +242,29 @@ final class LyricsEditorModel: ObservableObject {
     /// 显式保存（唯一写库提交点）。成功后通知宿主刷新面板。
     func save() async {
         guard isEditing, !isSaving else { return }
+        let sessionEpoch = editSessionEpoch
         isSaving = true
         alertMessage = nil
-        defer { isSaving = false }
+        defer {
+            if editSessionEpoch == sessionEpoch {
+                isSaving = false
+            }
+        }
+        await waitForPendingTapSyncWork()
+        guard editSessionEpoch == sessionEpoch, isEditing else { return }
         do {
             let committed = try await service.commitChanges()
+            guard editSessionEpoch == sessionEpoch else { return }
             snapshot = committed
             timeInputs = Self.initialTimeInputs(for: committed)
             lineMessages = [:]
-            await refreshSharedBindingCount()
+            tapSync.feedbackMessage = nil
+            reconcileTapSyncCursor()
+            await refreshSharedBindingCount(expectedEpoch: sessionEpoch)
+            guard editSessionEpoch == sessionEpoch else { return }
             onDidCommit?()
         } catch {
+            guard editSessionEpoch == sessionEpoch else { return }
             // 冲突/失败：草稿保留；冲突提示用户可重新载入或重试。
             alertMessage = ErrorText.describe(error)
         }
@@ -253,19 +294,22 @@ final class LyricsEditorModel: ObservableObject {
     /// 统一执行入口：成功则更新快照；失败转中文提示。
     /// preserveTimeInputOf：该行时间输入框保留用户正在输入的原文，
     /// 其余行按快照重算显示文本（撤销/重做/提交后时间框同步）。
-    private func perform(
+    func perform(
         preserveTimeInputOf preserved: UUID? = nil,
         _ operation: () async throws -> LyricsEditingSnapshot
     ) async {
+        let epoch = editSessionEpoch
         do {
             let snapshot = try await operation()
+            guard editSessionEpoch == epoch else { return }
             apply(snapshot, preservingTimeInputOf: preserved)
         } catch {
+            guard editSessionEpoch == epoch else { return }
             alertMessage = ErrorText.describe(error)
         }
     }
 
-    private func apply(
+    func apply(
         _ snapshot: LyricsEditingSnapshot, preservingTimeInputOf preserved: UUID?
     ) {
         self.snapshot = snapshot
@@ -285,13 +329,20 @@ final class LyricsEditorModel: ObservableObject {
         if preserved == nil {
             lineMessages = [:]
         }
+        reconcileTapSyncCursor()
     }
 
-    private func refreshSharedBindingCount() async {
-        sharedBindingCount = (try? await service.bindingsSharingCurrentDocument())?.count ?? 0
+    private func refreshSharedBindingCount(expectedEpoch: UInt64) async {
+        let count = (try? await service.bindingsSharingCurrentDocument())?.count ?? 0
+        guard editSessionEpoch == expectedEpoch else { return }
+        sharedBindingCount = count
     }
+}
 
-    private static func initialTimeInputs(
+// MARK: - 时间输入静态辅助
+
+private extension LyricsEditorModel {
+    static func initialTimeInputs(
         for snapshot: LyricsEditingSnapshot
     ) -> [UUID: String] {
         Dictionary(
@@ -301,7 +352,7 @@ final class LyricsEditorModel: ObservableObject {
         )
     }
 
-    private static func failureHint(_ failure: LyricTimeInputParser.Failure) -> String {
+    static func failureHint(_ failure: LyricTimeInputParser.Failure) -> String {
         switch failure {
         case .malformed:
             return "支持 [mm:ss.fff]、秒（12.5）或毫秒（1250ms）；留空表示未打轴"
@@ -330,6 +381,8 @@ extension LyricsEditorModel {
         modelName: String?,
         expectedDocument: LyricDocument
     ) async throws {
+        guard isEditing else { throw AIStudyWorkflowError.cancelled }
+        let expectedEpoch = editSessionEpoch
         let snapshot: LyricsEditingSnapshot
         switch task {
         case .pronunciation(let style):
@@ -346,6 +399,9 @@ extension LyricsEditorModel {
             )
         }
         try Task.checkCancellation()
+        guard editSessionEpoch == expectedEpoch, isEditing else {
+            throw AIStudyWorkflowError.cancelled
+        }
         apply(snapshot, preservingTimeInputOf: nil)
     }
 }

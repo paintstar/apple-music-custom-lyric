@@ -1,8 +1,8 @@
 // swift-tools-version: 6.0
 import PackageDescription
 
-// 网易云歌曲信息与歌词文本获取层，全项目唯一 HTTP 模块。
-// 访问 music.163.com 与 interface3.music.163.com，不依赖存储或 UI。
+// 在线歌曲信息与歌词文本获取层（网易云与 LRCLIB）。
+// 仅访问 music.163.com、interface3.music.163.com 与 lrclib.net，不依赖存储或 UI。
 let package = Package(
     name: "ShinLyricsProvider",
     platforms: [

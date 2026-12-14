@@ -2,8 +2,8 @@
 # scripts/audit-outbound.sh — 现行脚本路线的出站与播放边界静态审计
 #
 # App 与各包（含测试）禁止直接网络/子进程调用；本地歌词不通过这些原语出站。
-# ShinLyricsProvider 是唯一允许 HTTP 出站的模块
-# （仅 music.163.com 与 interface3.music.163.com）；测试经 URLProtocol 拦截，不打真实网络。
+# ShinLyricsProvider 是唯一允许歌词 HTTP 出站的模块
+# （仅 music.163.com、interface3.music.163.com 与 lrclib.net）；测试经 URLProtocol 拦截，不打真实网络。
 # Packages/ShinAppServices/Sources/ShinAppServices/AudioLinkImportService.swift 是唯一允许使用
 # Foundation.Process 的文件，仅通过参数数组（禁止 shell）调用本机 yt-dlp 与 ffmpeg。
 # MusicKit 与私有播放 API 禁止使用；Apple Events 原语只能位于 ShinMusicScript。
@@ -65,14 +65,37 @@ import re
 from urllib.parse import urlsplit
 
 root = Path("Packages/ShinLyricsProvider")
-client = root / "Sources/ShinLyricsProvider/NeteaseLyricsClient.swift"
-allowed_hosts = {"music.163.com", "interface3.music.163.com"}
-expected_constants = {
-    "apiHost": "music.163.com",
-    "eapiHost": "interface3.music.163.com",
-    "searchPath": "/api/search/get",
-    "eapiLyricPath": "/eapi/song/lyric",
-    "eapiLyricAPIPath": "/api/song/lyric",
+sources_dir = root / "Sources"
+netease_client = root / "Sources/ShinLyricsProvider/NeteaseLyricsClient.swift"
+lrclib_client = root / "Sources/ShinLyricsProvider/LRCLibLyricsClient.swift"
+lrclib_tests = root / "Tests/ShinLyricsProviderTests/LRCLibLyricsClientTests.swift"
+allowed_urlsession_files = {netease_client, lrclib_client}
+allowed_hosts = {"music.163.com", "interface3.music.163.com", "lrclib.net"}
+expected_lrclib_user_agent = "ShinApple/1.0 (https://github.com/paintstar/apple-music-custom-lyric)"
+lrclib_user_agent_literal = f'"{expected_lrclib_user_agent}"'
+
+expected_client_constants = {
+    netease_client: {
+        "apiHost": "music.163.com",
+        "eapiHost": "interface3.music.163.com",
+        "searchPath": "/api/search/get",
+        "eapiLyricPath": "/eapi/song/lyric",
+        "eapiLyricAPIPath": "/api/song/lyric",
+    },
+    lrclib_client: {
+        "apiHost": "lrclib.net",
+        "searchPath": "/api/search",
+        "getPathPrefix": "/api/get/",
+        "userAgent": expected_lrclib_user_agent,
+    },
+}
+allowed_host_assignments = {
+    netease_client: {"Self.apiHost", "Self.eapiHost"},
+    lrclib_client: {"Self.apiHost"},
+}
+allowed_path_assignments = {
+    netease_client: {"Self.searchPath", "Self.eapiLyricPath"},
+    lrclib_client: {"Self.searchPath", "Self.getPathPrefix + String(trackId)"},
 }
 failures = 0
 
@@ -81,11 +104,15 @@ def fail(path, number, reason):
     failures += 1
     print(f"  FAIL {path}:{number} {reason}")
 
-text = client.read_text()
-for name, value in expected_constants.items():
-    pattern = rf'\bstatic let {name} = "{re.escape(value)}"'
-    if len(re.findall(pattern, text)) != 1:
-        fail(client, 0, f"缺少集中常量 {name}，或定义不唯一")
+for client_path, constants in expected_client_constants.items():
+    if not client_path.is_file():
+        fail(client_path, 0, "缺少歌词客户端文件")
+        continue
+    text = client_path.read_text()
+    for name, value in constants.items():
+        pattern = rf'\bstatic let {name} = "{re.escape(value)}"'
+        if len(re.findall(pattern, text)) != 1:
+            fail(client_path, 0, f"缺少集中常量 {name}，或定义不唯一")
 
 # HTTP 出站例外不包括下载、上传、原始 socket、子进程或账号凭据。
 forbidden = re.compile(
@@ -96,27 +123,41 @@ forbidden = re.compile(
 for path in sorted(root.rglob("*.swift")):
     if ".build" in path.parts or ".swiftpm" in path.parts:
         continue
+    is_source_file = sources_dir in path.parents
     for number, line in enumerate(path.read_text().splitlines(), 1):
         if line.lstrip().startswith("//"):
             continue
+        if is_source_file and "URLSession" in line and path not in allowed_urlsession_files:
+            fail(path, number, "Sources 中 URLSession 仅允许出现在 NeteaseLyricsClient.swift 与 LRCLibLyricsClient.swift")
         if forbidden.search(line):
             fail(path, number, "出现歌词 HTTP 例外之外的出站或凭据原语")
-        for match in re.finditer(r'https?://[^\s"<>]+', line):
+        line_for_url_check = line
+        if path in {lrclib_client, lrclib_tests} and lrclib_user_agent_literal in line:
+            # LRCLIB 客户端规范要求 User-Agent 携带项目标识 URL；仅作为请求头标识，不作为出站目标。
+            if path == lrclib_client and "static let userAgent =" not in line:
+                fail(path, number, "LRCLIB 项目标识 URL 仅允许出现在 userAgent 集中常量中")
+            line_for_url_check = line.replace(lrclib_user_agent_literal, '""')
+        for match in re.finditer(r'https?://[^\s"<>]+', line_for_url_check):
             if urlsplit(match.group()).hostname not in allowed_hosts:
                 fail(path, number, "URL 目标不在精确 host 白名单")
         host_assignment = re.search(r'\.host\s*=(?!=)\s*(.*)', line)
         if host_assignment and (
-            path != client or host_assignment.group(1).strip() not in {"Self.apiHost", "Self.eapiHost"}
+            path not in allowed_host_assignments
+            or host_assignment.group(1).strip() not in allowed_host_assignments[path]
         ):
             fail(path, number, "host 必须引用客户端集中常量")
-        path_assignment = re.search(r'components\.path\s*=(?!=)\s*(.*)', line)
+        if is_source_file:
+            path_assignment = re.search(r'\.path\s*=(?!=)\s*(.*)', line)
+        else:
+            path_assignment = re.search(r'components\.path\s*=(?!=)\s*(.*)', line)
         if path_assignment and (
-            path != client or path_assignment.group(1).strip() not in {"Self.searchPath", "Self.eapiLyricPath"}
+            path not in allowed_path_assignments
+            or path_assignment.group(1).strip() not in allowed_path_assignments[path]
         ):
             fail(path, number, "请求 path 必须引用搜索或歌词集中常量")
 if failures:
     raise SystemExit(1)
-print("  通过：两项精确 host 白名单、搜索/歌词端点与出站原语符合当前匿名获取范围。")
+print("  通过：三项精确 host 白名单、URLSession 范围、搜索/歌词端点与出站原语符合当前匿名获取范围。")
 AUDIT_PY
 then
   :
@@ -286,7 +327,7 @@ fi
 echo ""
 if [ "$FAILURES" -eq 0 ]; then
   echo "audit-outbound：通过。播放集成限于 ShinMusicScript → 本机 Music.app 公开脚本；"
-  echo "网络出站限于 ShinLyricsProvider → music.163.com / interface3.music.163.com（搜索与歌词文本），"
+  echo "网络出站限于 ShinLyricsProvider → music.163.com / interface3.music.163.com / lrclib.net（搜索与歌词文本），"
   echo "以及 ShinAIProvider/OpenAICompatibleClient.swift → 用户配置的 HTTPS/本地回环 OpenAI 兼容端点；"
   echo "本地子进程限于 AudioLinkImportService.swift → 本机 yt-dlp / ffmpeg 参数数组调用；"
   echo "其余源码未发现网络/子进程原语。静态检查不替代真实 Music 人工验证。"

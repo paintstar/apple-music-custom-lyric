@@ -114,7 +114,9 @@ struct ContentView: View {
                 hasSavedPresentation = true
             }
         }
-        .sheet(isPresented: $model.isImportPresented) { if let flow = model.importFlow { ImportFlowView(flow: flow) } }
+        .sheet(isPresented: $model.isImportPresented, onDismiss: { model.handleImportSheetDismissed() }, content: {
+            if let flow = model.importFlow { ImportFlowView(flow: flow) }
+        })
         .sheet(isPresented: $model.isLyricsFetchPresented) {
             if let fetchModel = model.lyricsFetchModel {
                 NeteaseLyricsFetchView(model: fetchModel, isMock: model.isMock,

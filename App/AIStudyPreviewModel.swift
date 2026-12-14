@@ -82,8 +82,10 @@ final class AIStudyPreviewModel: ObservableObject {
         settingsStore: AIServiceSettingsStore = AIServiceSettingsStore(),
         credentialStore: (any AICredentialStoring)? = nil,
         draftCache: AIStudyPreviewCache? = nil,
+        initialTask: TaskOption = .pronunciation,
         onApplied: (() -> Void)? = nil
     ) {
+        self.selectedTaskOption = initialTask
         self.document = document
         self.songTitle = songTitle
         self.artist = artist

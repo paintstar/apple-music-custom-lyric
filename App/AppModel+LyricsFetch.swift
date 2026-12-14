@@ -27,8 +27,8 @@ extension AppModel {
                 artist: artistHint,
                 durationMs: snapshot.durationMs ?? selectedSong?.durationMs
             ),
-            onDelivered: { [weak self] lyrics, provenance, target in
-                self?.handleFetchedLyrics(lyrics, provenance: provenance, target: target)
+            onDelivered: { [weak self] delivery, target in
+                self?.handleFetchedLyrics(delivery, target: target)
             }
         )
     }
@@ -54,8 +54,8 @@ extension AppModel {
                 durationHintMs: nil
             ),
             matchQuery: LyricsMatchQuery(title: item.title, artist: item.artist, durationMs: nil),
-            onDelivered: { [weak self] lyrics, provenance, target in
-                self?.handleFetchedLyrics(lyrics, provenance: provenance, target: target)
+            onDelivered: { [weak self] delivery, target in
+                self?.handleFetchedLyrics(delivery, target: target)
                 Task { await self?.autoFetch?.resolvePending(trackKey: item.trackKey) }
             }
         )
@@ -65,7 +65,7 @@ extension AppModel {
     func presentFetchSheet(
         target: ImportSessionTarget,
         matchQuery: LyricsMatchQuery,
-        onDelivered: @escaping (NeteaseLyrics, FetchProvenance, ImportSessionTarget) -> Void
+        onDelivered: @escaping (FetchedLyricsDelivery, ImportSessionTarget) -> Void
     ) {
         let service: any LyricsFetchServicing = isMock
             ? MockLyricsFetchService() : LiveLyricsFetchService()
@@ -75,29 +75,36 @@ extension AppModel {
             target: target,
             isMock: isMock
         )
-        fetchModel.onDelivered = { lyrics, provenance in
-            onDelivered(lyrics, provenance, target)
+        fetchModel.onDelivered = { delivery in
+            onDelivered(delivery, target)
         }
         lyricsFetchModel = fetchModel
         isLyricsFetchPresented = true
     }
 
-    /// 取词完成：合成双语 LRC，关获取弹窗、开导入预览（既有 ingest → 确认链路，
+    /// 取词完成：合成双语 LRC（或纯文本直通），关获取弹窗、开导入预览（既有 ingest → 确认链路，
     /// 用户确认才写库；写库文档带来源注记）。
     func handleFetchedLyrics(
-        _ lyrics: NeteaseLyrics,
-        provenance: FetchProvenance,
+        _ delivery: FetchedLyricsDelivery,
         target: ImportSessionTarget
     ) {
-        guard let flow = importFlow else { return }
+        guard !isTerminating, let flow = importFlow else { return }
         let merged = BilingualLRCSynthesizer.synthesizeWithStatus(
-            originalLRC: lyrics.originalLRC,
-            translatedLRC: lyrics.translatedLRC
+            originalLRC: delivery.originalLRC,
+            translatedLRC: delivery.translatedLRC
         )
         isLyricsFetchPresented = false
         isImportPresented = true
-        Task {
-            await flow.openSession(target: target, provenance: provenance, fetchedLyrics: merged)
+        importTask?.cancel()
+        importTask = Task { [weak self] in
+            guard self?.isTerminating == false, !Task.isCancelled else { return }
+            await flow.openSession(
+                target: target,
+                provenance: delivery.provenance,
+                fetchedLyrics: merged,
+                preferredBilingualMode: delivery.preferredBilingualMode,
+                warnings: delivery.warnings
+            )
         }
     }
 
@@ -156,6 +163,9 @@ extension AppModel {
         created.onImportManualLyrics = { [weak self] track in
             self?.beginManualImport(for: track)
         }
+        created.onImportExtractedSubtitle = { [weak self] track, subtitle in
+            self?.beginSubtitleImport(for: track, subtitle: subtitle)
+        }
         audioLinkImportModel = created
         return created
     }
@@ -173,7 +183,7 @@ extension AppModel {
         NotificationCenter.default.post(name: .shinSelectAudioLinkImportPage, object: nil)
     }
 
-    /// 为新入库曲目发起网易云在线搜词（固定该曲目的 trackRef，不随当前播放变化）。
+    /// 为新入库曲目发起在线多源搜词（固定该曲目的 trackRef，不随当前播放变化）。
     func beginOnlineFetch(for track: MusicLibraryTrack) {
         guard !isTerminating else { return }
         let target = ImportSessionTarget(
@@ -190,8 +200,8 @@ extension AppModel {
         presentFetchSheet(
             target: target,
             matchQuery: matchQuery,
-            onDelivered: { [weak self] lyrics, provenance, deliveredTarget in
-                self?.handleFetchedLyrics(lyrics, provenance: provenance, target: deliveredTarget)
+            onDelivered: { [weak self] delivery, deliveredTarget in
+                self?.handleFetchedLyrics(delivery, target: deliveredTarget)
             }
         )
     }
@@ -206,6 +216,34 @@ extension AppModel {
             durationHintMs: track.durationMs
         )
         openManualImportSession(target: target)
+    }
+
+    /// 将链接导入视频顺带提取的人工 CC 字幕送入导入预览，用户确认后才写库。
+    func beginSubtitleImport(for track: MusicLibraryTrack, subtitle: AudioLinkExtractedSubtitle) {
+        guard !isTerminating, let flow = importFlow else { return }
+        let target = ImportSessionTarget(
+            trackKey: track.trackRef,
+            titleHint: track.title,
+            artistHint: track.artist,
+            durationHintMs: track.durationMs
+        )
+        let provenance = FetchProvenance(
+            provider: "video-subtitle",
+            externalRef: "subtitle:\(subtitle.languageCode):\(subtitle.sourceFilename)",
+            matchKind: .userConfirmed,
+            queryTitle: track.title,
+            queryArtist: track.artist
+        )
+        let synthesized = BilingualLRCSynthesizer.synthesizeWithStatus(
+            originalLRC: subtitle.lrcText,
+            translatedLRC: nil
+        )
+        isImportPresented = true
+        importTask?.cancel()
+        importTask = Task { [weak self] in
+            guard self?.isTerminating == false, !Task.isCancelled else { return }
+            await flow.openSession(target: target, provenance: provenance, fetchedLyrics: synthesized)
+        }
     }
 }
 

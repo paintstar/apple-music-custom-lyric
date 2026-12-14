@@ -25,15 +25,6 @@ struct ImportFlowView: View {
     @State private var isPreparingAIStudy = false
     @FocusState private var isPastedTextFocused: Bool
 
-    /// 模式单选的 UI 标签（区分「成对/分隔符」两个选项）。
-    private enum BilingualUISelection {
-        case paired
-        case inline
-    }
-
-    /// 对照区最多展示的行数（全量数据在预览统计中汇总）。
-    private static let pairRowPreviewLimit = 10
-
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("导入歌词")
@@ -51,7 +42,7 @@ struct ImportFlowView: View {
             footerButtons
         }
         .padding(20)
-        .frame(width: 560, height: 520)
+        .frame(width: 580, height: 560)
         .fileImporter(
             isPresented: $showFilePicker,
             allowedContentTypes: [UTType.data],
@@ -189,13 +180,24 @@ struct ImportFlowView: View {
     ) -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 10) {
-                statsRow(preview)
+                ImportStatusPillBar(preview: preview)
+                ImportFetchedWarningsSection(warnings: flow.fetchedWarnings)
+                ImportQuickEnhanceCard(
+                    preview: preview,
+                    isBusy: flow.isRecomputingBilingual || isPreparingAIStudy,
+                    onOpenAIStudy: { task in
+                        Task { await openAIStudyPreview(initialTask: task) }
+                    }
+                )
                 ImportBilingualSection(flow: flow, preview: preview)
-                studyEnhancementSection(preview)
                 metadataRow(preview)
-                offsetNote(preview)
-                diagnosticsList(preview)
-                if let existing {
+                if preview.sourceOffsetMs != 0 {
+                    offsetNote(preview)
+                }
+                if !preview.diagnostics.isEmpty {
+                    diagnosticsList(preview)
+                }
+                if let existing, existing != flow.existingForTarget {
                     existingBindingNote(existing)
                 }
                 if !preview.isImportable {
@@ -207,11 +209,6 @@ struct ImportFlowView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .frame(maxHeight: .infinity)
-    }
-
-    private func statsRow(_ preview: ImportPreview) -> some View {
-        Text("共 \(preview.totalLineCount) 行：已打轴 \(preview.timedLineCount) 行，未打轴 \(preview.untimedLineCount) 行。")
-            .font(.callout)
     }
 
     @ViewBuilder
@@ -233,19 +230,12 @@ struct ImportFlowView: View {
             .foregroundStyle(.secondary)
     }
 
-    @ViewBuilder
     private func diagnosticsList(_ preview: ImportPreview) -> some View {
-        if preview.diagnostics.isEmpty {
-            Text("解析完成：未发现诊断。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        } else {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("解析诊断（\(preview.diagnostics.count) 条）")
-                    .font(.callout.weight(.semibold))
-                ForEach(Array(preview.diagnostics.enumerated()), id: \.offset) { _, diagnostic in
-                    diagnosticRow(diagnostic)
-                }
+        VStack(alignment: .leading, spacing: 4) {
+            Text("解析诊断（\(preview.diagnostics.count) 条）")
+                .font(.callout.weight(.semibold))
+            ForEach(Array(preview.diagnostics.enumerated()), id: \.offset) { _, diagnostic in
+                diagnosticRow(diagnostic)
             }
         }
     }
@@ -296,14 +286,29 @@ struct ImportFlowView: View {
             .keyboardShortcut(.cancelAction)
             switch flow.phase {
             case let .ready(preview, _):
+                let confirmDisabled = !preview.isImportable || flow.isRecomputingBilingual
                 Button("重新输入") {
                     flow.resetToIdle()
                 }
-                Button("确认导入") {
-                    Task { await flow.confirm() }
+                if preview.untimedLineCount > 0 {
+                    Button("仅保存") {
+                        Task { await flow.confirm(openTapSyncAfterSave: false) }
+                    }
+                    .disabled(confirmDisabled)
+                    Button("保存并开始打轴") {
+                        Task { await flow.confirm(openTapSyncAfterSave: true) }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(confirmDisabled)
+                } else {
+                    Button("确认导入") {
+                        Task { await flow.confirm(openTapSyncAfterSave: false) }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(confirmDisabled)
                 }
-                .keyboardShortcut(.defaultAction)
-                .disabled(!preview.isImportable || flow.isRecomputingBilingual)
             case .idle:
                 EmptyView()
             case .loadingPreview, .saving, .succeeded:
@@ -330,14 +335,14 @@ struct ImportFlowView: View {
 
     private func targetSubtitle(_ target: ImportSessionTarget) -> String {
         var parts: [String] = []
-        if let artist = target.artistHint {
+        if let artist = target.artistHint?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !artist.isEmpty {
             parts.append("歌手：\(artist)")
         }
         if let duration = target.durationHintMs {
-            parts.append("时长提示：\(Self.formatDuration(duration))")
+            parts.append("时长：\(Self.formatDuration(duration))")
         }
-        parts.append("身份：\(target.trackKey)")
-        return parts.joined(separator: "　")
+        return parts.isEmpty ? "当前歌曲" : parts.joined(separator: " · ")
     }
 
     private func existingDescription(_ existing: ExistingBindingInfo) -> String {
@@ -386,36 +391,7 @@ struct ImportFlowView: View {
 }
 
 private extension ImportFlowView {
-    func studyEnhancementSection(_ preview: ImportPreview) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 10) {
-                Label("学习增强（可选）", systemImage: "sparkles")
-                    .font(.callout.weight(.semibold))
-                Spacer(minLength: 0)
-                Button("✨ AI 生成注音 / 译文…") {
-                    Task { await openAIStudyPreview() }
-                }
-                .disabled(!preview.isImportable || flow.isRecomputingBilingual || isPreparingAIStudy)
-            }
-            Text(studyEnhancementSummary(preview))
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .padding(10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.accentColor.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
-    }
-
-    func studyEnhancementSummary(_ preview: ImportPreview) -> String {
-        if preview.pronunciationLineCount == 0 && preview.aiTranslationLineCount == 0 {
-            return "尚未附带逐行注音或 AI 译文；确认导入前可按需生成并预览合入。"
-        }
-        return "已附带注音 \(preview.pronunciationLineCount) 行 · AI 译文 \(preview.aiTranslationLineCount) 行"
-            + "（确认导入后随歌词一并保存到本机）。"
-    }
-
-    func openAIStudyPreview() async {
+    func openAIStudyPreview(initialTask: AIStudyPreviewModel.TaskOption = .pronunciation) async {
         guard !isPreparingAIStudy else { return }
         isPreparingAIStudy = true
         defer { isPreparingAIStudy = false }
@@ -441,6 +417,7 @@ private extension ImportFlowView {
             },
             isMock: flow.isMock,
             draftCache: flow.aiStudyDraftCache,
+            initialTask: initialTask,
             onApplied: {
                 isAIStudyPresented = false
             }

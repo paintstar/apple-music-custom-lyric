@@ -132,7 +132,7 @@ public final class LiveAudioLinkImportService: AudioLinkImporting, Sendable {
         let searchedPaths: [String]
     }
 
-    private struct DownloadContext {
+    struct DownloadContext {
         let url: URL
         let request: AudioLinkImportRequest
         let ytdlpURL: URL
@@ -154,7 +154,7 @@ public final class LiveAudioLinkImportService: AudioLinkImporting, Sendable {
 
     private let importer: @Sendable (URL) async throws -> MusicLibraryImportedTrack
     private let executableResolver: AudioExecutableResolver
-    private let processRunner: any AudioProcessRunning
+    let processRunner: any AudioProcessRunning
     private let additionalSearchPaths: [String]
     private let stagingRootDirectory: URL
     private let temporaryRootDirectory: URL
@@ -225,6 +225,12 @@ public final class LiveAudioLinkImportService: AudioLinkImporting, Sendable {
             normalizedProxy: normalizedProxy
         )
         let downloadedM4A = try await downloadAudio(context: context, onStage: onStage)
+        let subtitleOutcome = try await extractSubtitlesIfRequested(
+            context: context,
+            trimStart: trimRange.start,
+            trimEnd: trimRange.end,
+            onStage: onStage
+        )
 
         try checkNotCancelled()
         onStage(.tagging)
@@ -249,6 +255,7 @@ public final class LiveAudioLinkImportService: AudioLinkImporting, Sendable {
             request: request,
             stagedURL: stagedURL,
             imported: imported,
+            subtitleOutcome: subtitleOutcome,
             onStage: onStage
         )
     }
@@ -371,6 +378,7 @@ public final class LiveAudioLinkImportService: AudioLinkImporting, Sendable {
         request: AudioLinkImportRequest,
         stagedURL: URL,
         imported: MusicLibraryImportedTrack,
+        subtitleOutcome: AudioLinkSubtitleOutcome,
         onStage: @Sendable (AudioLinkImportStage) -> Void
     ) throws -> AudioLinkImportResult {
         let stagedPath = stagedURL.standardizedFileURL.resolvingSymlinksInPath().path
@@ -402,7 +410,9 @@ public final class LiveAudioLinkImportService: AudioLinkImporting, Sendable {
                 importedTrack: imported,
                 savedCopyURL: savedCopyURL,
                 keptInStaging: false,
-                stagedFileURL: nil
+                stagedFileURL: nil,
+                extractedSubtitles: subtitleOutcome.subtitles,
+                subtitleExtractionNotice: subtitleOutcome.notice
             )
         }
 
@@ -410,43 +420,13 @@ public final class LiveAudioLinkImportService: AudioLinkImporting, Sendable {
             importedTrack: imported,
             savedCopyURL: savedCopyURL,
             keptInStaging: true,
-            stagedFileURL: stagedURL
+            stagedFileURL: stagedURL,
+            extractedSubtitles: subtitleOutcome.subtitles,
+            subtitleExtractionNotice: subtitleOutcome.notice
         )
     }
 
-    private func saveCopy(
-        stagedURL: URL,
-        resolvedURL: URL?,
-        preferredTitle: String,
-        trackTitle: String,
-        to directory: URL
-    ) throws -> URL {
-        guard directory.isFileURL else {
-            throw AudioLinkImportError.saveCopyFailed(detail: "保存目录路径无效。")
-        }
-        let sourceForCopy: URL
-        if FileManager.default.fileExists(atPath: stagedURL.path) {
-            sourceForCopy = stagedURL
-        } else if let resolvedURL, FileManager.default.fileExists(atPath: resolvedURL.path) {
-            sourceForCopy = resolvedURL
-        } else {
-            throw AudioLinkImportError.saveCopyFailed(detail: "找不到可用于复制的 M4A 音频文件。")
-        }
-
-        do {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            let baseName = Self.sanitizedFileBaseName(preferredTitle: preferredTitle, fallbackTitle: trackTitle)
-            let destinationURL = Self.uniqueDestinationURL(in: directory, baseName: baseName)
-            try FileManager.default.copyItem(at: sourceForCopy, to: destinationURL)
-            return destinationURL.standardizedFileURL
-        } catch let error as AudioLinkImportError {
-            throw error
-        } catch {
-            throw AudioLinkImportError.saveCopyFailed(detail: error.localizedDescription)
-        }
-    }
-
-    private func checkNotCancelled() throws {
+    func checkNotCancelled() throws {
         if Task.isCancelled {
             throw AudioLinkImportError.cancelled
         }

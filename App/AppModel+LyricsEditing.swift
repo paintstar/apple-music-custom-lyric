@@ -8,31 +8,35 @@ import ShinAppServices
 @MainActor
 extension AppModel {
 
-    /// 能否打开编辑器：编辑服务可用且当前面板展示着某个文档。
+    /// 能否打开编辑器：应用未退出/切库、编辑服务可用且当前面板展示着某个文档。
     var canBeginLyricsEditing: Bool {
-        lyricsEditor != nil && lyricsPanel?.currentDocumentId != nil
+        !isTerminating
+            && !isSwitchingStorage
+            && lyricsEditor != nil
+            && lyricsPanel?.currentDocumentId != nil
     }
 
     /// 打开歌词编辑器（从歌词面板入口：编辑当前展示的文档）。
     /// 编辑期间挂起同步视图自动定位（转 MANUAL 浏览），
     /// 编辑器不与自动滚动抢焦点。
-    func beginLyricsEditing() {
+    func beginLyricsEditing(enterTapSyncOnOpen: Bool = false) {
         guard let documentId = lyricsPanel?.currentDocumentId else {
             return
         }
-        beginLyricsEditing(documentId: documentId)
+        beginLyricsEditing(documentId: documentId, enterTapSyncOnOpen: enterTapSyncOnOpen)
     }
 
     /// 打开歌词编辑器（从歌词库入口：编辑指定文档）。
     /// 先收起歌词库页，避免同屏两个 sheet 争抢呈现。
-    func beginLyricsEditing(documentId: UUID) {
-        guard let editor = lyricsEditor else {
+    func beginLyricsEditing(documentId: UUID, enterTapSyncOnOpen: Bool = false) {
+        guard !isTerminating, !isSwitchingStorage, let editor = lyricsEditor else {
             return
         }
+        editor.installPlaybackBridge(makeTapSyncPlaybackBridge())
         isLibraryPresented = false
         isLyricsEditorPresented = true
         Task {
-            await editor.open(documentId: documentId)
+            await editor.open(documentId: documentId, enterTapSyncOnOpen: enterTapSyncOnOpen)
         }
     }
 
@@ -47,9 +51,58 @@ extension AppModel {
     func finishLyricsEditing() {
         updateLyricsScrollSuspension()
         guard let editor = lyricsEditor else { return }
+        editor.exitTapSyncMode()
         Task {
             await editor.close()
         }
+    }
+
+    private var hasActiveTapSyncTrack: Bool {
+        switch snapshot.status {
+        case .playing, .paused, .ended, .buffering, .seeking:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// 为编辑器「空格打轴模式」构造权威播放时钟与控制桥接。
+    private func makeTapSyncPlaybackBridge() -> LyricsTapSyncPlaybackBridge {
+        LyricsTapSyncPlaybackBridge(
+            currentPositionMs: { [weak self] in
+                guard let self, self.hasActiveTapSyncTrack else { return nil }
+                return self.estimatedPositionMs(nowMonotonicMs: AppModel.monotonicNowMs()).positionMs
+            },
+            isPlaying: { [weak self] in
+                self?.snapshot.status == .playing
+            },
+            canSeek: { [weak self] in
+                guard let self else { return false }
+                return self.setup == .ready && AppModel.canSeek(self.snapshot, isMock: self.isMock)
+            },
+            hasActiveTrack: { [weak self] in
+                self?.hasActiveTapSyncTrack ?? false
+            },
+            currentTrackTitle: { [weak self] in
+                self?.currentTitle
+            },
+            currentPanelDocumentId: { [weak self] in
+                self?.lyricsPanel?.currentDocumentId
+            },
+            userDelayMsForDocument: { [weak self] documentId in
+                guard let panel = self?.lyricsPanel,
+                      panel.currentDocumentId == documentId else {
+                    return 0
+                }
+                return panel.syncDisplay.userDelayMs
+            },
+            togglePlayPause: { [weak self] in
+                self?.togglePlayPause()
+            },
+            seekToMs: { [weak self] targetMs in
+                self?.seek(toMs: targetMs)
+            }
+        )
     }
 
     func updateLyricsScrollSuspension() {

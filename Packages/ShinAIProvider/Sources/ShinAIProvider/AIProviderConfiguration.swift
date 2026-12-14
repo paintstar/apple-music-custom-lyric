@@ -122,13 +122,6 @@ public final class AIServiceSettingsStore: @unchecked Sendable {
     }
 }
 
-private let loopbackHosts: Set<String> = [
-    "localhost",
-    "127.0.0.1",
-    "::1",
-    "0:0:0:0:0:0:0:1"
-]
-
 /// 校验 AI 服务端点 URL：仅允许 `https` 协议，或本地回环地址（`localhost` / `127.0.0.1` / `::1`）的 `http` 协议。
 public func validatedEndpointURL(baseURLString: String) throws -> URL {
     let trimmed = baseURLString.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -156,7 +149,7 @@ public func validatedEndpointURL(baseURLString: String) throws -> URL {
     case "https":
         return url
     case "http":
-        guard loopbackHosts.contains(normalizedHost) else {
+        guard AIEndpointURL.loopbackHosts.contains(normalizedHost) else {
             throw AIProviderError.invalidEndpoint("非本地地址仅允许使用 HTTPS 协议：\(trimmed)")
         }
         return url

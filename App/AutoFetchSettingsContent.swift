@@ -41,7 +41,7 @@ struct AutoFetchSettingsContent: View {
             get: { model.settings.isEnabled },
             set: { newValue in Task { await model.setEnabled(newValue) } }
         ))
-        .help("获取由网易云音乐提供（匿名、仅歌词文本）；手动导入的歌词永远优先，不会被自动获取覆盖或删除")
+        .help("优先由网易云提供并支持 LRCLIB 同步歌词回退（匿名、仅歌词文本）；手动导入的歌词永远优先，不会被自动获取覆盖或删除")
     }
 
     // MARK: - 歌单勾选
@@ -205,7 +205,9 @@ struct AutoFetchSettingsContent: View {
     // MARK: - 行为说明
 
     private var behaviorNote: some View {
-        Text("行为说明：歌词来自网易云音乐（匿名获取，仅歌词文本与翻译，不碰音频）；自动获取的内容标记「自动获取，未核对」。你手动导入或人工编辑过的歌词永远优先——不会被自动获取覆盖，移出播放列表时也不会被自动删除。取消勾选播放列表只停止监控，已获取的歌词保留。")
+        Text("行为说明：优先从网易云获取，未命中高置信同步歌词时回退 LRCLIB 同步词库（匿名获取，仅歌词文本与翻译，不碰音频）；"
+            + "自动获取的内容标记「自动获取，未核对」。你手动导入或人工编辑过的歌词永远优先——不会被自动获取覆盖，"
+            + "移出播放列表时也不会被自动删除。取消勾选播放列表只停止监控，已获取的歌词保留。")
             .font(.caption)
             .foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)

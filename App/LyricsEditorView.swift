@@ -8,12 +8,13 @@ import ShinAppServices
 // 未打轴行明确标识；脏标记 + 关闭/放弃确认（接 shouldConfirmClose）。
 // 本视图只读写 LyricsEditorModel（服务层草稿），不直接触碰数据库。
 //
-// 键盘约定（本 sheet 不注册窗口级空格/Return 热键）：
+// 键盘约定（普通编辑模式不注册窗口级空格/Return 热键）：
 // - ⌘Return = 保存；普通 Return 在原文多行输入框内换行，在时间/译文
 //   单行输入框内仅结束该行输入——都不触发保存或其他全局动作；
 // - Esc = 请求关闭（有未保存修改时先弹确认，不直接丢弃）；
-// - 撤销/重做只用按钮：不挂 ⌘Z/⇧⌘Z 快捷键，避免劫持输入框自身的
-//   文本级撤销。空格在输入框内始终是普通字符。
+// - 普通编辑模式撤销/重做只用按钮：不挂 ⌘Z/⇧⌘Z 快捷键，避免劫持输入框自身撤销；
+//   仅在用户显式切入「空格打轴模式」且无文本输入焦点/子弹窗时，
+//   由 LyricsTapSyncKeyMonitor 临时拦截 Space / ↑ / ↓ / ⌫ / ← / ⌘Z / ⇧⌘Z。
 
 struct LyricsEditorView: View {
     @ObservedObject var model: LyricsEditorModel
@@ -25,15 +26,96 @@ struct LyricsEditorView: View {
     @State private var aiStudyPreviewModel: AIStudyPreviewModel?
     @State private var isAIStudyPresented = false
     @State private var isPreparingAIStudy = false
+    @StateObject private var tapSyncKeyMonitor = LyricsTapSyncKeyMonitor()
 
     var body: some View {
+        editorContent
+            .padding(16)
+            .frame(width: 780, height: 620)
+            .background(TapSyncWindowAccessor { window in
+                tapSyncKeyMonitor.targetWindow = window
+            })
+            .interactiveDismissDisabled(model.shouldConfirmClose)
+            .onAppear {
+                tapSyncKeyMonitor.isSuspended = isTapSyncSuspended
+                syncTapSyncKeyMonitor(active: model.isTapSyncMode && model.isEditing)
+            }
+            .onChange(of: model.isTapSyncMode) { _, active in
+                syncTapSyncKeyMonitor(active: active && model.isEditing)
+            }
+            .onChange(of: model.isEditing) { _, editing in
+                syncTapSyncKeyMonitor(active: model.isTapSyncMode && editing)
+            }
+            .onChange(of: isTapSyncSuspended) { _, suspended in
+                tapSyncKeyMonitor.isSuspended = suspended
+            }
+            .onDisappear {
+                tapSyncKeyMonitor.stop()
+                model.exitTapSyncMode()
+            }
+            .confirmationDialog(
+                "放弃未保存的修改并关闭编辑器？",
+                isPresented: $showCloseConfirm,
+                titleVisibility: .visible
+            ) {
+                Button("放弃修改并关闭", role: .destructive) {
+                    Task {
+                        await model.discardEdits()
+                        onClose()
+                    }
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("关闭后本次未保存的修改将丢失；已保存过的内容不受影响。")
+            }
+            .confirmationDialog(
+                "放弃未保存的修改？",
+                isPresented: $showDiscardConfirm,
+                titleVisibility: .visible
+            ) {
+                Button("放弃修改，恢复到已保存版本", role: .destructive) {
+                    Task { await model.discardEdits() }
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("歌词将恢复为打开编辑器（或上次保存）时的内容；本机歌词库不变。")
+            }
+            .sheet(isPresented: $isAIStudyPresented, onDismiss: {
+                aiStudyPreviewModel?.invalidate()
+                aiStudyPreviewModel = nil
+            }, content: {
+                if let previewModel = aiStudyPreviewModel {
+                    AIStudyPreviewView(model: previewModel)
+                }
+            })
+    }
+
+    private var isTapSyncSuspended: Bool {
+        isAIStudyPresented || isPreparingAIStudy || showCloseConfirm || showDiscardConfirm
+    }
+
+    private var editorContent: some View {
         VStack(alignment: .leading, spacing: 10) {
             header
             if let message = model.alertMessage {
                 alertBanner(message)
             }
             if let snapshot = model.snapshot {
-                rowsArea(snapshot)
+                if model.isTapSyncMode {
+                    LyricsTapSyncBarView(
+                        model: model,
+                        onOpenAIStudy: { task in
+                            Task { await openAIStudyPreview(initialTask: task) }
+                        },
+                        onSave: {
+                            Task { await model.save() }
+                        },
+                        isPreparingAIStudy: isPreparingAIStudy
+                    )
+                    LyricsTapSyncListView(model: model, snapshot: snapshot)
+                } else {
+                    rowsArea(snapshot)
+                }
             } else {
                 VStack {
                     ProgressView().controlSize(.small)
@@ -45,44 +127,6 @@ struct LyricsEditorView: View {
             Divider()
             footer
         }
-        .padding(16)
-        .frame(width: 780, height: 620)
-        .interactiveDismissDisabled(model.shouldConfirmClose)
-        .confirmationDialog(
-            "放弃未保存的修改并关闭编辑器？",
-            isPresented: $showCloseConfirm,
-            titleVisibility: .visible
-        ) {
-            Button("放弃修改并关闭", role: .destructive) {
-                Task {
-                    await model.discardEdits()
-                    onClose()
-                }
-            }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text("关闭后本次未保存的修改将丢失；已保存过的内容不受影响。")
-        }
-        .confirmationDialog(
-            "放弃未保存的修改？",
-            isPresented: $showDiscardConfirm,
-            titleVisibility: .visible
-        ) {
-            Button("放弃修改，恢复到已保存版本", role: .destructive) {
-                Task { await model.discardEdits() }
-            }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text("歌词将恢复为打开编辑器（或上次保存）时的内容；本机歌词库不变。")
-        }
-        .sheet(isPresented: $isAIStudyPresented, onDismiss: {
-            aiStudyPreviewModel?.invalidate()
-            aiStudyPreviewModel = nil
-        }, content: {
-            if let previewModel = aiStudyPreviewModel {
-                AIStudyPreviewView(model: previewModel)
-            }
-        })
     }
 
     // MARK: - 头部
@@ -93,6 +137,7 @@ struct LyricsEditorView: View {
                 Text("编辑歌词").font(.title3.weight(.semibold))
                 dirtyBadge
                 Spacer()
+                tapSyncToggleButton
                 Button("✨ AI 生成注音 / 译文…") {
                     Task { await openAIStudyPreview() }
                 }
@@ -110,12 +155,61 @@ struct LyricsEditorView: View {
         }
     }
 
-    private func openAIStudyPreview() async {
-        guard !isPreparingAIStudy, model.isEditing else { return }
+    @ViewBuilder
+    private var tapSyncToggleButton: some View {
+        if model.isTapSyncMode {
+            Button {
+                model.exitTapSyncMode()
+            } label: {
+                Label("退出打轴", systemImage: "xmark.circle")
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(model.isSaving)
+            .help("退出空格打轴模式，返回逐行编辑文本与时间戳")
+        } else {
+            Button {
+                model.enterTapSyncMode()
+            } label: {
+                Label("空格打轴", systemImage: "metronome")
+            }
+            .buttonStyle(.bordered)
+            .disabled(!model.isEditing || model.isSaving || model.lineCount == 0)
+            .help(
+                model.lineCount == 0
+                    ? "当前歌词为空，请先添加歌词行后再打轴"
+                    : "随播放敲空格一键为歌词逐行打轴（支持 Apple Music 流媒体与本地音频）"
+            )
+        }
+    }
+
+    private func syncTapSyncKeyMonitor(active: Bool) {
+        guard active else {
+            tapSyncKeyMonitor.stop()
+            return
+        }
+        tapSyncKeyMonitor.isSuspended = isTapSyncSuspended
+        tapSyncKeyMonitor.resignTextInputFocus()
+        tapSyncKeyMonitor.start(
+            shouldHandle: { [weak model] in
+                guard let model else { return false }
+                return model.isTapSyncMode && model.isEditing && !model.isSaving
+            },
+            onAction: { [weak model] action in
+                model?.handleTapSyncKeyAction(action)
+            }
+        )
+    }
+
+    private func openAIStudyPreview(
+        initialTask: AIStudyPreviewModel.TaskOption = .pronunciation
+    ) async {
+        guard !isPreparingAIStudy, model.isEditing, !model.isSaving else { return }
         isPreparingAIStudy = true
         defer { isPreparingAIStudy = false }
         let draftCache = model.aiStudyDraftCache
-        guard let draft = await model.currentWorkingDocument(), model.isEditing,
+        await model.waitForPendingTapSyncWork()
+        guard model.isEditing, !model.isSaving, model.aiStudyDraftCache === draftCache else { return }
+        guard let draft = await model.currentWorkingDocument(), model.isEditing, !model.isSaving,
               model.aiStudyDraftCache === draftCache else { return }
         let previewModel = AIStudyPreviewModel(
             store: model.store,
@@ -130,6 +224,7 @@ struct LyricsEditorView: View {
             },
             isMock: model.isMock,
             draftCache: draftCache,
+            initialTask: initialTask,
             onApplied: {
                 isAIStudyPresented = false
             }
@@ -197,14 +292,26 @@ struct LyricsEditorView: View {
 
     private var footer: some View {
         HStack(spacing: 8) {
-            Button("撤销") { model.undo() }
-                .disabled(!model.canUndo)
+            Button("撤销") {
+                if model.isTapSyncMode {
+                    model.tapSyncUndo()
+                } else {
+                    model.undo()
+                }
+            }
+                .disabled(!model.canUndo || model.isSaving)
                 .help("撤销上一步编辑（只影响未保存的草稿）")
-            Button("重做") { model.redo() }
-                .disabled(!model.canRedo)
+            Button("重做") {
+                if model.isTapSyncMode {
+                    model.tapSyncRedo()
+                } else {
+                    model.redo()
+                }
+            }
+                .disabled(!model.canRedo || model.isSaving)
                 .help("重做被撤销的编辑")
             Button("放弃修改") { showDiscardConfirm = true }
-                .disabled(!model.hasUnsavedChanges)
+                .disabled(!model.hasUnsavedChanges || model.isSaving)
                 .help("恢复为已保存版本")
             Spacer()
             Button("关闭") {
@@ -224,157 +331,5 @@ struct LyricsEditorView: View {
             .disabled(!model.hasUnsavedChanges || model.isSaving)
             .help("保存到本机歌词库（版本 +1），并同步到歌词面板（⌘Return）")
         }
-    }
-}
-
-// MARK: - 单行编辑
-
-private struct EditorLineRow: View {
-    @ObservedObject var model: LyricsEditorModel
-    let index: Int
-    let line: LyricLine
-    let canMoveUp: Bool
-    let canMoveDown: Bool
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            controlsLine
-            TextField("原文", text: bindingForOriginal, axis: .vertical)
-                .textFieldStyle(.roundedBorder)
-                .lineLimit(1...4)
-                .font(.body)
-            HStack(spacing: 6) {
-                TextField("注音（留空表示无注音）", text: bindingForPronunciation)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.callout)
-                if let style = model.pronunciationStyle(of: line.id) {
-                    Text(style.displayName)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            TextField(
-                "译文（简体中文，留空表示无译文）",
-                text: bindingForTranslation
-            )
-            .textFieldStyle(.roundedBorder)
-            .font(.body)
-            if let message = model.lineMessages[line.id] {
-                Label(message, systemImage: "exclamationmark.triangle.fill")
-                    .font(.caption)
-                    .foregroundStyle(.red)
-            }
-        }
-        .padding(8)
-        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
-    }
-
-    private var controlsLine: some View {
-        HStack(spacing: 6) {
-            Text("\(index)")
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(.secondary)
-                .frame(minWidth: 22, alignment: .leading)
-            TextField("mm:ss.fff", text: bindingForTime)
-                .textFieldStyle(.roundedBorder)
-                .font(.caption.monospacedDigit())
-                .frame(width: 104)
-                .help("支持 [mm:ss.fff]、秒（12.5）或毫秒（1250ms）；留空 = 未打轴")
-            if line.startMs == nil {
-                Text("未打轴")
-                    .font(.caption2)
-                    .foregroundStyle(.orange)
-                    .help("该行没有起始时间，只静态显示，不参与同步高亮")
-            }
-            if line.pronunciation?.needsReview == true {
-                Text("注音待复核")
-                    .font(.caption2)
-                    .foregroundStyle(.orange)
-                    .help("原文已修改，请核对注音后重新保存")
-            }
-            if line.translations[LyricsEditorModel.translationLanguage]?.needsReview == true {
-                Text("待复核")
-                    .font(.caption2)
-                    .foregroundStyle(.orange)
-                    .help("原文已修改，请核对译文后重新保存")
-            }
-            Spacer()
-            rowOperationButtons
-        }
-    }
-
-    private var rowOperationButtons: some View {
-        HStack(spacing: 4) {
-            Button {
-                model.moveLine(lineId: line.id, direction: .up)
-            } label: {
-                Image(systemName: "arrow.up")
-            }
-            .disabled(!canMoveUp)
-            .accessibilityLabel("上移该行")
-            .help("上移（译文随行走，不受影响）")
-            Button {
-                model.moveLine(lineId: line.id, direction: .down)
-            } label: {
-                Image(systemName: "arrow.down")
-            }
-            .disabled(!canMoveDown)
-            .accessibilityLabel("下移该行")
-            .help("下移（译文随行走，不受影响）")
-            Button {
-                model.addLine(after: line.id)
-            } label: {
-                Image(systemName: "plus.rectangle.on.rectangle")
-            }
-            .accessibilityLabel("在此行下方插入新行")
-            .help("在此行下方插入新行（默认未打轴）")
-            Button {
-                model.deleteLine(lineId: line.id)
-            } label: {
-                Image(systemName: "trash")
-            }
-            .accessibilityLabel("删除该行")
-            .help("删除该行（其译文一并删除；可用撤销恢复）")
-        }
-        .controlSize(.small)
-    }
-
-    // MARK: - 输入绑定
-
-    private var bindingForOriginal: Binding<String> {
-        Binding(
-            get: { model.text(of: line.id) },
-            set: { model.setLineText(lineId: line.id, to: $0) }
-        )
-    }
-
-    private var bindingForPronunciation: Binding<String> {
-        Binding(
-            get: { model.pronunciation(of: line.id) },
-            set: {
-                model.setPronunciation(
-                    lineId: line.id,
-                    style: model.pronunciationStyle(of: line.id),
-                    to: $0
-                )
-            }
-        )
-    }
-
-    private var bindingForTranslation: Binding<String> {
-        Binding(
-            get: { model.translation(of: line.id) },
-            set: { model.setTranslation(lineId: line.id, to: $0) }
-        )
-    }
-
-    private var bindingForTime: Binding<String> {
-        Binding(
-            get: {
-                model.timeInputs[line.id]
-                    ?? LyricTimeInputParser.displayString(from: line.startMs)
-            },
-            set: { model.updateTimeRaw(lineId: line.id, raw: $0) }
-        )
     }
 }

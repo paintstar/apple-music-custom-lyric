@@ -35,8 +35,8 @@ extension AppModel {
             && !isSwitchingStorage
     }
 
-    /// 打开当前歌词文档的 AI 注音 / 译文预览 sheet。
-    func beginAIStudyPreview() {
+    /// 打开当前歌词文档的 AI 注音 / 译文预览 sheet，可指定初始任务直达译文或注音。
+    func beginAIStudyPreview(initialTask: AIStudyPreviewModel.TaskOption = .pronunciation) {
         guard !isTerminating,
               !isSwitchingStorage,
               let store = lyricsStore,
@@ -53,6 +53,7 @@ extension AppModel {
                 expectedRevision: document.revision
             ),
             isMock: isMock,
+            initialTask: initialTask,
             onApplied: { [weak self] in
                 guard let self else { return }
                 self.isAIStudyPreviewPresented = false

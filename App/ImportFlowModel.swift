@@ -43,13 +43,15 @@ final class ImportFlowModel: ObservableObject {
     @Published private(set) var isRecomputingBilingual = false
     /// 在线获取的译文状态，独立于用户是否选择导入译文。
     @Published private(set) var fetchedTranslationStatus: BilingualLRCTranslationStatus?
+    /// 在线/联网获取阶段的额外提示与警告（如正文截断、剥离时间戳、纯文本译文未对齐等）。
+    @Published private(set) var fetchedWarnings: [String] = []
     /// 可恢复错误说明（中文）；nil 表示无错误。
     @Published var alertMessage: String?
     /// 粘贴输入的歌词文本（idle 阶段文本框绑定）。「重新输入」保留内容便于修改重试；
     /// 成功/取消后随会话清理。
     @Published var pastedText = ""
-    /// 确认成功后的回调（宿主核对目标后刷新歌词并立即恢复跟随）。
-    var onDidConfirm: ((ImportConfirmation) -> Void)?
+    /// 确认成功后的回调（第二个参数表示保存并关闭导入页后是否立即进入空格打轴）。
+    var onDidConfirm: ((ImportConfirmation, Bool) -> Void)?
 
     let store: GRDBLyricsStore
     let isMock: Bool
@@ -84,11 +86,13 @@ final class ImportFlowModel: ObservableObject {
     // MARK: - 会话
 
     /// 打开导入会话：目标就此固定。导入过程中切歌不会改变该目标。
-    /// 在线获取传入来源注记与获取结果，在同一代会话内完成预览。
+    /// 在线获取传入来源注记、获取结果、可选预选双语模式与告警，在同一代会话内完成预览。
     func openSession(
         target newTarget: ImportSessionTarget,
         provenance: FetchProvenance? = nil,
-        fetchedLyrics: BilingualLRCSynthesis? = nil
+        fetchedLyrics: BilingualLRCSynthesis? = nil,
+        preferredBilingualMode: BilingualMode? = nil,
+        warnings: [String] = []
     ) async {
         generation += 1
         let currentGeneration = generation
@@ -99,12 +103,17 @@ final class ImportFlowModel: ObservableObject {
         lastReady = nil
         pastedText = ""
         resetBilingualUIState()
+        fetchedWarnings = fetchedLyrics == nil ? [] : warnings
         aiStudyDraftCache = AIStudyPreviewCache()
         do {
             try await service.openImportSession(target: newTarget, provenance: provenance)
             guard currentGeneration == generation else { return }
             if let fetchedLyrics {
-                try await ingestFetchedLyrics(fetchedLyrics, generation: currentGeneration)
+                try await ingestFetchedLyrics(
+                    fetchedLyrics,
+                    preferredBilingualMode: preferredBilingualMode,
+                    generation: currentGeneration
+                )
                 return
             }
             // 目标已固定，此处查询结果只反映库中现状（提示卡数据源）。
@@ -118,15 +127,26 @@ final class ImportFlowModel: ObservableObject {
         }
     }
 
-    /// 有已配对的在线译文时，先完成双语映射，再展示可确认的预览。
-    private func ingestFetchedLyrics(_ lyrics: BilingualLRCSynthesis, generation currentGeneration: Int) async throws {
+    /// 有已配对的在线译文或预选双语模式时，先完成双语映射，再展示可确认的预览。
+    private func ingestFetchedLyrics(
+        _ lyrics: BilingualLRCSynthesis,
+        preferredBilingualMode: BilingualMode?,
+        generation currentGeneration: Int
+    ) async throws {
         var preview = try await service.ingest(fileData: Data(lyrics.text.utf8), filename: nil)
         guard currentGeneration == generation else { return }
         let existing = try? await service.existingBindingInfo()
         guard currentGeneration == generation else { return }
 
         var status = lyrics.translationStatus
-        if case let .matched(sourceCount) = status, preview.isImportable {
+        if let preferredMode = preferredBilingualMode, preferredMode != .off, preview.isImportable {
+            status = try await applyPreferredBilingualMode(
+                preferredMode,
+                preview: &preview,
+                generation: currentGeneration
+            )
+            guard currentGeneration == generation else { return }
+        } else if case let .matched(sourceCount) = status, preview.isImportable {
             status = .unmatched
             if preview.pairedTimestampsAvailable {
                 let paired = await service.setBilingualMode(.pairedTimestamps)
@@ -145,6 +165,26 @@ final class ImportFlowModel: ObservableObject {
         fetchedTranslationStatus = status
         lastReady = (preview, existing)
         phase = .ready(preview, existing: existing)
+    }
+
+    private func applyPreferredBilingualMode(
+        _ preferredMode: BilingualMode,
+        preview: inout ImportPreview,
+        generation currentGeneration: Int
+    ) async throws -> BilingualLRCTranslationStatus {
+        if case .pairedTimestamps = preferredMode, !preview.pairedTimestampsAvailable {
+            return .unmatched
+        }
+        let applied = await service.setBilingualMode(preferredMode)
+        guard currentGeneration == generation else { return .unmatched }
+        guard let applied else { return .unmatched }
+        preview = applied
+        bilingualMode = preferredMode
+        lastActiveBilingualMode = preferredMode
+        if let count = applied.bilingual?.translatedLineCount, count > 0 {
+            return .matched(lineCount: count)
+        }
+        return .unmatched
     }
 
     /// 读取所选文件并解析（重试同一会话内的下一个文件同样走这里）。
@@ -213,8 +253,8 @@ final class ImportFlowModel: ObservableObject {
         aiStudyDraftCache = AIStudyPreviewCache()
     }
 
-    /// 确认导入（唯一写库提交点）。成功后本会话结束。
-    func confirm() async {
+    /// 确认导入（唯一写库提交点）。成功后本会话结束；可选在关闭后衔接空格打轴。
+    func confirm(openTapSyncAfterSave: Bool = false) async {
         guard case .ready = phase, !isRecomputingBilingual else { return }
         generation += 1
         let currentGeneration = generation
@@ -227,7 +267,7 @@ final class ImportFlowModel: ObservableObject {
             await cache.persist(in: store, for: confirmation.document.id)
             guard currentGeneration == generation else { return }
             phase = .succeeded(confirmation)
-            onDidConfirm?(confirmation)
+            onDidConfirm?(confirmation, openTapSyncAfterSave)
         } catch {
             guard currentGeneration == generation else { return }
             alertMessage = ErrorText.describe(error)
@@ -322,11 +362,12 @@ final class ImportFlowModel: ObservableObject {
         phase = .ready(preview, existing: existing)
     }
 
-    /// 双语 UI 状态复位（开关回默认 off；进行中的重算结果由代序号丢弃）。
+    /// 双语与来源告警 UI 状态复位（开关回默认 off；进行中的重算结果由代序号丢弃）。
     private func resetBilingualUIState() {
         bilingualMode = .off
         isRecomputingBilingual = false
         fetchedTranslationStatus = nil
+        fetchedWarnings = []
     }
 
     // MARK: - 文件读取（后台）

@@ -14,6 +14,7 @@ extension AppModel {
     /// 由一个 store 重建歌词服务全家（面板/协调器/导入/编辑/库管理）。
     /// 首次初始化与保存位置切换共用；调用方负责先持有 store 与目录。
     func installLyricsServiceGraph(store: GRDBLyricsStore, note: String) {
+        pendingPostImportTapSyncDocumentId = nil
         lyricsStoreChangesTask?.cancel()
         lyricsStoreChangesTask = nil
         autoFetch?.invalidateCurrentRun()
@@ -47,9 +48,9 @@ extension AppModel {
         lyricsPanel = panel
         updateLyricsScrollSuspension()
         let flow = ImportFlowModel(store: store, isMock: isMock)
-        flow.onDidConfirm = { [weak self, weak flow] confirmation in
+        flow.onDidConfirm = { [weak self, weak flow] confirmation, openTapSync in
             guard let self, let flow else { return }
-            self.finishLyricsImport(confirmation, from: flow)
+            self.finishLyricsImport(confirmation, from: flow, openTapSyncAfterSave: openTapSync)
         }
         importFlow = flow
         // 编辑器：保存成功后同样刷新面板，译文/待复核即时生效。
@@ -108,9 +109,18 @@ extension AppModel {
     }
 
     /// 保存成功后收起导入页，在目标仍为当前歌曲时立即回到当前歌词。
-    /// 切歌、切换歌词库或重新导入后，旧查询不得改变新面板的浏览状态。
-    func finishLyricsImport(_ confirmation: ImportConfirmation, from flow: ImportFlowModel) {
+    /// 若用户选择「保存并开始打轴」，先暂存文档 ID，待导入 sheet 关闭后再打开编辑器避免连续弹窗丢失。
+    func finishLyricsImport(
+        _ confirmation: ImportConfirmation,
+        from flow: ImportFlowModel,
+        openTapSyncAfterSave: Bool = false
+    ) {
         guard importFlow === flow else { return }
+        if openTapSyncAfterSave && !isTerminating && !isSwitchingStorage {
+            pendingPostImportTapSyncDocumentId = confirmation.document.id
+        } else {
+            pendingPostImportTapSyncDocumentId = nil
+        }
         isImportPresented = false
         flow.finish()
         let flowGeneration = flow.operationGeneration
@@ -131,6 +141,14 @@ extension AppModel {
         }
     }
 
+    /// 导入 sheet 退场完成后衔接待进入空格打轴的文档。
+    func handleImportSheetDismissed() {
+        let docId = pendingPostImportTapSyncDocumentId
+        pendingPostImportTapSyncDocumentId = nil
+        guard let docId, !isTerminating, !isSwitchingStorage, lyricsEditor != nil else { return }
+        beginLyricsEditing(documentId: docId, enterTapSyncOnOpen: true)
+    }
+
     private func resumeAutoFetchIfCurrent(_ previous: AutoFetchModel?) {
         if autoFetch === previous { previous?.resume() }
     }
@@ -147,6 +165,7 @@ extension AppModel {
     }
 
     private func dismissPresentedStudySheetsForStorageSwitch() {
+        pendingPostImportTapSyncDocumentId = nil
         isImportPresented = false
         isLyricsEditorPresented = false
         isAIStudyPreviewPresented = false

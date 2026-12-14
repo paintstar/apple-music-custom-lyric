@@ -1,7 +1,7 @@
 import SwiftUI
 import ShinAIProvider
 
-/// 在线歌词搜索弹窗的关键词建议条：离线罗马音转假名、仅搜歌名、AI 推测原曲名。
+/// 多源在线歌词搜索弹窗的关键词建议条：离线罗马音转假名、仅搜歌名、AI 推测原曲名。
 struct NeteaseLyricsFetchSuggestionsView: View {
     @ObservedObject var model: NeteaseLyricsFetchModel
     var canSearch: Bool
@@ -113,7 +113,7 @@ struct NeteaseLyricsFetchSuggestionsView: View {
                 .foregroundStyle(.orange)
                 .fixedSize(horizontal: false, vertical: true)
             if model.aiSuggestionNeedsSettings {
-                Button("前往设置") {
+                Button("前往 AI 设置") {
                     onClose()
                     NotificationCenter.default.post(
                         name: .shinSelectSettingsPage,

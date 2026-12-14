@@ -85,8 +85,15 @@ final class AppModel: ObservableObject {
     @Published var lyricsDatabaseNote = "歌词库初始化中……"
     /// 导入窗口呈现开关。
     @Published var isImportPresented = false {
-        didSet { updateLyricsScrollSuspension() }
+        didSet {
+            if isImportPresented {
+                pendingPostImportTapSyncDocumentId = nil
+            }
+            updateLyricsScrollSuspension()
+        }
     }
+    /// 导入页选择「保存并开始打轴」时暂存文档 ID，待导入弹窗完全关闭后再衔接打开编辑器。
+    var pendingPostImportTapSyncDocumentId: UUID?
     /// 歌词编辑器呈现开关。
     @Published var isLyricsEditorPresented = false {
         didSet { updateLyricsScrollSuspension() }
@@ -450,6 +457,7 @@ extension AppModel {
         lyricsRefreshTask?.cancel()
         lyricsStoreChangesTask?.cancel()
         importTask?.cancel()
+        pendingPostImportTapSyncDocumentId = nil
         autoFetch?.invalidateCurrentRun()
         lyricsFetchModel?.cancel()
         audioLinkImportModel?.cancelImport()

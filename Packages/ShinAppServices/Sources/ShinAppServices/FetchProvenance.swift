@@ -53,6 +53,27 @@ public enum FetchedLyricsMetadataKeys {
 }
 
 extension FetchProvenance {
+    /// 来源服务标识对应的统一中文展示名；未知来源保留原值。
+    public static func displayName(for provider: String) -> String {
+        switch provider {
+        case "netease":
+            return "网易云"
+        case "lrclib":
+            return "LRCLIB"
+        case "deepseek-web":
+            return "DeepSeek 网页搜索"
+        case "video-subtitle":
+            return "视频 CC 字幕"
+        default:
+            return provider
+        }
+    }
+
+    /// 当前注记来源的中文展示名。
+    public var providerDisplayName: String {
+        Self.displayName(for: provider)
+    }
+
     /// 生成写入 metadata 的键值（时间与 revision 快照由确认时补充）。
     public func metadataFields(fetchedAt: String, revisionAtFetch: Int) -> [String: [String]] {
         var fields: [String: [String]] = [
@@ -75,6 +96,11 @@ extension LyricDocument {
     /// 来源服务标识；nil = 无在线获取注记（手动导入或人工编辑成果）。
     public var fetchProvider: String? {
         metadata[FetchedLyricsMetadataKeys.source]?.first
+    }
+
+    /// 来源服务的中文展示名；无注记时返回 nil。
+    public var fetchProviderDisplayName: String? {
+        fetchProvider.map(FetchProvenance.displayName(for:))
     }
 
     /// 匹配产生方式；无注记为 nil。

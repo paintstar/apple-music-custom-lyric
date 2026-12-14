@@ -215,6 +215,16 @@ struct AudioLinkOptionsSection: View {
                         .font(.system(size: 13))
                         .frame(maxWidth: 420)
                 }
+                labeledRow("视频字幕", alignment: .firstTextBaseline) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Toggle("提取视频 CC 字幕（若有，自动转 LRC 供直接导入）", isOn: $model.extractSubtitles)
+                            .toggleStyle(.checkbox)
+                            .font(.system(size: 13))
+                        Text("仅提取人工 CC 字幕，失败不影响音频入库")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                    }
+                }
                 labeledRow("本地副本") {
                     HStack(spacing: 12) {
                         Toggle("在本地同时保留 .m4a 副本", isOn: $model.keepLocalCopy)
@@ -241,9 +251,10 @@ struct AudioLinkOptionsSection: View {
 
     private func labeledRow<Control: View>(
         _ title: String,
+        alignment: VerticalAlignment = .center,
         @ViewBuilder control: () -> Control
     ) -> some View {
-        HStack(spacing: 12) {
+        HStack(alignment: alignment, spacing: 12) {
             Text(title)
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(.secondary)

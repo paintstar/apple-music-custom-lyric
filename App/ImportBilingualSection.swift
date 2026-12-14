@@ -14,36 +14,78 @@ private enum BilingualUISelection {
 struct ImportBilingualSection: View {
     @ObservedObject var flow: ImportFlowModel
     let preview: ImportPreview
+    @State private var isPlainTextBilingualExpanded = false
 
     /// 对照区最多展示的行数（全量数据在预览统计中汇总）。
     private static let pairRowPreviewLimit = 10
 
+    private var isFetchedTranslationMatched: Bool {
+        if case .matched = flow.fetchedTranslationStatus {
+            return true
+        }
+        return false
+    }
+
+    /// 纯文本且未开启双语、且来源也未匹配到译文时折叠手工分隔符配置，减少视觉噪音。
+    private var shouldCollapseForPlainText: Bool {
+        preview.sourceFormat == .text
+            && !flow.translationIncluded
+            && !isFetchedTranslationMatched
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if let statusLabel = fetchedTranslationStatusLabel {
-                Label(statusLabel, systemImage: "text.bubble")
-                    .font(.callout.weight(.medium))
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            HStack(spacing: 10) {
-                Toggle("包含译文", isOn: translationIncludedBinding)
-                if flow.isRecomputingBilingual {
-                    ProgressView().controlSize(.small)
-                    Text("正在重新计算……")
+            if shouldCollapseForPlainText {
+                if case .unmatched = flow.fetchedTranslationStatus {
+                    Label("收到译文，但未能配对", systemImage: "text.bubble")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                DisclosureGroup(isExpanded: $isPlainTextBilingualExpanded) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        bilingualToggleRow
+                        Text("若每行歌词已用分隔符（如 // 或 |）同时包含原文和译文，可勾选后自动拆分。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.top, 6)
+                } label: {
+                    Text("歌词正文里已有译文？展开分隔符识别设置")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-            }
-            if flow.translationIncluded {
-                bilingualModeControls
-                if let info = preview.bilingual {
-                    bilingualResultSection(info)
+            } else {
+                if let statusLabel = fetchedTranslationStatusLabel {
+                    Label(statusLabel, systemImage: "text.bubble")
+                        .font(.callout.weight(.medium))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                bilingualToggleRow
+                if flow.translationIncluded {
+                    bilingualModeControls
+                    if let info = preview.bilingual {
+                        bilingualResultSection(info)
+                    }
                 }
             }
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color.accentColor.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private var bilingualToggleRow: some View {
+        HStack(spacing: 10) {
+            Toggle("包含译文", isOn: translationIncludedBinding)
+            if flow.isRecomputingBilingual {
+                ProgressView().controlSize(.small)
+                Text("正在重新计算……")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
     }
 
     private var fetchedTranslationStatusLabel: String? {
@@ -61,20 +103,22 @@ struct ImportBilingualSection: View {
 
     // MARK: - 模式选择
 
-    /// 模式选择（成对仅在 LRC 且存在行组时可选，置灰附原因）与分隔符单选。
+    /// 模式选择：纯文本直接选择同行分隔符，LRC 保留「同时间戳成对 / 同行分隔符」。
     @ViewBuilder
     private var bilingualModeControls: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Picker("识别方式", selection: bilingualModeSelection) {
-                Text("同时间戳成对").tag(BilingualUISelection.paired)
-                Text("同行分隔符").tag(BilingualUISelection.inline)
-            }
-            .pickerStyle(.radioGroup)
-            .disabled(!preview.pairedTimestampsAvailable)
-            if !preview.pairedTimestampsAvailable {
-                Text(pairedUnavailableReason)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+            if preview.sourceFormat != .text {
+                Picker("识别方式", selection: bilingualModeSelection) {
+                    Text("同时间戳成对").tag(BilingualUISelection.paired)
+                    Text("同行分隔符").tag(BilingualUISelection.inline)
+                }
+                .pickerStyle(.radioGroup)
+                .disabled(!preview.pairedTimestampsAvailable)
+                if !preview.pairedTimestampsAvailable {
+                    Text(pairedUnavailableReason)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
             if case .inlineSeparator = flow.bilingualMode {
                 Picker("分隔符", selection: inlineSeparatorSelection) {
@@ -192,5 +236,29 @@ struct ImportBilingualSection: View {
     private var currentInlineSeparator: InlineSeparator {
         if case let .inlineSeparator(separator) = flow.bilingualMode { return separator }
         return .doubleSlash
+    }
+}
+
+/// 展示在线/联网获取阶段返回的非阻塞提示（如正文截断、剥离伪造时间戳、译文未对齐等）。
+struct ImportFetchedWarningsSection: View {
+    let warnings: [String]
+
+    var body: some View {
+        if !warnings.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                Label("来源整理提示（\(warnings.count) 条）", systemImage: "exclamationmark.triangle.fill")
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(.orange)
+                ForEach(Array(warnings.enumerated()), id: \.offset) { _, message in
+                    Text("• \(message)")
+                        .font(.caption)
+                        .foregroundStyle(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+        }
     }
 }

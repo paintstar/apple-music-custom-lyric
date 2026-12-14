@@ -54,6 +54,35 @@ public enum AudioCookieSource: Equatable, Sendable {
     case cookiesFile(URL)
 }
 
+/// 链接导入时从视频顺带提取并转换为 LRC 的人工 CC 字幕轨。
+public struct AudioLinkExtractedSubtitle: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let languageCode: String
+    public let displayName: String
+    public let format: String
+    public let lineCount: Int
+    public let lrcText: String
+    public let sourceFilename: String
+
+    public init(
+        id: String? = nil,
+        languageCode: String,
+        displayName: String,
+        format: String,
+        lineCount: Int,
+        lrcText: String,
+        sourceFilename: String
+    ) {
+        self.id = id ?? "\(languageCode)|\(sourceFilename)"
+        self.languageCode = languageCode
+        self.displayName = displayName
+        self.format = format
+        self.lineCount = lineCount
+        self.lrcText = lrcText
+        self.sourceFilename = sourceFilename
+    }
+}
+
 /// 链接下载并导入「音乐」资料库的请求参数。
 public struct AudioLinkImportRequest: Equatable, Sendable {
     public var urlString: String
@@ -67,6 +96,7 @@ public struct AudioLinkImportRequest: Equatable, Sendable {
     public var trimStart: String
     public var trimEnd: String
     public var proxy: String
+    public var extractSubtitles: Bool
 
     public init(
         urlString: String,
@@ -78,7 +108,8 @@ public struct AudioLinkImportRequest: Equatable, Sendable {
         includeSourceMetadata: Bool = true,
         trimStart: String = "",
         trimEnd: String = "",
-        proxy: String = ""
+        proxy: String = "",
+        extractSubtitles: Bool = true
     ) {
         self.urlString = urlString
         self.metadata = metadata
@@ -90,6 +121,7 @@ public struct AudioLinkImportRequest: Equatable, Sendable {
         self.trimStart = trimStart
         self.trimEnd = trimEnd
         self.proxy = proxy
+        self.extractSubtitles = extractSubtitles
     }
 }
 
@@ -97,6 +129,7 @@ public struct AudioLinkImportRequest: Equatable, Sendable {
 public enum AudioLinkImportStage: Equatable, Sendable {
     case validating
     case downloading(progress: Double?, detail: String?)
+    case extractingSubtitles
     case tagging
     case importingToMusic
     case savingCopy
@@ -105,6 +138,7 @@ public enum AudioLinkImportStage: Equatable, Sendable {
         switch self {
         case .validating: return "正在校验链接与工具……"
         case .downloading: return "正在下载并提取音频……"
+        case .extractingSubtitles: return "正在尝试提取视频字幕……"
         case .tagging: return "正在写入歌曲标签与封面……"
         case .importingToMusic: return "正在导入「音乐」资料库……"
         case .savingCopy: return "正在保存本地 .m4a 副本……"
@@ -118,6 +152,8 @@ public struct AudioLinkImportResult: Equatable, Sendable {
     public var savedCopyURL: URL?
     public var keptInStaging: Bool
     public var stagedFileURL: URL?
+    public var extractedSubtitles: [AudioLinkExtractedSubtitle]
+    public var subtitleExtractionNotice: String?
 
     public var storageSummary: String {
         if keptInStaging, let stagedURL = stagedFileURL {
@@ -133,12 +169,16 @@ public struct AudioLinkImportResult: Equatable, Sendable {
         importedTrack: MusicLibraryImportedTrack,
         savedCopyURL: URL? = nil,
         keptInStaging: Bool,
-        stagedFileURL: URL? = nil
+        stagedFileURL: URL? = nil,
+        extractedSubtitles: [AudioLinkExtractedSubtitle] = [],
+        subtitleExtractionNotice: String? = nil
     ) {
         self.importedTrack = importedTrack
         self.savedCopyURL = savedCopyURL
         self.keptInStaging = keptInStaging
         self.stagedFileURL = stagedFileURL
+        self.extractedSubtitles = extractedSubtitles
+        self.subtitleExtractionNotice = subtitleExtractionNotice
     }
 }
 

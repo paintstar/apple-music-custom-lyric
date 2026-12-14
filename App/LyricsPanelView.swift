@@ -137,7 +137,7 @@ private struct ObservedLyricsPanelView: View {
     private var unboundContent: some View {
         VStack(alignment: .leading, spacing: 12) {
             Label("当前曲目还没有本地歌词。", systemImage: "doc.text")
-            Text("可在线获取（网易云音乐），或导入 LRC / 粘贴文本；歌词只保存在本机。")
+            Text("可在线搜索（网易云 / LRCLIB / DeepSeek 网页搜索），或手动导入 LRC / 粘贴文本；歌词仅保存在本机。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -146,7 +146,7 @@ private struct ObservedLyricsPanelView: View {
                     model.beginOnlineFetch()
                 }
                 .disabled(!model.canBeginOnlineFetch)
-                .help("按歌名/歌手在网易云音乐搜索并获取歌词，预览确认后保存")
+                .help("按歌名/歌手在网易云 / LRCLIB 或通过 DeepSeek 网页搜索获取歌词，预览确认后保存")
                 Button("手动导入") {
                     model.beginImport()
                 }
@@ -162,10 +162,14 @@ private struct ObservedLyricsPanelView: View {
     }
 
     private func untimedContent(_ document: LyricDocument) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("该歌词没有时间轴（全部 \(document.lines.count) 行未打轴），仅静态显示，不参与自动高亮；可在编辑器中补时间。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 10) {
+            UntimedLyricsActionBanner(
+                document: document,
+                canTapSync: model.canBeginLyricsEditing,
+                canAIStudy: model.canBeginAIStudyPreview,
+                onTapSync: { model.beginLyricsEditing(enterTapSyncOnOpen: true) },
+                onAIStudy: { task in model.beginAIStudyPreview(initialTask: task) }
+            )
             ScrollView {
                 Text(staticLines(document, limit: .max))
                     .font(.body)
@@ -179,10 +183,6 @@ private struct ObservedLyricsPanelView: View {
                         model.beginLyricsEditing()
                     }
                     .disabled(!model.canBeginLyricsEditing)
-                    Button("AI 生成注音 / 译文…") {
-                        model.beginAIStudyPreview()
-                    }
-                    .disabled(!model.canBeginAIStudyPreview)
                     unlinkButton
                 }
             }
@@ -310,13 +310,7 @@ private struct ObservedLyricsPanelView: View {
 
     /// 在线来源徽标文案；手动导入返回 nil（不显示）。
     private static func fetchSourceLabel(_ document: LyricDocument) -> String? {
-        guard document.hasFetchProvenance else { return nil }
-        let provider: String
-        switch document.fetchProvider {
-        case "netease": provider = "网易云音乐"
-        case let other?: provider = other
-        case nil: return nil
-        }
+        guard let provider = document.fetchProviderDisplayName else { return nil }
         if document.isAutoFetched && document.isUneditedSinceFetch {
             return "歌词来源：\(provider) · 自动获取，未核对"
         }
@@ -391,5 +385,69 @@ private struct ABLoopStatusBanner: View {
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard !singleLine.isEmpty else { return "当前句" }
         return singleLine.count <= 14 ? singleLine : String(singleLine.prefix(14)) + "…"
+    }
+}
+
+/// 无时间轴歌词顶部的轻量行动引导条：支持直达空格打轴与补全译文 / 注音。
+private struct UntimedLyricsActionBanner: View {
+    let document: LyricDocument
+    let canTapSync: Bool
+    let canAIStudy: Bool
+    let onTapSync: () -> Void
+    let onAIStudy: (AIStudyPreviewModel.TaskOption) -> Void
+
+    private var nonEmptyLines: [LyricLine] {
+        document.lines.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    }
+
+    private var hasMissingTranslations: Bool {
+        nonEmptyLines.contains { line in
+            !line.translations.values.contains {
+                !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }
+        }
+    }
+
+    private var hasMissingPronunciations: Bool {
+        nonEmptyLines.contains { line in
+            guard let text = line.pronunciation?.text else { return true }
+            return text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("当前歌词暂无时间轴（共 \(document.lines.count) 行），无法随播放滚动高亮")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 8) {
+                Button("空格打轴") {
+                    onTapSync()
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(!canTapSync)
+                if hasMissingTranslations {
+                    Button("AI 生成译文") {
+                        onAIStudy(.translation)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(!canAIStudy)
+                } else if hasMissingPronunciations {
+                    Button("AI 生成注音") {
+                        onAIStudy(.pronunciation)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(!canAIStudy)
+                }
+                Spacer(minLength: 0)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
     }
 }

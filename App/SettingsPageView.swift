@@ -194,7 +194,7 @@ struct SettingsPageView: View {
     /// 自动获取区：总开关 + 播放列表勾选 + 待确认队列 + 审计摘要。
     @ViewBuilder
     private var autoFetchSection: some View {
-        SettingsSectionCard(title: "歌词自动获取（网易云音乐）") {
+        SettingsSectionCard(title: "歌词自动获取（网易云 / LRCLIB）") {
             if let autoFetch = model.autoFetch {
                 AutoFetchSettingsContent(model: autoFetch)
             } else {

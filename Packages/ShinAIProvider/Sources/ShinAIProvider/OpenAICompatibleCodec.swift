@@ -88,6 +88,67 @@ enum OpenAICompatibleCodec {
         return String(remaining[..<endFence.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    static func validatedNonEmptyLines(from lines: [LyricLine], emptyMessage: String) throws -> [LyricLine] {
+        let filtered = lines.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        guard !filtered.isEmpty else {
+            throw AIProviderError.invalidConfiguration(emptyMessage)
+        }
+        return filtered
+    }
+
+    static func filterLineItems<Output>(
+        _ pairs: [(UUID, String)],
+        validIDs: Set<UUID>,
+        emptyError: String,
+        makeOutput: (UUID, String) -> Output
+    ) throws -> [Output] {
+        var seenIDs = Set<UUID>()
+        var results: [Output] = []
+        for (id, rawText) in pairs {
+            let cleanText = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard validIDs.contains(id), !cleanText.isEmpty, seenIDs.insert(id).inserted else {
+                continue
+            }
+            results.append(makeOutput(id, cleanText))
+        }
+        guard !results.isEmpty else {
+            throw AIProviderError.emptyResult(emptyError)
+        }
+        return results
+    }
+
+    static func sanitizeSearchQuerySuggestions(
+        _ rawItems: [AISearchQuerySuggestion]
+    ) -> [AISearchQuerySuggestion] {
+        var seenKeys = Set<String>()
+        var results: [AISearchQuerySuggestion] = []
+        for item in rawItems {
+            guard let cleanTitle = trimmedNilIfEmpty(item.title) else {
+                continue
+            }
+            let cleanArtist = trimmedNilIfEmpty(item.artist)
+            let cleanReason = trimmedNilIfEmpty(item.reason)
+            let dedupKey = "\(cleanTitle.lowercased())\u{0}\(cleanArtist?.lowercased() ?? "")"
+            guard seenKeys.insert(dedupKey).inserted else { continue }
+            results.append(
+                AISearchQuerySuggestion(
+                    title: cleanTitle,
+                    artist: cleanArtist,
+                    reason: cleanReason
+                )
+            )
+            if results.count == 4 { break }
+        }
+        return results
+    }
+
+    static func milliseconds(from duration: Duration) -> Int {
+        let components = duration.components
+        let fromSeconds = Int(components.seconds) * 1_000
+        let fromAttoseconds = Int(components.attoseconds / 1_000_000_000_000_000)
+        return max(0, fromSeconds + fromAttoseconds)
+    }
+
     private static func jsonPayloadData(from rawContent: String) throws -> Data {
         let jsonString = extractJSONString(from: rawContent)
         guard !jsonString.isEmpty else {

@@ -32,6 +32,7 @@ final class AudioLinkImportModel: ObservableObject {
     @Published var genre: String = ""
     @Published var embedThumbnail: Bool = true
     @Published var includeSourceMetadata: Bool = true
+    @Published var extractSubtitles: Bool = true
     @Published var audioQuality: AudioQualityOption = .best
     @Published var trimStart: String = ""
     @Published var trimEnd: String = ""
@@ -51,6 +52,7 @@ final class AudioLinkImportModel: ObservableObject {
     var onImportSucceeded: ((AudioLinkImportResult) -> Void)?
     var onFetchOnlineLyrics: ((MusicLibraryTrack) -> Void)?
     var onImportManualLyrics: ((MusicLibraryTrack) -> Void)?
+    var onImportExtractedSubtitle: ((MusicLibraryTrack, AudioLinkExtractedSubtitle) -> Void)?
     var onPlayImportedTrack: ((MusicLibraryTrack) -> Void)?
 
     private let service: any AudioLinkImporting
@@ -276,7 +278,8 @@ final class AudioLinkImportModel: ObservableObject {
             includeSourceMetadata: includeSourceMetadata,
             trimStart: normalizedTrim.start ?? "",
             trimEnd: normalizedTrim.end ?? "",
-            proxy: normalizedProxy ?? ""
+            proxy: normalizedProxy ?? "",
+            extractSubtitles: extractSubtitles
         )
     }
 
@@ -369,6 +372,11 @@ extension AudioLinkImportModel {
         onImportManualLyrics?(track)
     }
 
+    func importExtractedSubtitle(_ subtitle: AudioLinkExtractedSubtitle) {
+        guard let track = importedResult?.importedTrack.track else { return }
+        onImportExtractedSubtitle?(track, subtitle)
+    }
+
     func playImportedTrack() {
         guard let track = importedResult?.importedTrack.track else { return }
         onPlayImportedTrack?(track)
@@ -376,106 +384,5 @@ extension AudioLinkImportModel {
 
     func waitForImportCompletion() async {
         await importTask?.value
-    }
-}
-
-/// Mock 模式使用的离线链接导入服务，避免测试或演示时启动真实下载器或访问网络。
-struct MockAudioLinkImportService: AudioLinkImporting {
-    private let importer: @Sendable (URL) async throws -> MusicLibraryImportedTrack
-
-    init(importer: @escaping @Sendable (URL) async throws -> MusicLibraryImportedTrack) {
-        self.importer = importer
-    }
-
-    func detectTools() async -> AudioToolAvailability {
-        AudioToolAvailability(
-            ytdlpURL: URL(fileURLWithPath: "/mock/bin/yt-dlp"),
-            ffmpegURL: URL(fileURLWithPath: "/mock/bin/ffmpeg"),
-            searchedPaths: ["/mock/bin"]
-        )
-    }
-
-    func importFromLink(
-        _ request: AudioLinkImportRequest,
-        onStage: @escaping @Sendable (AudioLinkImportStage) -> Void
-    ) async throws -> AudioLinkImportResult {
-        try checkNotCancelled()
-        onStage(.validating)
-
-        let trimmed = request.urlString.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty,
-              !trimmed.hasPrefix("-"),
-              let inspection = AudioLinkURLNormalizer.inspect(trimmed) else {
-            throw AudioLinkImportError.invalidURL
-        }
-        if let warning = inspection.formatWarning {
-            throw AudioLinkImportError.unsupportedPlatformURL(detail: warning)
-        }
-        _ = try AudioLinkURLNormalizer.validateTrimRange(start: request.trimStart, end: request.trimEnd)
-        _ = try AudioLinkURLNormalizer.normalizeProxy(request.proxy)
-
-        if case let .cookiesFile(cookieURL) = request.cookieSource {
-            guard cookieURL.isFileURL, FileManager.default.fileExists(atPath: cookieURL.path) else {
-                throw AudioLinkImportError.invalidCookiesFile
-            }
-        }
-
-        onStage(.downloading(progress: 0.45, detail: "[download]  45.0% (模拟模式)"))
-        try await Task.sleep(for: .milliseconds(30))
-        try checkNotCancelled()
-
-        onStage(.tagging)
-        let tempDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("shin-mock-audio-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
-        let stagedURL = tempDir.appendingPathComponent("shin-import-\(UUID().uuidString).m4a")
-        try Data("mock-m4a-audio".utf8).write(to: stagedURL)
-
-        onStage(.importingToMusic)
-        var imported: MusicLibraryImportedTrack
-        do {
-            imported = try await importer(stagedURL)
-        } catch {
-            try? FileManager.default.removeItem(at: tempDir)
-            throw AudioLinkImportError.musicImportFailed(
-                detail: (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-            )
-        }
-
-        let trimmedTitle = request.metadata.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedArtist = request.metadata.artist.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedAlbum = request.metadata.album.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedTitle.isEmpty { imported.track.title = trimmedTitle }
-        if !trimmedArtist.isEmpty { imported.track.artist = trimmedArtist }
-        if !trimmedAlbum.isEmpty { imported.track.album = trimmedAlbum }
-
-        var savedCopyURL: URL?
-        if let copyDir = request.keepCopyDirectory {
-            onStage(.savingCopy)
-            try FileManager.default.createDirectory(at: copyDir, withIntermediateDirectories: true)
-            let base = trimmedTitle.isEmpty ? imported.track.title : trimmedTitle
-            let cleaned = String(base.unicodeScalars.filter {
-                $0 != "/" && $0 != ":" && !CharacterSet.controlCharacters.contains($0)
-            }).trimmingCharacters(in: .whitespacesAndNewlines)
-            let safeName = cleaned.isEmpty ? "导入音频" : cleaned
-            let target = copyDir.appendingPathComponent("\(safeName).m4a")
-            if !FileManager.default.fileExists(atPath: target.path) {
-                try FileManager.default.copyItem(at: stagedURL, to: target)
-            }
-            savedCopyURL = target.standardizedFileURL
-        }
-
-        return AudioLinkImportResult(
-            importedTrack: imported,
-            savedCopyURL: savedCopyURL,
-            keptInStaging: true,
-            stagedFileURL: stagedURL
-        )
-    }
-
-    private func checkNotCancelled() throws {
-        if Task.isCancelled {
-            throw AudioLinkImportError.cancelled
-        }
     }
 }
