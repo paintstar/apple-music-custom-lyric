@@ -3,6 +3,16 @@ import ShinAIProvider
 import ShinAppleData
 import ShinAppleKit
 
+/// 批次缓存单行结果：保存有效生成文本，或记录 AI 跳过 / 与原文相同原因。
+struct CachedBatchLineResult: Codable, Equatable, Sendable {
+    let text: String
+    let skipReason: LyricSkipReason?
+
+    var isValid: Bool {
+        AIStudyWorkflowService.normalizedNonEmpty(text) != nil || skipReason != nil
+    }
+}
+
 // 单次预览冻结服务配置与输入语言；缓存键不含凭据和时间轴。
 struct AIStudyBatchCacheContext {
     let documentID: UUID
@@ -28,7 +38,63 @@ struct AIStudyBatchCacheContext {
     }
 }
 
+struct BatchFetchRequest {
+    let missing: [LyricLine]
+    let projectionKey: String
+    let context: AIStudyBatchCacheContext
+    let refreshCache: AIStudyPreviewCache?
+    let apiKey: String?
+    let cacheGeneration: UUID?
+}
+
 extension AIStudyWorkflowService {
+    func loadCachedBatchResult(
+        for batch: [LyricLine],
+        group: [LyricLine],
+        projectionKey: String,
+        context: AIStudyBatchCacheContext,
+        refreshCache: AIStudyPreviewCache?
+    ) async -> [UUID: CachedBatchLineResult] {
+        let ids = Set(batch.map(\.id))
+        let key = context.key(for: batch)
+        let exact = await cachedBatch(for: ids, key: key, documentID: context.documentID, from: refreshCache)
+        var batchResult = exact ?? [:]
+        if refreshCache == nil {
+            let projected = await projectedResults(
+                for: ids, from: group, key: projectionKey, exact: exact, context: context
+            )
+            batchResult.merge(projected) { _, newer in newer }
+        }
+        return batchResult
+    }
+
+    func fetchAndCacheBatch(_ request: BatchFetchRequest) async throws -> [UUID: CachedBatchLineResult] {
+        try Self.checkCancellation()
+        let pairs = try await fetchBatch(
+            batch: request.missing,
+            task: request.context.task,
+            sourceLanguage: request.context.sourceLanguage,
+            configuration: request.context.configuration,
+            apiKey: request.apiKey
+        )
+        try Self.checkCancellation()
+        let validated = Self.validatedItems(pairs, for: request.missing, task: request.context.task)
+        if validated.count == request.missing.count,
+           let payload = try? JSONEncoder().encode(validated) {
+            let resultKey = request.context.key(for: request.missing)
+            let inputIDs = Set(request.missing.map(\.id))
+            await request.refreshCache?.save(payload, for: resultKey)
+            await saveBatch(
+                payload,
+                inputIDs: inputIDs,
+                keys: (resultKey, request.projectionKey),
+                documentID: request.context.documentID,
+                generation: request.cacheGeneration
+            )
+        }
+        return validated
+    }
+
     private func cachePayload(key: String, documentID: UUID, from session: AIStudyPreviewCache? = nil) async -> Data? {
         if let cache = session ?? draftCache {
             return await cache.payload(for: key)
@@ -38,11 +104,11 @@ extension AIStudyWorkflowService {
 
     func cachedBatch(
         for ids: Set<UUID>, key: String, documentID: UUID, from session: AIStudyPreviewCache? = nil
-    ) async -> [UUID: String]? {
+    ) async -> [UUID: CachedBatchLineResult]? {
         guard let payload = await cachePayload(key: key, documentID: documentID, from: session),
-              let result = try? JSONDecoder().decode([UUID: String].self, from: payload),
+              let result = try? JSONDecoder().decode([UUID: CachedBatchLineResult].self, from: payload),
               Set(result.keys) == ids,
-              result.values.allSatisfy({ Self.normalizedNonEmpty($0) != nil }) else { return nil }
+              result.values.allSatisfy(\.isValid) else { return nil }
         return result
     }
 
@@ -56,18 +122,18 @@ extension AIStudyWorkflowService {
         for ids: Set<UUID>,
         from group: [LyricLine],
         key: String,
-        exact: [UUID: String]?,
+        exact: [UUID: CachedBatchLineResult]?,
         context: AIStudyBatchCacheContext
-    ) async -> [UUID: String] {
+    ) async -> [UUID: CachedBatchLineResult] {
         let indexPayload = await cachePayload(key: key, documentID: context.documentID)
         let projections = Self.batchProjections(from: indexPayload)
-        var resolved: [UUID: String] = [:]
+        var resolved: [UUID: CachedBatchLineResult] = [:]
         for projection in projections {
             let candidateIDs = ids.intersection(projection.candidateIDs)
             guard !candidateIDs.isEmpty, !Task.isCancelled else { continue }
             let previousInput = group.filter { projection.inputIDs.contains($0.id) }
             guard previousInput.count == projection.inputIDs.count else { continue }
-            let cached: [UUID: String]?
+            let cached: [UUID: CachedBatchLineResult]?
             if projection.inputIDs == ids, let exact {
                 cached = exact
             } else {

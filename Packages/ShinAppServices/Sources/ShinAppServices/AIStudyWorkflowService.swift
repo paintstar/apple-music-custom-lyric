@@ -64,13 +64,20 @@ public actor AIStudyWorkflowService {
     public static func localPreview(
         for document: LyricDocument, task: AIStudyBatchTaskKind
     ) -> [AIStudyPreviewLine] {
-        buildPreviewLines(from: nonEmptyLines(in: document), task: task, generatedByLineId: [:])
+        buildPreviewLines(
+            from: nonEmptyLines(in: document),
+            task: task,
+            generatedByLineId: [:],
+            localSkipped: LyricMetadataLineClassifier.classifyLines(in: document)
+        )
     }
 
     public static func missingLineIDs(
         for document: LyricDocument, task: AIStudyBatchTaskKind
     ) -> Set<UUID> {
-        Set(nonEmptyLines(in: document).filter { line in
+        let skippedIDs = Set(LyricMetadataLineClassifier.classifyLines(in: document).keys)
+        return Set(nonEmptyLines(in: document).filter { line in
+            guard !skippedIDs.contains(line.id) else { return false }
             switch task {
             case .pronunciation:
                 return normalizedNonEmpty(line.pronunciation?.text) == nil
@@ -119,7 +126,7 @@ public actor AIStudyWorkflowService {
             .map { group in (group: group, requested: group.filter { requestedIDs.contains($0.id) }) }
             .filter { !$0.requested.isEmpty }
         let totalLines = batches.reduce(0) { $0 + $1.requested.count }
-        var generatedByLineID: [UUID: String] = [:]
+        var generatedByLineID: [UUID: CachedBatchLineResult] = [:]
         var completedLines = 0
         var apiKey: String?
         var loadedAPIKey = false
@@ -133,17 +140,11 @@ public actor AIStudyWorkflowService {
         for (index, plan) in batches.enumerated() {
             try Self.checkCancellation()
             let batch = plan.requested
-            let key = cacheContext.key(for: batch)
-            let ids = Set(batch.map(\.id))
             let projectionKey = cacheContext.key(for: plan.group, isProjectionIndex: true)
-            let exact = await cachedBatch(for: ids, key: key, documentID: document.id, from: refreshCache)
-            var batchResult = exact ?? [:]
-            if refreshCache == nil {
-                let projected = await projectedResults(
-                    for: ids, from: plan.group, key: projectionKey, exact: exact, context: cacheContext
-                )
-                batchResult.merge(projected) { _, newer in newer }
-            }
+            var batchResult = await loadCachedBatchResult(
+                for: batch, group: plan.group, projectionKey: projectionKey,
+                context: cacheContext, refreshCache: refreshCache
+            )
 
             if allowNetwork, batchResult.count < batch.count {
                 try Self.checkCancellation()
@@ -154,22 +155,11 @@ public actor AIStudyWorkflowService {
                     loadedAPIKey = true
                 }
                 let missing = batch.filter { batchResult[$0.id] == nil }
-                let inputIDs = Set(missing.map(\.id))
-                try Self.checkCancellation()
-                let pairs = try await fetchBatch(
-                    batch: missing, task: task, sourceLanguage: document.sourceLanguage,
-                    configuration: configuration, apiKey: apiKey
+                let request = BatchFetchRequest(
+                    missing: missing, projectionKey: projectionKey, context: cacheContext,
+                    refreshCache: refreshCache, apiKey: apiKey, cacheGeneration: cacheGeneration
                 )
-                try Self.checkCancellation()
-                let validated = Self.validatedItems(pairs, for: inputIDs)
-                if validated.count == missing.count,
-                   let payload = try? JSONEncoder().encode(validated) {
-                    let resultKey = cacheContext.key(for: missing)
-                    await refreshCache?.save(payload, for: resultKey)
-                    await saveBatch(
-                        payload, inputIDs: inputIDs, keys: (resultKey, projectionKey), documentID: document.id, generation: cacheGeneration
-                    )
-                }
+                let validated = try await fetchAndCacheBatch(request)
                 batchResult.merge(validated) { _, newer in newer }
             }
             generatedByLineID.merge(batchResult) { _, new in new }
@@ -180,7 +170,20 @@ public actor AIStudyWorkflowService {
             ))
         }
         try Self.checkCancellation()
-        return Self.buildPreviewLines(from: lines, task: task, generatedByLineId: generatedByLineID)
+        let allLocalSkipped = LyricMetadataLineClassifier.classifyLines(in: document)
+        let localSkipped: [UUID: LyricSkipReason]
+        switch options.request {
+        case .fillMissing:
+            localSkipped = allLocalSkipped
+        case let .regenerate(lineIds, _):
+            localSkipped = allLocalSkipped.filter { !lineIds.contains($0.key) }
+        }
+        return Self.buildPreviewLines(
+            from: lines,
+            task: task,
+            generatedByLineId: generatedByLineID,
+            localSkipped: localSkipped
+        )
     }
 
     static func checkCancellation() throws {
@@ -203,12 +206,33 @@ public actor AIStudyWorkflowService {
         }
     }
 
-    private static func validatedItems(_ pairs: [(UUID, String)], for ids: Set<UUID>) -> [UUID: String] {
-        var result: [UUID: String] = [:]
+    static func validatedItems(
+        _ pairs: [(UUID, String)],
+        for lines: [LyricLine],
+        task: AIStudyBatchTaskKind
+    ) -> [UUID: CachedBatchLineResult] {
+        let linesByID = Dictionary(lines.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let isTranslation: Bool
+        if case .translation = task {
+            isTranslation = true
+        } else {
+            isTranslation = false
+        }
+        var result: [UUID: CachedBatchLineResult] = [:]
         for (lineID, rawText) in pairs {
-            guard ids.contains(lineID), result[lineID] == nil,
-                  let text = normalizedNonEmpty(rawText) else { continue }
-            result[lineID] = text
+            guard let line = linesByID[lineID], result[lineID] == nil else { continue }
+            guard let text = normalizedNonEmpty(rawText) else {
+                result[lineID] = CachedBatchLineResult(text: "", skipReason: .aiSkipped)
+                continue
+            }
+            if isTranslation,
+               LyricMetadataLineClassifier.isTranslationIdenticalToOriginal(
+                   original: line.text, translation: text
+               ) {
+                result[lineID] = CachedBatchLineResult(text: "", skipReason: .identicalToOriginal)
+            } else {
+                result[lineID] = CachedBatchLineResult(text: text, skipReason: nil)
+            }
         }
         return result
     }
@@ -216,24 +240,7 @@ public actor AIStudyWorkflowService {
 
 // MARK: - 内部辅助
 
-private extension AIStudyWorkflowService {
-
-    func resolvedConfiguration(
-        for task: AIStudyBatchTaskKind, startingWith snapshot: AIConfiguration?
-    ) throws -> AIConfiguration {
-        var configuration = snapshot ?? configurationProvider()
-        switch task {
-        case .pronunciation(let style):
-            configuration.preferredPronunciationStyle = style
-        case .translation(let targetLanguage):
-            let cleanLanguage = targetLanguage.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !cleanLanguage.isEmpty else {
-                throw AIStudyWorkflowError.invalidTargetLanguage
-            }
-            configuration.preferredTargetLanguage = cleanLanguage
-        }
-        return configuration
-    }
+extension AIStudyWorkflowService {
 
     func fetchBatch(
         batch: [LyricLine],
@@ -266,14 +273,34 @@ private extension AIStudyWorkflowService {
             throw Self.mapAIError(error)
         }
     }
+}
+
+private extension AIStudyWorkflowService {
+
+    func resolvedConfiguration(
+        for task: AIStudyBatchTaskKind, startingWith snapshot: AIConfiguration?
+    ) throws -> AIConfiguration {
+        var configuration = snapshot ?? configurationProvider()
+        switch task {
+        case .pronunciation(let style):
+            configuration.preferredPronunciationStyle = style
+        case .translation(let targetLanguage):
+            let cleanLanguage = targetLanguage.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleanLanguage.isEmpty else {
+                throw AIStudyWorkflowError.invalidTargetLanguage
+            }
+            configuration.preferredTargetLanguage = cleanLanguage
+        }
+        return configuration
+    }
 
     static func buildPreviewLines(
         from lines: [LyricLine],
         task: AIStudyBatchTaskKind,
-        generatedByLineId: [UUID: String]
+        generatedByLineId: [UUID: CachedBatchLineResult],
+        localSkipped: [UUID: LyricSkipReason]
     ) -> [AIStudyPreviewLine] {
         lines.map { line in
-            let generatedText = generatedByLineId[line.id] ?? ""
             let existingText: String?
             let existingIsManual: Bool
             let existingNeedsReview: Bool
@@ -291,7 +318,30 @@ private extension AIStudyWorkflowService {
                 existingIsManual = existing?.source == .manual
                 existingNeedsReview = existing?.needsReview == true
             }
-            let isSelected = !generatedText.isEmpty && !existingIsManual
+
+            let generatedText: String
+            let skipReason: LyricSkipReason?
+            let isSelected: Bool
+            if let entry = generatedByLineId[line.id] {
+                if !entry.text.isEmpty {
+                    generatedText = entry.text
+                    skipReason = nil
+                    isSelected = !existingIsManual
+                } else {
+                    generatedText = ""
+                    skipReason = entry.skipReason
+                    isSelected = false
+                }
+            } else if normalizedNonEmpty(existingText) == nil, let localReason = localSkipped[line.id] {
+                generatedText = ""
+                skipReason = localReason
+                isSelected = false
+            } else {
+                generatedText = ""
+                skipReason = nil
+                isSelected = false
+            }
+
             return AIStudyPreviewLine(
                 lineId: line.id,
                 originalText: line.text,
@@ -300,7 +350,8 @@ private extension AIStudyWorkflowService {
                 existingNeedsReview: existingNeedsReview,
                 existingUsesDifferentStyle: existingUsesDifferentStyle,
                 generatedText: generatedText,
-                isSelected: isSelected
+                isSelected: isSelected,
+                skipReason: skipReason
             )
         }
     }

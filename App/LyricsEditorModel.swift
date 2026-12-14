@@ -42,6 +42,8 @@ final class LyricsEditorModel: ObservableObject {
     var playbackBridge: LyricsTapSyncPlaybackBridge?
     /// 当前编辑文档的源文件偏移（毫秒）；用于打轴与试听跳转的统一换算。
     var documentSourceOffsetMs: Int64 = 0
+    /// 当前编辑文档的元信息（供非歌词行识别与首行标题署名判断复用）。
+    private(set) var documentMetadata: [String: [String]] = [:]
     /// 编辑会话代际与串行打轴写入链，确保快速连敲空格顺序一致且关闭/重开不污染新会话。
     var editSessionEpoch: UInt64 = 0
     var tapSyncSerialTask: Task<Void, Never>?
@@ -92,12 +94,15 @@ final class LyricsEditorModel: ObservableObject {
         lineMessages = [:]
         sharedBindingCount = 0
         documentSourceOffsetMs = 0
+        documentMetadata = [:]
         lastOpenedDocumentId = documentId
         do {
             let opened = try await service.openEditor(documentId: documentId)
             guard editSessionEpoch == sessionEpoch else { return }
-            documentSourceOffsetMs = await service.currentWorkingDocument()?.sourceOffsetMs ?? 0
+            let working = await service.currentWorkingDocument()
             guard editSessionEpoch == sessionEpoch else { return }
+            documentSourceOffsetMs = working?.sourceOffsetMs ?? 0
+            documentMetadata = working?.metadata ?? [:]
             snapshot = opened
             timeInputs = Self.initialTimeInputs(for: opened)
             phase = .editing
@@ -124,6 +129,7 @@ final class LyricsEditorModel: ObservableObject {
         lineMessages = [:]
         sharedBindingCount = 0
         documentSourceOffsetMs = 0
+        documentMetadata = [:]
         phase = .closed
         await service.closeEditor()
     }

@@ -86,6 +86,23 @@ public actor AIStudyPreviewCache {
     }
 }
 
+/// AI 学习处理中跳过某行歌词的原因。
+public enum LyricSkipReason: String, Codable, Equatable, Sendable {
+    case creditMetadata
+    case sectionOrNonVocalMarker
+    case aiSkipped
+    case identicalToOriginal
+
+    public var displayLabel: String {
+        switch self {
+        case .creditMetadata: return "制作信息 · 已跳过"
+        case .sectionOrNonVocalMarker: return "结构标记 · 已跳过"
+        case .aiSkipped: return "无需处理 · 已跳过"
+        case .identicalToOriginal: return "与原文相同 · 已跳过"
+        }
+    }
+}
+
 /// 批量生成预览单行：按稳定 `lineId` 绑定原文、现存值与生成结果。
 public struct AIStudyPreviewLine: Equatable, Sendable, Identifiable {
     public let lineId: UUID
@@ -96,6 +113,7 @@ public struct AIStudyPreviewLine: Equatable, Sendable, Identifiable {
     public var existingUsesDifferentStyle: Bool
     public var generatedText: String
     public var isSelected: Bool
+    public var skipReason: LyricSkipReason?
 
     public var id: UUID { lineId }
 
@@ -107,7 +125,8 @@ public struct AIStudyPreviewLine: Equatable, Sendable, Identifiable {
         existingNeedsReview: Bool = false,
         existingUsesDifferentStyle: Bool = false,
         generatedText: String,
-        isSelected: Bool = true
+        isSelected: Bool = true,
+        skipReason: LyricSkipReason? = nil
     ) {
         self.lineId = lineId
         self.originalText = originalText
@@ -117,6 +136,7 @@ public struct AIStudyPreviewLine: Equatable, Sendable, Identifiable {
         self.existingUsesDifferentStyle = existingUsesDifferentStyle
         self.generatedText = generatedText
         self.isSelected = isSelected
+        self.skipReason = skipReason
     }
 }
 

@@ -4,7 +4,7 @@ import ShinAIProvider
 
 public enum AIStudyCacheKey {
     /// 修改生成提示词或缓存结果结构时递增版本。
-    private static let promptVersion = "1"
+    private static let promptVersion = "2"
 
     public static func make(task: String, configuration: AIConfiguration, inputs: [String]) -> String {
         let fields = [

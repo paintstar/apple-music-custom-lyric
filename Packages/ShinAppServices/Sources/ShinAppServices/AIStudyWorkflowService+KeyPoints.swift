@@ -24,12 +24,16 @@ extension AIStudyWorkflowService {
             throw AIStudyWorkflowError.emptyLyrics
         }
 
+        let skippedIDs = Set(LyricMetadataLineClassifier.classifyLines(in: document).keys)
+        let lyricBodyLines = nonEmptyLines.filter { !skippedIDs.contains($0.id) }
+        let targetLines = lyricBodyLines.isEmpty ? nonEmptyLines : lyricBodyLines
+
         let configuration = configurationProvider()
         let apiKey = try resolveAPIKey(for: configuration.preset)
 
         do {
             let points = try await aiClient.extractKeyStudyPoints(
-                from: nonEmptyLines,
+                from: targetLines,
                 sourceLanguage: document.sourceLanguage,
                 configuration: configuration,
                 apiKey: apiKey

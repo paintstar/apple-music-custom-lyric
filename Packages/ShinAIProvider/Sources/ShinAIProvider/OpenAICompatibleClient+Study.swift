@@ -135,7 +135,8 @@ public extension OpenAICompatibleClient {
         return try OpenAICompatibleCodec.filterLineItems(
             rawItems.map { ($0.lineId, $0.pronunciation) },
             validIDs: Set(nonEmptyLines.map(\.id)),
-            emptyError: "未能匹配到有效的逐行注音结果。"
+            emptyError: "未能匹配到有效的逐行注音结果。",
+            allowEmptySkipped: true
         ) { lineID, text in
             AIPronunciationLineItem(lineId: lineID, pronunciation: text)
         }
@@ -168,7 +169,8 @@ public extension OpenAICompatibleClient {
         return try OpenAICompatibleCodec.filterLineItems(
             rawItems.map { ($0.lineId, $0.translation) },
             validIDs: Set(nonEmptyLines.map(\.id)),
-            emptyError: "未能匹配到有效的逐行译文结果。"
+            emptyError: "未能匹配到有效的逐行译文结果。",
+            allowEmptySkipped: true
         ) { lineID, text in
             AITranslationLineItem(lineId: lineID, translation: text)
         }

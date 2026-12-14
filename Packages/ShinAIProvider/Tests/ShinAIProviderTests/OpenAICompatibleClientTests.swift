@@ -6,7 +6,7 @@ import Testing
 @Suite("OpenAICompatibleClient", .serialized)
 struct OpenAICompatibleClientTests {
 
-    private func expectProviderError<T: Sendable>(
+    func expectProviderError<T: Sendable>(
         _ expression: () async throws -> T,
         verify: (AIProviderError) -> Void
     ) async {

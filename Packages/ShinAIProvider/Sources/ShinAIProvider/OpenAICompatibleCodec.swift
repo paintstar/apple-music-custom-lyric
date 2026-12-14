@@ -100,13 +100,17 @@ enum OpenAICompatibleCodec {
         _ pairs: [(UUID, String)],
         validIDs: Set<UUID>,
         emptyError: String,
+        allowEmptySkipped: Bool = false,
         makeOutput: (UUID, String) -> Output
     ) throws -> [Output] {
         var seenIDs = Set<UUID>()
         var results: [Output] = []
         for (id, rawText) in pairs {
             let cleanText = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard validIDs.contains(id), !cleanText.isEmpty, seenIDs.insert(id).inserted else {
+            guard validIDs.contains(id),
+                  allowEmptySkipped || !cleanText.isEmpty,
+                  seenIDs.insert(id).inserted
+            else {
                 continue
             }
             results.append(makeOutput(id, cleanText))

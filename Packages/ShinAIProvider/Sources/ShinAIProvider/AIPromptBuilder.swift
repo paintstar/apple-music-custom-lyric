@@ -134,10 +134,12 @@ enum AIPromptBuilder {
         let system = """
         你是歌词文本注音助手。文本注音仅基于歌词文字的规范读音生成，不代表歌手实际演唱唱法。
         注音形式要求：\(styleDescription)
+        对于非歌词正文行（如作词/作曲/编曲/演唱/混音/制作人员等演职员信息、标题署名、段落结构标记如 [Chorus]、纯标点或无实际语义符号行），请将 pronunciation 设为 null（或空字符串 ""）以表示跳过。
+        其余歌词正文行请按上述注音形式要求生成。
         请严格仅返回一个 JSON 对象（不要输出额外说明文字），保持与输入行相同的 lineId UUID：
         {
           "items": [
-            { "lineId": "输入行的 UUID", "pronunciation": "对应文本注音" }
+            { "lineId": "输入行的 UUID", "pronunciation": "对应文本注音；非歌词正文行设为 null" }
           ]
         }
         """
@@ -160,11 +162,13 @@ enum AIPromptBuilder {
         targetLanguage: String
     ) -> [AIChatMessage] {
         let system = """
-        你是歌词学习翻译助手，请结合上下文准确自然地翻译每句歌词。
+        你是歌词学习翻译助手，请结合上下文准确自然地翻译歌词正文行。
+        对于非歌词正文行（如作词/作曲/编曲/演唱/混音/制作人员等演职员信息、歌曲标题署名、段落结构标记如 [Chorus]、纯标点或无实际语义符号行），请将 translation 设为 null（或空字符串 ""）以表示跳过，不要机械复读原文。
+        其余歌词正文行请结合上下文准确自然地翻译。
         请严格仅返回一个 JSON 对象（不要输出额外说明文字），保持与输入行相同的 lineId UUID：
         {
           "items": [
-            { "lineId": "输入行的 UUID", "translation": "使用 \(targetLanguage) 的译文" }
+            { "lineId": "输入行的 UUID", "translation": "使用 \(targetLanguage) 的译文；非歌词正文行设为 null" }
           ]
         }
         """
@@ -187,7 +191,8 @@ enum AIPromptBuilder {
         targetLanguage: String
     ) -> [AIChatMessage] {
         let system = """
-        你是歌词语言学习助手，请从歌词中提取最值得学习的生词、词组或语法表达（通常 5-12 条）。
+        你是歌词语言学习助手，请从真正歌词正文中提取最值得学习的生词、词组或语法表达（通常 5-12 条）。
+        请忽略作词/作曲/编曲/混音/工作室等制作人员信息与段落结构标记（如 [Chorus]），仅从歌词正文中提取有学习价值的词汇与表达。
         请严格仅返回一个 JSON 对象（不要输出额外说明文字），字段格式如下：
         {
           "items": [

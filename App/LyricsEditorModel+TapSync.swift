@@ -8,8 +8,14 @@ import ShinAppServices
 /// 所有播放时间必须来自宿主权威时钟的有上限插值（未知返回 nil，绝不伪造 0）。
 @MainActor
 struct LyricsTapSyncPlaybackBridge {
+    /// 当前权威播放快照（供进度条进行切歌校验与安全跳转）。
+    let currentSnapshot: @MainActor () -> PlaybackSnapshot
     /// 当前权威插值播放位置（整数毫秒）；未知或无有效样本时为 nil。
     let currentPositionMs: @MainActor () -> Int64?
+    /// 当前活跃曲目总时长（整数毫秒）；无活跃曲目或未知时为 nil。
+    let currentDurationMs: @MainActor () -> Int64?
+    /// 当前进行中且匹配当前快照的跳转目标位置（毫秒）；用于松手后防回弹闪烁。
+    let currentPendingSeekMs: @MainActor () -> Int64?
     /// 当前是否处于 playing 状态。
     let isPlaying: @MainActor () -> Bool
     /// 当前是否支持执行 seek。
@@ -24,8 +30,8 @@ struct LyricsTapSyncPlaybackBridge {
     let userDelayMsForDocument: @MainActor (UUID) -> Int64
     /// 播放 / 暂停切换。
     let togglePlayPause: @MainActor () -> Void
-    /// 请求跳转到指定播放位置（毫秒）。
-    let seekToMs: @MainActor (Int64) -> Void
+    /// 请求跳转到指定播放位置（毫秒）；可选携带期望快照防止切歌竞态。
+    let seekToMs: @MainActor (Int64, PlaybackSnapshot?) -> Void
 }
 
 /// 空格打轴反应提前补偿预设（毫秒）。
@@ -91,14 +97,14 @@ extension LyricsEditorModel {
         return LyricsTapSyncCalculator.syncProgress(in: lines, skipEmptyLines: tapSync.skipEmptyLines)
     }
 
-    /// 草稿中是否存在尚未填写译文的非空歌词行。
+    /// 草稿中是否存在尚未填写译文的非空歌词行（排除已识别的非歌词行）。
     var hasMissingTranslations: Bool {
         hasNonEmptyLineMatching {
             ($0.translations[Self.translationLanguage]?.text.trimmingCharacters(in: .whitespacesAndNewlines) ?? "").isEmpty
         }
     }
 
-    /// 草稿中是否存在尚未填写注音的非空歌词行。
+    /// 草稿中是否存在尚未填写注音的非空歌词行（排除已识别的非歌词行）。
     var hasMissingPronunciations: Bool {
         hasNonEmptyLineMatching {
             ($0.pronunciation?.text.trimmingCharacters(in: .whitespacesAndNewlines) ?? "").isEmpty
@@ -118,10 +124,27 @@ extension LyricsEditorModel {
         playbackBridge = bridge
     }
 
+    /// 读取当前权威播放快照（未连接桥接时返回默认空快照）。
+    func currentPlaybackSnapshot() -> PlaybackSnapshot {
+        playbackBridge?.currentSnapshot() ?? PlaybackSnapshot()
+    }
+
     /// 读取当前权威插值播放时间（毫秒；无活跃曲目或位置未知时返回 nil，绝不伪造 0）。
     func currentPlaybackPositionMs() -> Int64? {
         guard let bridge = playbackBridge, bridge.hasActiveTrack() else { return nil }
         return bridge.currentPositionMs()
+    }
+
+    /// 读取当前曲目总时长（毫秒；无活跃曲目或未知时返回 nil）。
+    func currentPlaybackDurationMs() -> Int64? {
+        guard let bridge = playbackBridge, bridge.hasActiveTrack() else { return nil }
+        return bridge.currentDurationMs()
+    }
+
+    /// 读取匹配当前快照的待确认跳转目标位置（毫秒）；用于松手防回弹。
+    func currentPendingSeekPositionMs() -> Int64? {
+        guard let bridge = playbackBridge, bridge.hasActiveTrack() else { return nil }
+        return bridge.currentPendingSeekMs()
     }
 
     /// 结合尚未落回快照的排队写入，返回行当前最新起始时间（毫秒）。
@@ -252,6 +275,7 @@ extension LyricsEditorModel {
         case .moveDown: moveTapSyncCursor(forward: true)
         case .clearOrStepBack: tapClearCurrentLineOrStepBack()
         case .rewind: rewindTapSync()
+        case .fastForward: fastForwardTapSync()
         case .undo: tapSyncUndo()
         case .redo: tapSyncRedo()
         }
@@ -268,6 +292,15 @@ extension LyricsEditorModel {
         bridge.togglePlayPause()
     }
 
+    func seekTapSyncToBeginning() {
+        guard let bridge = playbackBridge, bridge.canSeek() else {
+            tapSync.feedbackMessage = "当前曲目暂不支持跳转播放位置。"
+            return
+        }
+        tapSync.feedbackMessage = nil
+        bridge.seekToMs(0, nil)
+    }
+
     func rewindTapSync(byMs deltaMs: Int64 = LyricsEditorModel.tapSyncRewindStepMs) {
         guard let bridge = playbackBridge, bridge.canSeek() else {
             tapSync.feedbackMessage = "当前曲目暂不支持快退跳转。"
@@ -277,9 +310,32 @@ extension LyricsEditorModel {
             tapSync.feedbackMessage = "当前没有有效播放位置，无法快退。"
             return
         }
-        let targetMs = max(0, currentMs - max(0, deltaMs))
         tapSync.feedbackMessage = nil
-        bridge.seekToMs(targetMs)
+        bridge.seekToMs(max(0, currentMs - max(0, deltaMs)), nil)
+    }
+
+    func fastForwardTapSync(byMs stepMs: Int64 = LyricsEditorModel.tapSyncRewindStepMs) {
+        guard let bridge = playbackBridge, bridge.canSeek() else {
+            tapSync.feedbackMessage = "当前曲目暂不支持快进跳转。"
+            return
+        }
+        guard let currentMs = currentPlaybackPositionMs() else {
+            tapSync.feedbackMessage = "当前没有有效播放位置，无法快进。"
+            return
+        }
+        let rawTarget = currentMs + max(0, stepMs)
+        let targetMs = currentPlaybackDurationMs().map { min(rawTarget, max(0, $0)) } ?? rawTarget
+        tapSync.feedbackMessage = nil
+        bridge.seekToMs(targetMs, nil)
+    }
+
+    func seekTapSync(toMs targetMs: Int64, expected: PlaybackSnapshot) {
+        guard let bridge = playbackBridge, bridge.canSeek() else {
+            tapSync.feedbackMessage = "当前曲目暂不支持跳转播放位置。"
+            return
+        }
+        tapSync.feedbackMessage = nil
+        bridge.seekToMs(max(0, targetMs), expected)
     }
 
     func seekToSelectedTapSyncLine() {
@@ -303,7 +359,7 @@ extension LyricsEditorModel {
             userDelayMs: currentUserDelayMs()
         )
         tapSync.feedbackMessage = nil
-        bridge.seekToMs(targetMs)
+        bridge.seekToMs(targetMs, nil)
     }
 
     /// 计算顶部打轴栏当前应展示的播放上下文温和提示。
@@ -369,8 +425,11 @@ extension LyricsEditorModel {
 
     private func hasNonEmptyLineMatching(_ predicate: (LyricLine) -> Bool) -> Bool {
         guard let lines = snapshot?.lines else { return false }
+        let skipped = LyricMetadataLineClassifier.classifyLines(in: LyricDocument(metadata: documentMetadata, lines: lines))
         return lines.contains { line in
-            !line.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && predicate(line)
+            skipped[line.id] == nil
+                && !line.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && predicate(line)
         }
     }
 

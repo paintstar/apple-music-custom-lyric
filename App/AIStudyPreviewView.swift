@@ -72,7 +72,7 @@ struct AIStudyPreviewView: View {
 
     private var noticeBanner: some View {
         Label(
-            "补齐缺失会保留已有内容。可逐行选择重新生成，确认应用后才写入。文本注音仅供参考。",
+            "补齐缺失会保留已有内容，并自动跳过制作信息与无需处理的行。可逐行选择重新生成，确认应用后才写入。",
             systemImage: "info.circle"
         )
         .font(.caption)
@@ -265,6 +265,11 @@ struct AIStudyPreviewView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+                if model.skippedLineCount > 0 {
+                    Text("· 已跳过 \(model.skippedLineCount) 行非歌词/重复项")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 Spacer()
                 Button("选中非人工项") { model.selectAllNonManual() }
                     .controlSize(.small)
@@ -330,9 +335,19 @@ private struct AIStudyPreviewRow: View {
     let selectionBinding: Binding<Bool>
     let textBinding: Binding<String>
     @FocusState private var isEditingResult: Bool
+    @State private var isManualEntryRequested = false
 
     private var hasGeneratedContent: Bool {
         !line.generatedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var showsResultEditor: Bool {
+        hasGeneratedContent || isEditingResult || isManualEntryRequested
+    }
+
+    private var activeSkipReason: LyricSkipReason? {
+        guard !showsResultEditor else { return nil }
+        return line.skipReason
     }
 
     var body: some View {
@@ -340,6 +355,7 @@ private struct AIStudyPreviewRow: View {
             HStack(alignment: .firstTextBaseline, spacing: 12) {
                 Text(line.originalText)
                     .font(.callout.weight(.medium))
+                    .foregroundStyle(activeSkipReason == nil ? Color.primary : Color.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -372,18 +388,48 @@ private struct AIStudyPreviewRow: View {
                 .font(.caption2)
             }
 
-            if hasGeneratedContent || isEditingResult {
+            if showsResultEditor {
                 HStack(spacing: 8) {
                     TextField("生成结果", text: textBinding)
                         .textFieldStyle(.roundedBorder)
                         .font(.callout)
                         .focused($isEditingResult)
+                        .onAppear {
+                            if isManualEntryRequested {
+                                isEditingResult = true
+                            }
+                        }
+                        .onChange(of: isEditingResult) { wasFocused, isFocused in
+                            if wasFocused && !isFocused && !hasGeneratedContent {
+                                isManualEntryRequested = false
+                            }
+                        }
 
                     Toggle("应用", isOn: selectionBinding)
                         .toggleStyle(.checkbox)
                         .controlSize(.small)
                         .disabled(!hasGeneratedContent)
                         .accessibilityLabel("应用此行生成结果：\(line.originalText)")
+                }
+            } else if let skipReason = activeSkipReason {
+                HStack(spacing: 8) {
+                    Text(skipReason.displayLabel)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Color.secondary.opacity(0.14), in: Capsule())
+                    Text("默认不写入；如需生成可勾选右侧「重新生成」")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button("手动填写") {
+                        isManualEntryRequested = true
+                        isEditingResult = true
+                    }
+                    .buttonStyle(.link)
+                    .font(.caption2)
+                    .fixedSize()
                 }
             }
         }

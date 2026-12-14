@@ -86,7 +86,7 @@ public struct AILineExplanation: Codable, Equatable, Sendable {
     }
 }
 
-/// 批量注音的单行结果，按 `LyricLine.id` 对齐。
+/// 批量注音的单行结果，按 `LyricLine.id` 对齐；`pronunciation` 为空串表示模型显式跳过非歌词行。
 public struct AIPronunciationLineItem: Codable, Equatable, Sendable {
     public var lineId: UUID
     public var pronunciation: String
@@ -95,9 +95,20 @@ public struct AIPronunciationLineItem: Codable, Equatable, Sendable {
         self.lineId = lineId
         self.pronunciation = pronunciation
     }
+
+    private enum CodingKeys: String, CodingKey {
+        case lineId
+        case pronunciation
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.lineId = try container.decode(UUID.self, forKey: .lineId)
+        self.pronunciation = try container.decodeIfPresent(String.self, forKey: .pronunciation) ?? ""
+    }
 }
 
-/// 批量翻译的单行结果，按 `LyricLine.id` 对齐。
+/// 批量翻译的单行结果，按 `LyricLine.id` 对齐；`translation` 为空串表示模型显式跳过非歌词行。
 public struct AITranslationLineItem: Codable, Equatable, Sendable {
     public var lineId: UUID
     public var translation: String
@@ -105,6 +116,17 @@ public struct AITranslationLineItem: Codable, Equatable, Sendable {
     public init(lineId: UUID, translation: String) {
         self.lineId = lineId
         self.translation = translation
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case lineId
+        case translation
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.lineId = try container.decode(UUID.self, forKey: .lineId)
+        self.translation = try container.decodeIfPresent(String.self, forKey: .translation) ?? ""
     }
 }
 

@@ -14,7 +14,7 @@ import ShinAppServices
 // - Esc = 请求关闭（有未保存修改时先弹确认，不直接丢弃）；
 // - 普通编辑模式撤销/重做只用按钮：不挂 ⌘Z/⇧⌘Z 快捷键，避免劫持输入框自身撤销；
 //   仅在用户显式切入「空格打轴模式」且无文本输入焦点/子弹窗时，
-//   由 LyricsTapSyncKeyMonitor 临时拦截 Space / ↑ / ↓ / ⌫ / ← / ⌘Z / ⇧⌘Z。
+//   由 LyricsTapSyncKeyMonitor 临时拦截 Space / ↑ / ↓ / ⌫ / ← / → / ⌘Z / ⇧⌘Z。
 
 struct LyricsEditorView: View {
     @ObservedObject var model: LyricsEditorModel
@@ -109,6 +109,9 @@ struct LyricsEditorView: View {
                         },
                         onSave: {
                             Task { await model.save() }
+                        },
+                        onReleaseSliderFocus: {
+                            tapSyncKeyMonitor.releaseSliderFocusIfNeeded()
                         },
                         isPreparingAIStudy: isPreparingAIStudy
                     )

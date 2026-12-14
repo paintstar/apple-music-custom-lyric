@@ -1,4 +1,5 @@
 import Foundation
+import ShinAppleKit
 import ShinAppServices
 
 // 歌词编辑器宿主逻辑：AppModel 的编辑器扩展。
@@ -69,9 +70,20 @@ extension AppModel {
     /// 为编辑器「空格打轴模式」构造权威播放时钟与控制桥接。
     private func makeTapSyncPlaybackBridge() -> LyricsTapSyncPlaybackBridge {
         LyricsTapSyncPlaybackBridge(
+            currentSnapshot: { [weak self] in
+                self?.snapshot ?? PlaybackSnapshot()
+            },
             currentPositionMs: { [weak self] in
                 guard let self, self.hasActiveTapSyncTrack else { return nil }
                 return self.estimatedPositionMs(nowMonotonicMs: AppModel.monotonicNowMs()).positionMs
+            },
+            currentDurationMs: { [weak self] in
+                guard let self, self.hasActiveTapSyncTrack else { return nil }
+                return self.snapshot.durationMs
+            },
+            currentPendingSeekMs: { [weak self] in
+                guard let self, let pending = self.pendingSeek, pending.matches(self.snapshot) else { return nil }
+                return pending.positionMs
             },
             isPlaying: { [weak self] in
                 self?.snapshot.status == .playing
@@ -99,8 +111,8 @@ extension AppModel {
             togglePlayPause: { [weak self] in
                 self?.togglePlayPause()
             },
-            seekToMs: { [weak self] targetMs in
-                self?.seek(toMs: targetMs)
+            seekToMs: { [weak self] targetMs, expected in
+                self?.seek(toMs: targetMs, expectedSnapshot: expected)
             }
         )
     }

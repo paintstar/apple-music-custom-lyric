@@ -5,34 +5,61 @@ import ShinAppServices
 // MARK: - 打轴模式控制栏
 
 /// 歌词编辑器「空格打轴模式」顶部控制栏。
-/// 仅在控制栏的播放读数子区域使用 `TimelineView(.periodic(from: .now, by: 0.05))`
-/// 读取宿主权威插值时钟，不驱动整张歌词列表逐帧重绘。
+/// 仅在播放读数与内嵌进度条子区域使用 `TimelineView(.periodic(from: .now, by: 0.05))`
+/// 读取宿主权威插值时钟，不驱动整张歌词列表逐帧重绘；打轴进度统计置于时间线外预计算。
 struct LyricsTapSyncBarView: View {
     @ObservedObject var model: LyricsEditorModel
     var onOpenAIStudy: ((AIStudyPreviewModel.TaskOption) -> Void)?
     var onSave: (() -> Void)?
+    var onReleaseSliderFocus: (() -> Void)?
     var isPreparingAIStudy = false
+
+    @State private var scrubberPreviewMs: Int64?
 
     var body: some View {
         let progress = model.tapSyncProgress
         let isComplete = progress.total > 0 && progress.synced == progress.total
         VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .top, spacing: 8) {
-                TimelineView(.periodic(from: .now, by: 0.05)) { _ in
-                    let positionMs = model.currentPlaybackPositionMs()
-                    let isPlaying = model.isPlaybackPlaying
-                    VStack(alignment: .leading, spacing: 6) {
-                        transportRow(positionMs: positionMs, isPlaying: isPlaying)
-                        if let notice = model.tapSyncPlaybackNotice(
+            TimelineView(.periodic(from: .now, by: 0.05)) { _ in
+                let snapshot = model.currentPlaybackSnapshot()
+                let positionMs = model.currentPlaybackPositionMs()
+                let durationMs = model.currentPlaybackDurationMs()
+                let scrubberDisplayPosition = model.currentPendingSeekPositionMs() ?? positionMs
+                let isPlaying = model.isPlaybackPlaying
+                let canScrub = model.canSeekPlayback && (durationMs ?? 0) > 1
+                let isPreviewingScrub = canScrub && scrubberPreviewMs != nil
+                let displayedMs = (canScrub ? scrubberPreviewMs : nil) ?? scrubberDisplayPosition
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(alignment: .center, spacing: 8) {
+                        transportRow(
                             positionMs: positionMs,
-                            isPlaying: isPlaying
-                        ) {
-                            noticeRow(notice)
-                        }
+                            displayedMs: displayedMs,
+                            durationMs: durationMs,
+                            isPlaying: isPlaying,
+                            isPreviewingScrub: isPreviewingScrub
+                        )
+                        Spacer(minLength: 4)
+                        progressBadge(progress: progress, isComplete: isComplete)
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    LyricsTapSyncScrubberRow(
+                        snapshot: snapshot,
+                        positionMs: scrubberDisplayPosition,
+                        durationMs: durationMs,
+                        canSeek: model.canSeekPlayback,
+                        onPreview: { scrubberPreviewMs = $0 },
+                        onSeek: { target, expected in
+                            model.seekTapSync(toMs: target, expected: expected)
+                            onReleaseSliderFocus?()
+                        }
+                    )
+                    if let notice = model.tapSyncPlaybackNotice(
+                        positionMs: positionMs,
+                        isPlaying: isPlaying
+                    ) {
+                        noticeRow(notice)
+                    }
                 }
-                progressBadge(progress: progress, isComplete: isComplete)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
             Divider()
             optionsAndActionRow
@@ -45,7 +72,7 @@ struct LyricsTapSyncBarView: View {
                     .foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            Text("空格 打轴并下一行 · ↑/↓ 选行 · ⌫ 清除/回退 · ← 退 3 秒 · ⌘Z 撤销")
+            Text("空格 打轴并下一行 · ↑/↓ 选行 · ⌫ 清除/回退 · ←/→ 退进 3 秒 · ⌘Z 撤销")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
         }
@@ -59,21 +86,30 @@ struct LyricsTapSyncBarView: View {
         }
     }
 
-    private func transportRow(positionMs: Int64?, isPlaying: Bool) -> some View {
-        HStack(spacing: 8) {
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(statusDotColor(positionMs: positionMs, isPlaying: isPlaying))
-                    .frame(width: 7, height: 7)
-                Text(formattedPlaybackClock(positionMs))
-                    .font(.title3.monospacedDigit().weight(.semibold))
-                    .foregroundStyle(positionMs == nil ? .secondary : .primary)
-                    .frame(minWidth: 88, alignment: .leading)
-                    .help("当前权威播放进度（来自音乐播放器插值时钟；未知时显示 --:--.---）")
+    private func transportRow(
+        positionMs: Int64?,
+        displayedMs: Int64?,
+        durationMs: Int64?,
+        isPlaying: Bool,
+        isPreviewingScrub: Bool
+    ) -> some View {
+        HStack(spacing: 6) {
+            LyricsTapSyncClockBadge(
+                positionMs: positionMs,
+                displayedMs: displayedMs,
+                durationMs: durationMs,
+                isPlaying: isPlaying,
+                isPreviewingScrub: isPreviewingScrub
+            )
+
+            Button {
+                model.seekTapSyncToBeginning()
+            } label: {
+                Label("从头", systemImage: "backward.end.fill")
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 6))
+            .controlSize(.small)
+            .disabled(!model.canSeekPlayback || (durationMs == nil && positionMs == nil))
+            .help("回到歌曲开头（0:00）")
 
             playPauseButton(isPlaying: isPlaying)
 
@@ -85,6 +121,15 @@ struct LyricsTapSyncBarView: View {
             .controlSize(.small)
             .disabled(!model.canSeekPlayback || positionMs == nil)
             .help("快退 3 秒重听（快捷键 ←）")
+
+            Button {
+                model.fastForwardTapSync()
+            } label: {
+                Label("进 3 秒", systemImage: "goforward")
+            }
+            .controlSize(.small)
+            .disabled(!model.canSeekPlayback || positionMs == nil)
+            .help("快进 3 秒（快捷键 →）")
 
             Button {
                 model.seekToSelectedTapSyncLine()
@@ -241,16 +286,6 @@ struct LyricsTapSyncBarView: View {
             in: Capsule()
         )
         .fixedSize()
-    }
-
-    private func statusDotColor(positionMs: Int64?, isPlaying: Bool) -> Color {
-        guard positionMs != nil else { return .secondary.opacity(0.45) }
-        return isPlaying ? .green : .orange
-    }
-
-    private func formattedPlaybackClock(_ ms: Int64?) -> String {
-        guard let ms else { return "--:--.---" }
-        return LyricTimeInputParser.displayString(from: ms)
     }
 }
 

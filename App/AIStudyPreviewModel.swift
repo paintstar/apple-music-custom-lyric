@@ -152,6 +152,12 @@ final class AIStudyPreviewModel: ObservableObject {
         previewLines.filter(\.existingIsManual).count
     }
 
+    var skippedLineCount: Int {
+        previewLines.filter {
+            $0.skipReason != nil && $0.generatedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }.count
+    }
+
     var canApply: Bool { isPreviewReady && selectedCount > 0 }
     var canFillMissing: Bool {
         isPreviewReady && !AIStudyWorkflowService.missingLineIDs(for: document, task: currentTaskKind).isEmpty
@@ -301,7 +307,9 @@ extension AIStudyPreviewModel {
                 if let refreshed = try? await self.workflowService.cachedPreview(
                     for: self.document, task: taskKind, request: request, configuration: requestConfiguration
                 ) {
-                    let updatedIDs = Set(refreshed.filter { !$0.generatedText.isEmpty }.map(\.lineId))
+                    let updatedIDs = Set(refreshed.filter {
+                        refresh.lineIDs.contains($0.lineId) && (!$0.generatedText.isEmpty || $0.skipReason != nil)
+                    }.map(\.lineId))
                     lines = Self.combining(lines, with: refreshed, replacing: updatedIDs)
                 }
             }
@@ -395,8 +403,9 @@ extension AIStudyPreviewModel {
     ) {
         currentTask = nil
         generationStartedAt = nil
-        phase = .preview(Self.combining(previous, with: items, replacing: replacingSelected ? requestedIDs : []))
-        let availableIDs = Set(items.filter { !$0.generatedText.isEmpty }.map(\.lineId))
+        let availableIDs = Set(items.filter { !$0.generatedText.isEmpty || $0.skipReason != nil }.map(\.lineId))
+        let replacingIDs = replacingSelected ? requestedIDs.intersection(availableIDs) : []
+        phase = .preview(Self.combining(previous, with: items, replacing: replacingIDs))
         guard requestedIDs.isSubset(of: availableIDs) else {
             errorMessage = "部分行未返回有效结果，可重试未完成的批次。"
             return
@@ -419,7 +428,8 @@ extension AIStudyPreviewModel {
         let indexed = Dictionary(previous.map { ($0.lineId, $0) }, uniquingKeysWith: { first, _ in first })
         return incoming.map { new in
             guard let old = indexed[new.lineId], !replacing.contains(new.lineId) else { return new }
-            return old.generatedText.isEmpty ? new : old
+            guard old.generatedText.isEmpty else { return old }
+            return (new.generatedText.isEmpty && new.skipReason == nil && old.skipReason != nil) ? old : new
         }
     }
 
@@ -437,6 +447,8 @@ extension AIStudyPreviewModel {
             lines[index].generatedText = text
             if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 lines[index].isSelected = false
+            } else {
+                lines[index].skipReason = nil
             }
         }
     }

@@ -15,6 +15,8 @@ enum LyricsTapSyncKeyAction: Equatable, Sendable {
     case clearOrStepBack
     /// ←：快退 3 秒重听。
     case rewind
+    /// →：快进 3 秒。
+    case fastForward
     /// ⌘Z：草稿撤销。
     case undo
     /// ⇧⌘Z：草稿重做。
@@ -38,6 +40,7 @@ final class LyricsTapSyncKeyMonitor: ObservableObject {
         static let deleteBackward: UInt16 = 51
         static let forwardDelete: UInt16 = 117
         static let leftArrow: UInt16 = 123
+        static let rightArrow: UInt16 = 124
         static let downArrow: UInt16 = 125
         static let upArrow: UInt16 = 126
     }
@@ -84,6 +87,12 @@ final class LyricsTapSyncKeyMonitor: ObservableObject {
     func resignTextInputFocus() {
         let window = targetWindow ?? NSApp.keyWindow
         window?.makeFirstResponder(nil)
+    }
+
+    /// 拖动进度条松手后若滑块仍持有第一响应者，顺手释放以避免残留焦点框。
+    func releaseSliderFocusIfNeeded() {
+        guard let window = targetWindow, window.firstResponder is NSSlider else { return }
+        window.makeFirstResponder(nil)
     }
 
     isolated deinit {
@@ -141,6 +150,8 @@ final class LyricsTapSyncKeyMonitor: ObservableObject {
                 return ClassifiedKey(action: .clearOrStepBack, allowRepeat: false)
             case KeyCode.leftArrow:
                 return ClassifiedKey(action: .rewind, allowRepeat: false)
+            case KeyCode.rightArrow:
+                return ClassifiedKey(action: .fastForward, allowRepeat: false)
             default:
                 return nil
             }

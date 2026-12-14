@@ -83,9 +83,9 @@ Music 脚本快照是播放状态和位置的权威来源，所有内部时间�
 
 当歌词库未命中且当前 AI 配置为 DeepSeek 预设、官方主机 `api.deepseek.com` 或自定义本地回环端点时，用户可在在线获取弹窗主动切换至「DeepSeek 网页搜索」模式。该能力仍严格经 `OpenAICompatibleClient.swift` 调用 `/v1/tools/search` 与 `/v1/tools/fetch` 并分两步执行：第一步仅以用户输入的歌名和歌手检索候选网页（校验 `http`/`https` 地址并拒绝内嵌凭据），展示页面标题、域名与摘要供用户人工选源；第二步抓取选定页面 Markdown 正文（空内容或短于 20 字符直接拦截，超过 24,000 字符截断并告警）后交由模型仅提取歌词正文与可选双语拆分，严禁补全缺失段落或捏造时间戳，若源网页无时间标签而模型擅自生成 `[mm:ss]` 时间戳则由 `AIWebLyricsCodec` 自动剥离并告警。结果附 `deepseek-web`（展示名「DeepSeek 网页搜索」）来源注记进入导入预览，经用户确认后落库；Mock 模式纯离线返回虚构网页候选与纯文本歌词。
 
-导入预览、歌词编辑器与歌词面板菜单均可主动生成注音与译文。导入预览页顶部以状态胶囊直观展示行数、时间轴、译文与注音就绪状态，并通过快速补全入口直达「AI 生成译文」「AI 生成注音」；当歌词包含未打轴行时，底栏提供「保存并开始打轴」主按钮，保存后由导入弹窗收起回调（`handleImportSheetDismissed`）无缝打开歌词编辑器并直接进入「空格打轴」模式。批量任务默认补齐缺失项，已有内容会直接展示，逐行选中后可请求重新生成。`AIStudyWorkflowService` 与 `LyricsStudyService` 按稳定 `lineId` 对齐结果，确认写入时核对文档 `expectedRevision`。修改原文后，对应译文、逐行注音与整句笔记标记为待复核。
+导入预览、歌词编辑器与歌词面板菜单均可主动生成注音与译文。导入预览页顶部以状态胶囊直观展示行数、时间轴、译文与注音就绪状态，并通过快速补全入口直达「AI 生成译文」「AI 生成注音」；当歌词包含未打轴行时，底栏提供「保存并开始打轴」主按钮，保存后由导入弹窗收起回调（`handleImportSheetDismissed`）无缝打开歌词编辑器并直接进入「空格打轴」模式。批量任务默认补齐缺失项，已有内容会直接展示，逐行选中后可请求重新生成。批量注音、译文与全曲重点词汇提炼通过本地 `LyricMetadataLineClassifier` 自动跳过演职员制作信息（中/日/英/韩复合键、首尾区块与续行、首行标题署名）及段落/纯音乐标记（保护伴唱圆括号与正文对话），同时支持模型对非歌词行返回 `null` / 空串显式跳过，并对经 NFKC 与繁简归一化后与原文相同的译文自动去重；预览中温和标注跳过行，仍允许手动勾选「重新生成」覆盖。`AIStudyWorkflowService` 与 `LyricsStudyService` 按稳定 `lineId` 对齐结果，确认写入时核对文档 `expectedRevision`。修改原文后，对应译文、逐行注音与整句笔记标记为待复核。
 
-`lyrics.sqlite` v5 添加 `aiStudyCache`，按文档 ID 与任务输入摘要保存校验通过的生成结果。摘要覆盖实际发送的行 ID、文本与上下文、任务参数、服务端点、模型和提示词版本。缓存按 7 天有效期和每库 20 MiB 结果载荷上限淘汰，随文档删除清理。学习资料备份和搬运学习资料到空目录均排除缓存。v6 新增缓存代次，清空缓存的事务同时更新代次。清空前已发出的请求返回后，其结果仅供当前预览使用。
+`lyrics.sqlite` v5 添加 `aiStudyCache`，按文档 ID 与任务输入摘要保存校验通过的生成结果。摘要覆盖实际发送的行 ID、文本与上下文、任务参数、服务端点、模型和提示词版本（批处理缓存使用 `promptVersion = "2"` 并记录显式跳过状态，避免反复请求）。缓存按 7 天有效期和每库 20 MiB 结果载荷上限淘汰，随文档删除清理。学习资料备份和搬运学习资料到空目录均排除缓存。v6 新增缓存代次，清空缓存的事务同时更新代次。清空前已发出的请求返回后，其结果仅供当前预览使用。
 
 导入草稿和未保存的歌词编辑稿使用当前会话的内存缓存。导入确认后可将匹配结果写入已入库歌词的缓存。关闭歌词编辑器、放弃修改或开始新编辑会话时重置编辑稿缓存。
 
@@ -97,7 +97,7 @@ Music 脚本快照是播放状态和位置的权威来源，所有内部时间�
 
 单句循环与 AB 选段复读共用时间轴引擎与权威播放快照：`LyricsTimelineIndex.playbackSegment` 按统一公式 `line.startMs − sourceOffsetMs + userDelayMs` 计算生效 `[startMs, endMs)` 区间（末句要求已知 `durationMs`）；`LyricsABLoopEvaluator` 仅在 `.playing` 且匹配当前曲目键、`trackEpoch` 与 `documentId` 时，于越过区间终点后按冷却时间防抖发出 `seekTo`，切歌、换绑或编辑挂起时自动清除循环状态。
 
-歌词编辑器提供显式「空格打轴」模式，无时间轴歌词面板顶部亦展示快捷行动条，可一键进入「空格打轴」或直达 AI 补齐译文/注音。打轴模式通过 `LyricsTapSyncPlaybackBridge` 复用宿主权威播放快照与有上限单调时钟插值（未知播放位置返回 `nil`，绝不伪造 0），并由 `LyricsTapSyncCalculator` 直接复用 `LyricsTimelineIndex` 的统一偏移换算逻辑反算行存储时间（`max(0, playbackPositionMs − reactionCompensationMs + sourceOffsetMs − userDelayMs)`）与正向换算试听跳转目标。普通编辑模式不注册窗口级空格热键；仅显式进入打轴模式后安装 `LyricsTapSyncKeyMonitor`（AppKit 本地键盘监听），限定编辑器为关键窗口、无模态弹窗/子 sheet 且无文本输入焦点时响应空格打轴推进、提前补偿、跳过空行、上下切行、退格清除/回退、快退 3 秒与草稿撤销/重做，退出模式、窗口消失或对象释放时立即 `NSEvent.removeMonitor` 清理。每次打轴经 `LyricsEditingService.setLineStartMs`（默认 `coalesce = false`）按稳定 `lineId` 生成独立草稿撤销点，支持串行撤销与显式保存提交；全部目标行打轴完成后展示完成条，可顺手一键触发 AI 生成译文/注音或直接保存。
+歌词编辑器提供显式「空格打轴」模式，无时间轴歌词面板顶部亦展示快捷行动条，可一键进入「空格打轴」或直达 AI 补齐译文/注音。打轴模式通过 `LyricsTapSyncPlaybackBridge` 复用宿主权威播放快照与有上限单调时钟插值（未知播放位置返回 `nil`，绝不伪造 0），并由 `LyricsTapSyncCalculator` 直接复用 `LyricsTimelineIndex` 的统一偏移换算逻辑反算行存储时间（`max(0, playbackPositionMs − reactionCompensationMs + sourceOffsetMs − userDelayMs)`）与正向换算试听跳转目标。普通编辑模式不注册窗口级空格热键；仅显式进入打轴模式后安装 `LyricsTapSyncKeyMonitor`（AppKit 本地键盘监听），限定编辑器为关键窗口、无模态弹窗/子 sheet 且无文本输入焦点时响应空格打轴推进、提前补偿、跳过空行、上下切行、退格清除/回退、快退/快进 3 秒（`←`/`→`）与草稿撤销/重做，退出模式、窗口消失或对象释放时立即 `NSEvent.removeMonitor` 清理；顶部控制栏内置原生可拖动播放进度条（拖动预览时间、松手按当前曲目快照校验跳转并释放焦点）与「从头（0:00）」按钮。每次打轴经 `LyricsEditingService.setLineStartMs`（默认 `coalesce = false`）按稳定 `lineId` 生成独立草稿撤销点，支持串行撤销与显式保存提交；全部目标行打轴完成后展示完成条，可顺手一键触发 AI 生成译文/注音或直接保存。
 
 ## 边界
 

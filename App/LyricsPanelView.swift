@@ -396,23 +396,15 @@ private struct UntimedLyricsActionBanner: View {
     let onTapSync: () -> Void
     let onAIStudy: (AIStudyPreviewModel.TaskOption) -> Void
 
-    private var nonEmptyLines: [LyricLine] {
-        document.lines.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-    }
-
     private var hasMissingTranslations: Bool {
-        nonEmptyLines.contains { line in
-            !line.translations.values.contains {
-                !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            }
-        }
+        !AIStudyWorkflowService.missingLineIDs(
+            for: document,
+            task: .translation(targetLanguage: LyricsSyncConstants.translationLanguage)
+        ).isEmpty
     }
 
     private var hasMissingPronunciations: Bool {
-        nonEmptyLines.contains { line in
-            guard let text = line.pronunciation?.text else { return true }
-            return text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        }
+        !AIStudyWorkflowService.missingLineIDs(for: document, task: .pronunciation(.romaji)).isEmpty
     }
 
     var body: some View {
