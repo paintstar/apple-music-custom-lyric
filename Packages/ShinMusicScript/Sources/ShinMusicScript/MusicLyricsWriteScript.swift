@@ -31,11 +31,12 @@ enum MusicLyricsWriteScript {
     static let handlerSource: String = """
     on write_track_lyrics(pid, lyricsText, allowOverwrite)
         if application id "com.apple.Music" is not running then error number -600
+        set emptyPlayback to {"none", "", "stopped", -1.0, -1.0, "none", "", "unknown"}
         with timeout of 10 seconds
             tell application id "com.apple.Music"
                 set matchedTracks to (tracks of library playlist 1 whose persistent ID is pid)
                 if (count of matchedTracks) is 0 then
-                    return {"not_found", "unknown", ""}
+                    return {"not_found", "unknown", "", emptyPlayback}
                 end if
                 set targetTrack to item 1 of matchedTracks
                 set cloudToken to "unknown"
@@ -54,10 +55,8 @@ enum MusicLyricsWriteScript {
                     else if cs is ineligible then
                         set cloudToken to "ineligible"
                     end if
-                on error errMsg number errNum
-                    if errNum is -1743 or errNum is -1712 or errNum is -600 then
-                        error errMsg number errNum
-                    end if
+                on error number errNum
+                    if errNum is -1743 or errNum is -1712 or errNum is -600 then error number errNum
                 end try
                 if allowOverwrite is false then
                     set existingLyrics to ""
@@ -66,37 +65,138 @@ enum MusicLyricsWriteScript {
                         if rawExisting is not missing value then
                             set existingLyrics to rawExisting as text
                         end if
-                    on error errMsg number errNum
-                        if errNum is -1743 or errNum is -1712 or errNum is -600 then
-                            error errMsg number errNum
-                        end if
-                        return {"read_error", cloudToken, errNum as text}
+                    on error number errNum
+                        if errNum is -1743 or errNum is -1712 or errNum is -600 then error number errNum
+                        return {"read_error", cloudToken, errNum as text, emptyPlayback}
                     end try
                     if (length of existingLyrics) > 0 then
-                        return {"existing_lyrics", cloudToken, existingLyrics}
+                        return {"existing_lyrics", cloudToken, existingLyrics, emptyPlayback}
                     end if
                 end if
+                set hadActiveTrack to false
+                set activePID to ""
+                set priorState to "stopped"
+                set priorPosition to -1.0
+                set priorDuration to -1.0
+                set priorPlaylistKind to "none"
+                set priorPlaylistPID to ""
+                set priorShuffle to "unknown"
+                set pausedForWrite to false
+                try
+                    if exists current track then
+                        set curTrack to current track
+                        set activePID to persistent ID of curTrack
+                        if activePID is not "" then
+                            set hadActiveTrack to true
+                            set ps to player state
+                            if ps is playing then
+                                set priorState to "playing"
+                            else if ps is paused then
+                                set priorState to "paused"
+                            else if ps is stopped then
+                                set priorState to "stopped"
+                            end if
+                            try
+                                set rawPos to player position
+                                if rawPos is not missing value then set priorPosition to rawPos as real
+                            on error number errNum
+                                if errNum is -1743 or errNum is -1712 or errNum is -600 then error number errNum
+                            end try
+                            try
+                                set rawDur to duration of curTrack
+                                if rawDur is not missing value then set priorDuration to rawDur as real
+                            on error number errNum
+                                if errNum is -1743 or errNum is -1712 or errNum is -600 then error number errNum
+                            end try
+                            try
+                                if exists current playlist then
+                                    set cp to current playlist
+                                    if (class of cp) is library playlist then
+                                        set priorPlaylistKind to "library"
+                                    else if (class of cp) is user playlist then
+                                        set priorPlaylistKind to "user"
+                                        set priorPlaylistPID to persistent ID of cp
+                                    end if
+                                end if
+                            on error number errNum
+                                if errNum is -1743 or errNum is -1712 or errNum is -600 then error number errNum
+                            end try
+                            try
+                                if shuffle enabled then
+                                    set priorShuffle to "true"
+                                else
+                                    set priorShuffle to "false"
+                                end if
+                            on error number errNum
+                                if errNum is -1743 or errNum is -1712 or errNum is -600 then error number errNum
+                            end try
+                        end if
+                    end if
+                on error number errNum
+                    if errNum is -1743 or errNum is -1712 or errNum is -600 then error number errNum
+                end try
+                if hadActiveTrack and activePID is pid and priorState is "playing" then
+                    try
+                        pause
+                        set pausedForWrite to true
+                    on error number errNum
+                        if errNum is -1743 or errNum is -1712 or errNum is -600 then error number errNum
+                    end try
+                end if
+                set writeStatus to "ok"
+                set writePayload to ""
                 try
                     set lyrics of targetTrack to lyricsText
-                on error errMsg number errNum
-                    if errNum is -1743 or errNum is -1712 or errNum is -600 then
-                        error errMsg number errNum
-                    end if
-                    return {"write_error", cloudToken, errNum as text}
+                on error number errNum
+                    if errNum is -1743 or errNum is -1712 or errNum is -600 then error number errNum
+                    set writeStatus to "write_error"
+                    set writePayload to errNum as text
                 end try
-                set readBack to ""
-                try
-                    set rawReadBack to lyrics of targetTrack
-                    if rawReadBack is not missing value then
-                        set readBack to rawReadBack as text
+                if writeStatus is "ok" then
+                    try
+                        set rawReadBack to lyrics of targetTrack
+                        if rawReadBack is not missing value then
+                            set writePayload to rawReadBack as text
+                        end if
+                    on error number errNum
+                        if errNum is -1743 or errNum is -1712 or errNum is -600 then error number errNum
+                        set writeStatus to "readback_error"
+                        set writePayload to errNum as text
+                    end try
+                end if
+                set playbackAction to "none"
+                if hadActiveTrack and (priorState is "playing" or priorState is "paused") then
+                    set postActivePID to ""
+                    set postStopped to false
+                    try
+                        if exists current track then set postActivePID to persistent ID of current track
+                        if player state is stopped then set postStopped to true
+                    on error number errNum
+                        if errNum is -1743 or errNum is -1712 or errNum is -600 then error number errNum
+                        set postActivePID to ""
+                        set postStopped to true
+                    end try
+                    if postActivePID is activePID and postStopped is false then
+                        if pausedForWrite is true then
+                            try
+                                play
+                                set playbackAction to "resumed"
+                            on error number errNum
+                                if errNum is -1743 or errNum is -1712 or errNum is -600 then error number errNum
+                                set playbackAction to "dropped"
+                            end try
+                        else
+                            set playbackAction to "intact"
+                        end if
+                    else if postActivePID is "" or postStopped is true then
+                        set playbackAction to "dropped"
+                    else
+                        set playbackAction to "changed"
                     end if
-                on error errMsg number errNum
-                    if errNum is -1743 or errNum is -1712 or errNum is -600 then
-                        error errMsg number errNum
-                    end if
-                    return {"readback_error", cloudToken, errNum as text}
-                end try
-                return {"ok", cloudToken, readBack}
+                end if
+                set playbackInfo to {playbackAction, activePID, priorState, priorPosition, priorDuration, ¬
+                    priorPlaylistKind, priorPlaylistPID, priorShuffle}
+                return {writeStatus, cloudToken, writePayload, playbackInfo}
             end tell
         end timeout
     end write_track_lyrics
@@ -108,7 +208,9 @@ enum MusicLyricsWriteScript {
             && !lyricsText.unicodeScalars.contains { $0.value == 0 }
             && !normalizeLineEndings(lyricsText).isEmpty
     }
+}
 
+extension MusicLyricsWriteScript {
     /// 在 OSA 串行门内编译静态脚本并通过 Apple Event 传参执行写入与回读。
     static func execute(
         lyricsText: String,
@@ -116,13 +218,12 @@ enum MusicLyricsWriteScript {
         overwriteExisting: Bool,
         cancellation: MusicLibraryCancellation
     ) throws -> MusicLyricsWriteOutcome {
-        try execute(
+        try executeDetailed(
             lyricsText: lyricsText,
             persistentID: persistentID,
             overwriteExisting: overwriteExisting,
-            cancellation: cancellation,
-            invoke: invokeHandler
-        )
+            cancellation: cancellation
+        ).outcome
     }
 
     /// 可注入脚本执行器的核心流程（供单测验证空白已有歌词自动重写与前置校验）。
@@ -133,6 +234,39 @@ enum MusicLyricsWriteScript {
         cancellation: MusicLibraryCancellation,
         invoke: (String, String, Bool, MusicLibraryCancellation) throws -> NSAppleEventDescriptor
     ) throws -> MusicLyricsWriteOutcome {
+        try executeDetailed(
+            lyricsText: lyricsText,
+            persistentID: persistentID,
+            overwriteExisting: overwriteExisting,
+            cancellation: cancellation,
+            invoke: invoke
+        ).outcome
+    }
+
+    /// 执行静态脚本写入并返回包含写前/写后播放保护上下文的详细结果。
+    static func executeDetailed(
+        lyricsText: String,
+        persistentID: String,
+        overwriteExisting: Bool,
+        cancellation: MusicLibraryCancellation
+    ) throws -> MusicLyricsWriteExecutionResult {
+        try executeDetailed(
+            lyricsText: lyricsText,
+            persistentID: persistentID,
+            overwriteExisting: overwriteExisting,
+            cancellation: cancellation,
+            invoke: invokeHandler
+        )
+    }
+
+    /// 可注入脚本执行器的详细写入流程（同时返回播放状态保护信息）。
+    static func executeDetailed(
+        lyricsText: String,
+        persistentID: String,
+        overwriteExisting: Bool,
+        cancellation: MusicLibraryCancellation,
+        invoke: (String, String, Bool, MusicLibraryCancellation) throws -> NSAppleEventDescriptor
+    ) throws -> MusicLyricsWriteExecutionResult {
         guard SongBinding.isValidPersistentID(persistentID),
               isValidLyricsText(lyricsText) else {
             throw MusicLibraryError.invalidRequest
@@ -140,7 +274,7 @@ enum MusicLyricsWriteScript {
         try cancellation.check()
         let firstDescriptor = try invoke(persistentID, lyricsText, overwriteExisting, cancellation)
         try cancellation.check()
-        let firstResponse = try extractResponse(firstDescriptor)
+        let firstResponse = try extractResponse(firstDescriptor, targetPersistentID: persistentID)
         // 「音乐」中已有歌词仅含空白或回车时，不视作实质冲突，直接在本次调用中执行覆盖写入与回读校验。
         if !overwriteExisting,
            firstResponse.statusToken == "existing_lyrics",
@@ -148,18 +282,22 @@ enum MusicLyricsWriteScript {
             try cancellation.check()
             let retryDescriptor = try invoke(persistentID, lyricsText, true, cancellation)
             try cancellation.check()
-            return try parseDescriptor(
+            return try parseExecutionResult(
                 retryDescriptor,
                 persistentID: persistentID,
                 expectedLyrics: lyricsText
             )
         }
-        return try parseOutcome(
+        let outcome = try parseOutcome(
             statusToken: firstResponse.statusToken,
             cloudToken: firstResponse.cloudToken,
             payload: firstResponse.payload,
             persistentID: persistentID,
             expectedLyrics: lyricsText
+        )
+        return MusicLyricsWriteExecutionResult(
+            outcome: outcome,
+            playbackPreservation: firstResponse.playbackPreservation
         )
     }
 
@@ -218,175 +356,5 @@ enum MusicLyricsWriteScript {
         parameters.insert(NSAppleEventDescriptor(boolean: allowOverwrite), at: 3)
         event.setParam(parameters, forKeyword: AEKeyword(keyDirectObject))
         return event
-    }
-}
-
-extension MusicLyricsWriteScript {
-    private struct ScriptResponse {
-        let statusToken: String
-        let cloudToken: String
-        let payload: String
-    }
-
-    private static func extractResponse(_ descriptor: NSAppleEventDescriptor) throws -> ScriptResponse {
-        guard descriptor.descriptorType == typeAEList,
-              let items = try? MusicLibraryDescriptorParser.list(descriptor),
-              items.count == 3,
-              let statusToken = MusicLibraryDescriptorParser.text(items[0]),
-              let cloudToken = MusicLibraryDescriptorParser.text(items[1]),
-              let payload = MusicLibraryDescriptorParser.text(items[2]) else {
-            throw MusicScriptFailure.unknown("lyrics:unexpectedResult")
-        }
-        return ScriptResponse(statusToken: statusToken, cloudToken: cloudToken, payload: payload)
-    }
-
-    /// 解析 AppleScript 返回的三元列表 `{statusToken, cloudToken, payload}`。
-    static func parseDescriptor(
-        _ descriptor: NSAppleEventDescriptor,
-        persistentID: String,
-        expectedLyrics: String
-    ) throws -> MusicLyricsWriteOutcome {
-        let response = try extractResponse(descriptor)
-        return try parseOutcome(
-            statusToken: response.statusToken,
-            cloudToken: response.cloudToken,
-            payload: response.payload,
-            persistentID: persistentID,
-            expectedLyrics: expectedLyrics
-        )
-    }
-
-    /// 纯函数响应解析：结合状态标记、云状态与写后回读/已有文本判定最终写入结果。
-    static func parseOutcome(
-        statusToken: String,
-        cloudToken: String,
-        payload: String,
-        persistentID: String,
-        expectedLyrics: String
-    ) throws -> MusicLyricsWriteOutcome {
-        let cloudStatus = parseCloudStatus(cloudToken)
-        switch statusToken {
-        case "not_found":
-            return MusicLyricsWriteOutcome(persistentID: persistentID, status: .trackNotInLibrary)
-        case "existing_lyrics":
-            if normalizeLineEndings(payload) == normalizeLineEndings(expectedLyrics) {
-                return MusicLyricsWriteOutcome(
-                    persistentID: persistentID,
-                    status: .alreadyUpToDate(cloudStatus: cloudStatus)
-                )
-            }
-            return MusicLyricsWriteOutcome(
-                persistentID: persistentID,
-                status: .skippedExistingLyrics(
-                    existingPreview: preview(payload),
-                    cloudStatus: cloudStatus
-                )
-            )
-        case "write_error":
-            return MusicLyricsWriteOutcome(
-                persistentID: persistentID,
-                status: .rejectedByMusic(
-                    cloudStatus: cloudStatus,
-                    detail: sanitizedWriteErrorDetail(payload)
-                )
-            )
-        case "read_error":
-            return MusicLyricsWriteOutcome(
-                persistentID: persistentID,
-                status: .rejectedByMusic(
-                    cloudStatus: cloudStatus,
-                    detail: sanitizedReadErrorDetail(payload)
-                )
-            )
-        case "readback_error":
-            return MusicLyricsWriteOutcome(
-                persistentID: persistentID,
-                status: .rejectedByMusic(
-                    cloudStatus: cloudStatus,
-                    detail: sanitizedReadbackErrorDetail(payload)
-                )
-            )
-        case "ok":
-            if normalizeLineEndings(payload) == normalizeLineEndings(expectedLyrics) {
-                return MusicLyricsWriteOutcome(
-                    persistentID: persistentID,
-                    status: .written(cloudStatus: cloudStatus)
-                )
-            }
-            return MusicLyricsWriteOutcome(
-                persistentID: persistentID,
-                status: .rejectedByMusic(
-                    cloudStatus: cloudStatus,
-                    detail: readbackMismatchDetail
-                )
-            )
-        default:
-            throw MusicScriptFailure.unknown("lyrics:unexpectedResult")
-        }
-    }
-
-    /// 仅接受纯 ASCII 整数错误码，避免把原始脚本文本或歌词回显给界面。
-    static func parseNumericErrorCode(_ payload: String) -> Int? {
-        let trimmed = payload.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        let digits: Substring = (trimmed.hasPrefix("-") || trimmed.hasPrefix("+"))
-            ? trimmed.dropFirst()
-            : trimmed[...]
-        guard !digits.isEmpty, digits.allSatisfy({ $0.isASCII && $0.isNumber }) else {
-            return nil
-        }
-        return Int(trimmed)
-    }
-
-    private static func sanitizedWriteErrorDetail(_ payload: String) -> String {
-        guard let code = parseNumericErrorCode(payload) else {
-            return "「音乐」拒绝写入自定义歌词"
-        }
-        if code == -10006 {
-            return "「音乐」拒绝修改此曲目的自定义歌词（可能受 Apple Music 订阅或只读权限限制，错误码 -10006）"
-        }
-        return "「音乐」拒绝写入自定义歌词（错误码 \(code)）"
-    }
-
-    private static func sanitizedReadErrorDetail(_ payload: String) -> String {
-        guard let code = parseNumericErrorCode(payload) else {
-            return "无法读取「音乐」中此曲目的现有歌词，已取消写入以防误覆盖"
-        }
-        return "无法读取「音乐」中此曲目的现有歌词，已取消写入以防误覆盖（错误码 \(code)）"
-    }
-
-    private static func sanitizedReadbackErrorDetail(_ payload: String) -> String {
-        guard let code = parseNumericErrorCode(payload) else {
-            return "写入后无法从「音乐」回读校验自定义歌词"
-        }
-        return "写入后无法从「音乐」回读校验自定义歌词（错误码 \(code)）"
-    }
-
-    /// 将固定 ASCII 云状态 token 映射为领域枚举。
-    static func parseCloudStatus(_ token: String) -> MusicTrackCloudStatus {
-        switch token {
-        case "uploaded": return .uploaded
-        case "matched": return .matched
-        case "purchased": return .purchased
-        case "subscription": return .subscription
-        case "not_uploaded": return .notUploaded
-        case "ineligible": return .ineligible
-        default: return .unknown
-        }
-    }
-
-    /// 统一换行符（`\r\n` 与 `\r` 转为 `\n`）并去除首尾空白换行。
-    static func normalizeLineEndings(_ text: String) -> String {
-        text
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .replacingOccurrences(of: "\r", with: "\n")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    /// 截取已有歌词预览，超长时保留前 120 字符并附加省略号。
-    static func preview(_ text: String, maxLength: Int = existingPreviewMaxLength) -> String {
-        let normalized = normalizeLineEndings(text)
-        guard normalized.count > maxLength else { return normalized }
-        return String(normalized.prefix(maxLength)) + "…"
     }
 }

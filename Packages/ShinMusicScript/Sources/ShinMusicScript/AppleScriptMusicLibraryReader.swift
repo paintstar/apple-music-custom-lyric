@@ -18,6 +18,16 @@ protocol MusicLibraryScriptReading: Sendable {
         overwriteExisting: Bool,
         cancellation: MusicLibraryCancellation
     ) throws -> MusicLyricsWriteOutcome
+    func writeCustomLyricsDetailed(
+        _ lyricsText: String,
+        persistentID: String,
+        overwriteExisting: Bool,
+        cancellation: MusicLibraryCancellation
+    ) throws -> MusicLyricsWriteExecutionResult
+    func readTrackPersistentIDs(
+        in source: MusicLibrarySource,
+        cancellation: MusicLibraryCancellation
+    ) throws -> [String]
 }
 
 extension MusicLibraryScriptReading {
@@ -43,6 +53,26 @@ extension MusicLibraryScriptReading {
         cancellation: MusicLibraryCancellation
     ) throws -> MusicLyricsWriteOutcome {
         throw MusicLibraryError.unsupported
+    }
+    func writeCustomLyricsDetailed(
+        _ lyricsText: String,
+        persistentID: String,
+        overwriteExisting: Bool,
+        cancellation: MusicLibraryCancellation
+    ) throws -> MusicLyricsWriteExecutionResult {
+        let outcome = try writeCustomLyrics(
+            lyricsText,
+            persistentID: persistentID,
+            overwriteExisting: overwriteExisting,
+            cancellation: cancellation
+        )
+        return MusicLyricsWriteExecutionResult(outcome: outcome, playbackPreservation: nil)
+    }
+    func readTrackPersistentIDs(
+        in source: MusicLibrarySource,
+        cancellation: MusicLibraryCancellation
+    ) throws -> [String] {
+        try readTracks(in: source, cancellation: cancellation).map(\.persistentID)
     }
 }
 
@@ -112,12 +142,43 @@ struct AppleScriptMusicLibraryReader: MusicLibraryScriptReading {
         overwriteExisting: Bool,
         cancellation: MusicLibraryCancellation
     ) throws -> MusicLyricsWriteOutcome {
-        try MusicLyricsWriteScript.execute(
+        try writeCustomLyricsDetailed(
+            lyricsText,
+            persistentID: persistentID,
+            overwriteExisting: overwriteExisting,
+            cancellation: cancellation
+        ).outcome
+    }
+
+    func writeCustomLyricsDetailed(
+        _ lyricsText: String,
+        persistentID: String,
+        overwriteExisting: Bool,
+        cancellation: MusicLibraryCancellation
+    ) throws -> MusicLyricsWriteExecutionResult {
+        try MusicLyricsWriteScript.executeDetailed(
             lyricsText: lyricsText,
             persistentID: persistentID,
             overwriteExisting: overwriteExisting,
             cancellation: cancellation
         )
+    }
+
+    func readTrackPersistentIDs(
+        in source: MusicLibrarySource,
+        cancellation: MusicLibraryCancellation
+    ) throws -> [String] {
+        try cancellation.check()
+        let script = try MusicLibraryScriptSources.trackColumn(.persistentID, in: source)
+        let result = try MusicLibraryScriptExecution.execute(script, cancellation: cancellation)
+        try cancellation.check()
+        return try MusicLibraryDescriptorParser.list(result).map { descriptor in
+            guard let id = MusicLibraryDescriptorParser.text(descriptor),
+                  SongBinding.isValidPersistentID(id) else {
+                throw MusicLibraryError.contentsChanged
+            }
+            return id
+        }
     }
 
     func readTracks(in source: MusicLibrarySource, cancellation: MusicLibraryCancellation) throws -> [MusicLibraryTrack] {

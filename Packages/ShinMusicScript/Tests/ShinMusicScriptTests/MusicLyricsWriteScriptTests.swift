@@ -13,10 +13,14 @@ struct MusicLyricsWriteScriptTests {
         #expect(source.contains("with timeout of 10 seconds"))
         #expect(source.contains("else if cs is (not uploaded) then"))
         #expect(source.contains("if allowOverwrite is false then"))
-        #expect(source.contains("return {\"read_error\", cloudToken, errNum as text}"))
-        #expect(source.contains("return {\"write_error\", cloudToken, errNum as text}"))
-        #expect(source.contains("return {\"readback_error\", cloudToken, errNum as text}"))
-        #expect(!source.contains("& errMsg"))
+        #expect(source.contains("return {\"read_error\", cloudToken, errNum as text, emptyPlayback}"))
+        #expect(source.contains("set writeStatus to \"write_error\""))
+        #expect(source.contains("set writeStatus to \"readback_error\""))
+        #expect(source.contains("if hadActiveTrack and activePID is pid and priorState is \"playing\" then"))
+        #expect(source.contains("return {writeStatus, cloudToken, writePayload, playbackInfo}"))
+        #expect(!source.contains("priorPosition as text"))
+        #expect(!source.contains("priorDuration as text"))
+        #expect(!source.contains("errMsg"))
         #expect(!source.contains("\\("))
         #expect(!source.contains("%@"))
         #expect(!source.contains(Fixtures.pidA))
@@ -401,14 +405,14 @@ extension MusicLyricsWriteScriptTests {
         #expect(afterClear == MusicLyricsWriteOutcome(persistentID: track1.persistentID, status: .written(cloudStatus: .uploaded)))
     }
 
-    @Test("真实 OSA executeAppleEvent 零 Music 端到端往返：覆盖与非覆盖分支及特殊字符无注入无截断")
+    @Test("真实 OSA executeAppleEvent 零 Music 端到端往返：4元组覆盖/非覆盖分支及特殊字符无注入无截断")
     func osaExecuteAppleEventRoundTripWithoutMusic() async throws {
         let echoSource = """
         on write_track_lyrics(pid, lyricsText, allowOverwrite)
             if allowOverwrite is false then
-                return {"existing_lyrics", "uploaded", lyricsText}
+                return {"existing_lyrics", "uploaded", lyricsText, {"none", "", "stopped", -1.0, -1.0, "none", "", "unknown"}}
             end if
-            return {"ok", "uploaded", lyricsText}
+            return {"ok", "uploaded", lyricsText, {"resumed", pid, "playing", 42.75, 215.5, "user", "AABBCCDDEEFF0011", "true"}}
         end write_track_lyrics
         """
         let trickyLyrics = [
@@ -434,7 +438,7 @@ extension MusicLyricsWriteScriptTests {
             guard okErr == nil else {
                 throw MusicScriptTestExecution.Failure.execute((okErr?[NSAppleScript.errorNumber] as? NSNumber)?.intValue)
             }
-            let okOutcome = try MusicLyricsWriteScript.parseDescriptor(
+            let okExec = try MusicLyricsWriteScript.parseExecutionResult(
                 okDesc, persistentID: Fixtures.pidA, expectedLyrics: trickyLyrics
             )
 
@@ -446,27 +450,29 @@ extension MusicLyricsWriteScriptTests {
             guard existingErr == nil else {
                 throw MusicScriptTestExecution.Failure.execute((existingErr?[NSAppleScript.errorNumber] as? NSNumber)?.intValue)
             }
-            let upToDateOutcome = try MusicLyricsWriteScript.parseDescriptor(
+            let upToDateExec = try MusicLyricsWriteScript.parseExecutionResult(
                 existingDesc, persistentID: Fixtures.pidA, expectedLyrics: trickyLyrics
             )
             let skippedOutcome = try MusicLyricsWriteScript.parseDescriptor(
                 existingDesc, persistentID: Fixtures.pidA, expectedLyrics: "不同的目标歌词"
             )
             return (
-                okRaw: okDesc.atIndex(3)?.stringValue,
-                existingRaw: existingDesc.atIndex(3)?.stringValue,
-                okOutcome: okOutcome,
-                upToDateOutcome: upToDateOutcome,
-                skippedOutcome: skippedOutcome
+                okRaw: okDesc.atIndex(3)?.stringValue, existingRaw: existingDesc.atIndex(3)?.stringValue,
+                okExec: okExec, upToDateExec: upToDateExec, skippedOutcome: skippedOutcome
             )
         }
 
-        #expect(roundTrip.okRaw == trickyLyrics)
-        #expect(roundTrip.existingRaw == trickyLyrics)
-        #expect(roundTrip.okOutcome == MusicLyricsWriteOutcome(persistentID: Fixtures.pidA, status: .written(cloudStatus: .uploaded)))
-        #expect(roundTrip.upToDateOutcome == MusicLyricsWriteOutcome(
+        #expect(roundTrip.okRaw == trickyLyrics && roundTrip.existingRaw == trickyLyrics)
+        #expect(roundTrip.okExec.outcome == MusicLyricsWriteOutcome(persistentID: Fixtures.pidA, status: .written(cloudStatus: .uploaded)))
+        #expect(roundTrip.okExec.playbackPreservation == MusicLyricsPlaybackPreservation(
+            action: .resumed, targetPersistentID: Fixtures.pidA, activePersistentID: Fixtures.pidA,
+            priorState: .playing, priorPositionSeconds: 42.75, priorDurationSeconds: 215.5,
+            priorPlaylist: .playlist(id: "AABBCCDDEEFF0011"), priorShuffleEnabled: true
+        ))
+        #expect(roundTrip.upToDateExec.outcome == MusicLyricsWriteOutcome(
             persistentID: Fixtures.pidA, status: .alreadyUpToDate(cloudStatus: .uploaded)
         ))
+        #expect(roundTrip.upToDateExec.playbackPreservation == nil)
         #expect(roundTrip.skippedOutcome == MusicLyricsWriteOutcome(
             persistentID: Fixtures.pidA,
             status: .skippedExistingLyrics(existingPreview: trickyLyrics, cloudStatus: .uploaded)

@@ -19,54 +19,57 @@ public final class MusicScriptPlaybackController: PlaybackController, @unchecked
     /// 默认采样间隔（毫秒）；控制器构造时可覆盖。
     public static let defaultSamplingIntervalMs = 400
 
-    private struct Entry: Sendable {
+    struct Entry: Sendable {
         let id: UUID
         let handler: @Sendable (PlaybackSnapshot) -> Void
     }
 
-    private struct State: Sendable {
+    struct State: Sendable {
         var snapshot = PlaybackSnapshot()
         var latestReadOrder = 0
         var vocabularyReadback: MusicVocabularyReadback?
+        var userPlaybackActionEpoch = 0
+        var lyricsWriteReadback: MusicLyricsWriteReadback?
+        var lyricsRecoveryTask: Task<Void, Never>?
+        var lyricsRecoveryTaskID: UUID?
+        var finalizingLyricsRecoveryTask: Task<Void, Never>?
+        var finalizingLyricsRecoveryTaskID: UUID?
         var entries: [Entry] = []
         var disposed = false
         var samplingTask: Task<Void, Never>?
     }
 
     /// 一次采样合并的产出：要分发的快照与监听者集合。
-    private struct PublishOutcome {
+    struct PublishOutcome {
         var snapshot: PlaybackSnapshot
         var changed: Bool
         var handlers: [@Sendable (PlaybackSnapshot) -> Void]
     }
 
-    private enum TransportSnapshot {
-        case refresh
-        case ready(PublishOutcome?)
-    }
+    private enum TransportSnapshot { case refresh, ready(PublishOutcome?) }
 
     /// 会话编号：进程内每次构造新控制器递增（区分适配器重启前后的快照流）。
     private static let sessionCounter = OSAllocatedUnfairLock(initialState: 0)
 
-    private let executor: MusicScriptExecutor
+    let executor: MusicScriptExecutor
     /// 执行锁：保证 SBApplication/NSAppleScript 的串行访问（不嵌套状态锁）。
-    private let executorLock = NSLock()
-    /// 只在执行锁内读写；和快照发布序号分开，保留未发布采样的先后关系。
+    let executorLock = NSLock()
+    /// 异步单次刷新队列：避免在 Swift 协作线程池同步阻塞等待 OSA 采样锁。
+    let samplingQueue = DispatchQueue(label: "ShinMusicScript.sampling", qos: .utility)
     private var sampleReadOrder = 0
-    private var sampleTime: @Sendable () -> Int64 = MusicScriptPlaybackController.monotonicNowMs
-    private let playbackCommandQueue = MusicPlaybackCommandQueue()
+    var sampleTime: @Sendable () -> Int64 = MusicScriptPlaybackController.monotonicNowMs
+    var executionGate: MusicScriptExecutionGate = MusicAppleScriptExecution.gate
+    var playbackCommandQueue = MusicPlaybackCommandQueue()
     private let artworkAccess: MusicCurrentArtworkAccess
-    private var playbackContext = MusicPlaybackContext()
-    private let state = OSAllocatedUnfairLock(initialState: State())
+    var playbackContext = MusicPlaybackContext()
+    let state = OSAllocatedUnfairLock(initialState: State())
     private let samplingIntervalNanos: UInt64
     private let sessionEpoch: Int
     /// 重型资料库读取有自己的串行执行器，不能阻塞播放采样锁。
-    private(set) var libraryCache = MusicLibraryCache()
-    /// 本适配器实现 Music 词典中的播放、停止、切歌和跳转命令；
-    /// 命令能否执行仍受授权、曲目与当前播放器状态约束。
-    private let capabilities = PlaybackCapabilities(
-        playPause: true, next: true, previous: true, seek: true, stop: true
-    )
+    var libraryCache = MusicLibraryCache()
+    var lyricsPlaybackRecoverer: any MusicLyricsPlaybackRecovering = AppleScriptLyricsPlaybackRecoverer()
+    var lyricsRecoveryTiming = MusicLyricsRecoveryTiming.default
+    private let capabilities = PlaybackCapabilities(playPause: true, next: true, previous: true, seek: true, stop: true)
 
     /// - Parameters:
     ///   - executor: 主执行器（生产环境为 ScriptingBridgeExecutor）。
@@ -83,36 +86,17 @@ public final class MusicScriptPlaybackController: PlaybackController, @unchecked
         self.executor = executor
         self.artworkAccess = MusicCurrentArtworkAccess(executor: executor, provider: artworkProvider, executorLock: executorLock)
         self.samplingIntervalNanos = UInt64(max(samplingIntervalMs, 1)) * 1_000_000
-        self.sessionEpoch = Self.sessionCounter.withLock { current in
-            current += 1
-            return current
-        }
-        // 初始快照即携带会话与能力信息（首个采样前的 snapshot() 不缺上下文）。
+        self.sessionEpoch = Self.sessionCounter.withLock { $0 += 1; return $0 }
         state.withLock { s in
             s.snapshot.sessionEpoch = sessionEpoch
             s.snapshot.capabilities = capabilities
         }
-        if startsSampler {
-            beginSampling()
-        }
-    }
-
-    /// 内部测试注入仅替换临时歌单执行器，不向测试发送真实 Music 事件。
-    convenience init(executor: MusicScriptExecutor, playbackContext: MusicPlaybackContext,
-                     libraryReader: (any MusicLibraryScriptReading)? = nil) {
-        self.init(executor: executor, startsSampler: false)
-        self.playbackContext = playbackContext
-        if let libraryReader { self.libraryCache = MusicLibraryCache(reader: libraryReader) }
-    }
-
-    /// Fake 采样可用手动时钟；测试实例不启动后台采样。
-    convenience init(executor: MusicScriptExecutor, sampleTime: @escaping @Sendable () -> Int64) {
-        self.init(executor: executor, startsSampler: false)
-        self.sampleTime = sampleTime
+        if startsSampler { beginSampling() }
     }
 
     deinit {
-        state.withLock { $0.samplingTask }?.cancel()
+        let tasks = state.withLock { ($0.samplingTask, $0.lyricsRecoveryTask, $0.finalizingLyricsRecoveryTask) }
+        tasks.0?.cancel(); tasks.1?.cancel(); tasks.2?.cancel()
     }
 
     /// 启动周期采样。采样循环只在未 dispose 时运行；执行调用经执行锁串行。
@@ -134,9 +118,9 @@ public final class MusicScriptPlaybackController: PlaybackController, @unchecked
     /// 一次采样（读取在执行锁内计时，合并在状态锁内）。
     /// 返回 false 表示已 dispose（采样循环退出条件）。
     @discardableResult
-    private func sampleOnce() -> Bool {
+    func sampleOnce() -> Bool {
         guard !state.withLock({ $0.disposed }) else { return false }
-        let sample: MusicScriptSample? = MusicAppleScriptExecution.withSamplingLock {
+        let sample: MusicScriptSample? = executionGate.withLock(priority: .sampling) {
             executorLock.withLock {
                 guard !state.withLock({ $0.disposed }) else { return nil }
                 return readSampleLocked()
@@ -147,7 +131,7 @@ public final class MusicScriptPlaybackController: PlaybackController, @unchecked
         return !isDisposed
     }
 
-    private func readSampleLocked() -> MusicScriptSample {
+    func readSampleLocked() -> MusicScriptSample {
         let startedAt = sampleTime()
         let outcome = executor.readSnapshot()
         let sampledAt = sampleTime()
@@ -251,14 +235,14 @@ public final class MusicScriptPlaybackController: PlaybackController, @unchecked
     }
 
     public func dispose() {
-        let task: Task<Void, Never>? = state.withLock { s in
-            s.disposed = true
-            s.entries.removeAll()
-            let task = s.samplingTask
-            s.samplingTask = nil
-            return task
+        let tasks: [Task<Void, Never>] = state.withLock { s in
+            s.disposed = true; s.userPlaybackActionEpoch += 1; s.lyricsWriteReadback = nil; s.entries.removeAll()
+            let cancelled = [s.samplingTask, s.lyricsRecoveryTask, s.finalizingLyricsRecoveryTask].compactMap { $0 }
+            s.samplingTask = nil; s.lyricsRecoveryTask = nil; s.lyricsRecoveryTaskID = nil
+            s.finalizingLyricsRecoveryTask = nil; s.finalizingLyricsRecoveryTaskID = nil
+            return cancelled
         }
-        task?.cancel()
+        tasks.forEach { $0.cancel() }
         playbackCommandQueue.cancelAll()
     }
 
@@ -290,6 +274,7 @@ public final class MusicScriptPlaybackController: PlaybackController, @unchecked
         }
         try Task.checkCancellation()
         guard !state.withLock({ $0.disposed }) else { throw CancellationError() }
+        invalidateLyricsPlaybackProtection()
         let refs = try await libraryCache.playbackTrackRefs(in: .library)
         guard refs.contains(trackRef) else { throw PlaybackError.trackUnavailable }
         try await playTracks(refs, startingAt: trackRef, in: .library, shuffleEnabled: nil)
@@ -329,6 +314,7 @@ public final class MusicScriptPlaybackController: PlaybackController, @unchecked
         _ operation: @escaping @Sendable (MusicPlaybackContext, () throws -> Void) throws -> Void
     ) async throws {
         try Task.checkCancellation()
+        invalidateLyricsPlaybackProtection()
         let cancellation = MusicLibraryCancellation()
         do {
             try await withTaskCancellationHandler {
@@ -382,6 +368,7 @@ extension MusicScriptPlaybackController {
         _ body: @escaping @Sendable (() throws -> Void) throws -> (Value, TransportSnapshot)
     ) async throws -> Value {
         try Task.checkCancellation()
+        invalidateLyricsPlaybackProtection()
         let cancellation = MusicLibraryCancellation()
         do {
             return try await withTaskCancellationHandler {
@@ -393,7 +380,7 @@ extension MusicScriptPlaybackController {
                                 guard !state.withLock({ $0.disposed }) else { throw CancellationError() }
                             }
                             try checkCancellation()
-                            let (value, readback) = try MusicAppleScriptExecution.withCancellableLock {
+                            let (value, readback) = try executionGate.withCancellableLock {
                                 try executorLock.withLock {
                                     try checkCancellation()
                                     state.withLock {
@@ -460,7 +447,7 @@ extension MusicScriptPlaybackController {
     }
 
     /// 合并时按实际读取顺序丢弃迟到的旧样本；所有监听回调在锁外发送。
-    private func merge(
+    func merge(
         _ sample: MusicScriptSample, confirming readback: MusicVocabularyReadback? = nil
     ) -> PublishOutcome? {
         state.withLock { s -> PublishOutcome? in
@@ -474,6 +461,9 @@ extension MusicScriptPlaybackController {
             } else if s.vocabularyReadback?.isActive(for: snapshot) == false {
                 s.vocabularyReadback = nil
             }
+            if evaluateLyricsReadbackLocked(snapshot, state: &s) {
+                return nil
+            }
             let changed = s.snapshot.contentValue != snapshot.contentValue
             let handlers = changed ? s.entries.map(\.handler) : []
             s.snapshot = snapshot
@@ -481,12 +471,10 @@ extension MusicScriptPlaybackController {
         }
     }
 
-    private func deliver(_ result: PublishOutcome?) {
+    func deliver(_ result: PublishOutcome?) {
         guard let result, result.changed,
               state.withLock({ !$0.disposed && $0.snapshot.contentValue == result.snapshot.contentValue }) else { return }
-        for handler in result.handlers {
-            handler(result.snapshot)
-        }
+        for handler in result.handlers { handler(result.snapshot) }
     }
 
     /// 宿主进程单调时钟毫秒（跨进程/跨时钟域不可直接比较）。

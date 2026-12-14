@@ -120,18 +120,37 @@ actor MusicLibraryCache {
         for trackRef: String,
         overwriteExisting: Bool
     ) async throws -> MusicLyricsWriteOutcome {
+        try await writeCustomLyricsDetailed(
+            lyricsText,
+            for: trackRef,
+            overwriteExisting: overwriteExisting
+        ).outcome
+    }
+
+    func writeCustomLyricsDetailed(
+        _ lyricsText: String,
+        for trackRef: String,
+        overwriteExisting: Bool
+    ) async throws -> MusicLyricsWriteExecutionResult {
         guard let persistentID = SongBinding.parsePersistentID(from: trackRef),
               MusicLyricsWriteScript.isValidLyricsText(lyricsText) else {
             throw MusicLibraryError.invalidRequest
         }
         let reader = reader
         return try await runCancellable { cancellation in
-            try reader.writeCustomLyrics(
+            try reader.writeCustomLyricsDetailed(
                 lyricsText,
                 persistentID: persistentID,
                 overwriteExisting: overwriteExisting,
                 cancellation: cancellation
             )
+        }
+    }
+
+    func trackPersistentIDs(in source: MusicLibrarySource) async throws -> [String] {
+        let reader = reader
+        return try await runCancellable { cancellation in
+            try reader.readTrackPersistentIDs(in: source, cancellation: cancellation)
         }
     }
 
@@ -282,6 +301,9 @@ extension MusicScriptPlaybackController: MusicLibraryBrowsing {
         guard MusicScriptMapping.persistentID(fromTrackRef: trackRef) != nil else {
             throw MusicLibraryError.invalidRequest
         }
+        try Task.checkCancellation()
+        guard !isDisposed else { throw CancellationError() }
+        invalidateLyricsPlaybackProtection()
         let trackRefs = try await libraryCache.playbackTrackRefs(in: source)
         try Task.checkCancellation()
         try await playTracks(trackRefs, startingAt: trackRef, in: source, shuffleEnabled: nil)
@@ -355,24 +377,6 @@ extension MusicScriptPlaybackController: MusicLibraryBrowsing {
         guard !isDisposed else { throw CancellationError() }
         do {
             return try await libraryCache.importAudioFile(at: fileURL)
-        } catch let failure as MusicScriptFailure {
-            throw MusicScriptMapping.playbackError(for: failure)
-        }
-    }
-
-    public func writeCustomLyrics(
-        _ lyricsText: String,
-        for trackRef: String,
-        overwriteExisting: Bool
-    ) async throws -> MusicLyricsWriteOutcome {
-        try Task.checkCancellation()
-        guard !isDisposed else { throw CancellationError() }
-        do {
-            return try await libraryCache.writeCustomLyrics(
-                lyricsText,
-                for: trackRef,
-                overwriteExisting: overwriteExisting
-            )
         } catch let failure as MusicScriptFailure {
             throw MusicScriptMapping.playbackError(for: failure)
         }
