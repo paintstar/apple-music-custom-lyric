@@ -32,13 +32,13 @@
 ## 功能预览
 
 <p align="center">
-  <img src="assets/shinapple-preview.gif" width="100%" alt="ShinApple v0.1.7 功能演示动图" />
+  <img src="assets/shinapple-preview.gif" width="100%" alt="ShinApple 功能演示动图" />
 </p>
 
 <p align="center">
   完整 1080p 演示视频（34 秒，含配乐）：
   <a href="assets/shinapple-promo.mp4">仓库内观看（<code>assets/shinapple-promo.mp4</code>）</a> ·
-  <a href="https://github.com/paintstar/apple-music-custom-lyric/releases/download/v0.1.7/shinapple-promo.mp4">GitHub Release v0.1.7 下载 MP4</a>
+  <a href="https://github.com/paintstar/apple-music-custom-lyric/raw/main/assets/shinapple-promo.mp4">直接下载 MP4</a>
 </p>
 
 ## 为什么选择 ShinApple
