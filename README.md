@@ -49,7 +49,7 @@
 | **高自定义原生听歌与歌词显示** | 仅部分曲库提供单语滚动歌词，显示样式与跟随行为几乎不可调 | 支持双语译文与逐行注音独立开关、非当前歌词 5 档模糊度（含关闭）、注音字号、空闲回弹延时（2–60 秒）、歌单排序偏好记忆与双击单句跳转 |
 | **桌面置顶悬浮歌词（全项可调）** | 无原生独立桌面悬浮歌词窗 | 主窗最小化或关闭仍实时同步；支持锁定鼠标穿透、悬停解锁等待时长、字号/字距实时调节、边角自由缩放与多屏防漂移 |
 | **多源自由配词与空格一键打轴** | 无多源歌词匹配、歌单监听、手动打轴或时间偏移微调 | 支持本地 LRC/粘贴、网易云 + LRCLIB 多源、DeepSeek 网页搜索、歌单自动获取与编辑器空格打轴（可拖进度条、提前补偿、时间偏移），人工成果永不被覆盖 |
-| **本地数据与扩展服务完全自主可控** | 数据绑定默认目录与官方服务，缺乏跨机便携备份与自定义扩展 | SQLite 库目录自由迁移、含冲突预览的原子 JSON 备份与通用 LRC 导出；支持 BYOK 接入任意 OpenAI 兼容端点或本地 Ollama，API Key 仅存系统钥匙串 |
+| **本地数据与扩展服务完全自主可控** | 数据绑定默认目录与官方服务，缺乏跨机便携备份与自定义扩展 | SQLite 库目录自由迁移、含冲突预览的原子 JSON 备份与通用 LRC 导出；支持 BYOK 接入任意 OpenAI 兼容端点或本地 Ollama，API Key 仅存系统钥匙串；侧栏显示版本号并支持「关于与更新」自动检查、自定义下载目录与校验替换升级 |
 | **进阶加分项：外语精听与词句笔记（按需启用）** | 无歌词查词、句段复读、AI 辅助解析或跨曲生词回听 | 日常听歌零打扰；需要时随手启用离线划词词典、按需 AI 注音/译文/整句解析、单句/AB 复读、盲听挖空与原声单词本（支持闪卡与 Anki 导出） |
 
 ## 核心场景
@@ -157,7 +157,7 @@
 
 - **系统要求**：**macOS 14.0 及以上**，当前发布 **Apple Silicon（arm64）** 版本，暂未提供 Intel 安装包（最低部署目标不代表所有系统版本和硬件均已实测）。
 - **签名说明**：当前发布包采用 **ad-hoc 签名，未经 Apple 公证**；若系统提示无法验证开发者，请确认下载来源后参照 [Apple 官方说明](https://support.apple.com/zh-cn/102445) 在「系统设置 → 隐私与安全性」中允许打开。
-- **升级提示**：退出旧版后直接替换「应用程序」中的 ShinApple 即可，本机歌词库与学习资料会完整保留（建议升级前先在设置中导出 JSON 备份）。
+- **应用内自动更新与升级提示**：侧栏版本号与「关于与更新」检查支持启动静默检查 GitHub Releases、自定义下载目录与带进度校验下载，校验通过后保留全部本机歌词/生词本/偏好与钥匙串凭据，并自动替换旧版本与清理旧安装包（建议重大升级前仍在设置中导出 JSON 备份）。
 
 ### 2. 安装可选依赖（仅使用「从链接导入音频」时需要）
 
@@ -228,6 +228,7 @@ ShinApple 坚持 **Local-First · Zero Telemetry** 原则：无自建服务端�
 - **多源在线歌词获取（网易云 + LRCLIB）**：HTTP 请求仅限 `Packages/ShinLyricsProvider`，目标域名集中限定于 `music.163.com`、`interface3.music.163.com` 与 `lrclib.net`，匿名、串行限速（LRCLIB 禁用 Cookie），只查询歌曲信息与歌词文本，不读存登录凭据；歌单自动获取仅允许带同步时间轴的高置信候选自动落位，移出全部已选歌单时仅清理未人工编辑且不含人工翻译的自动文档。网易云端点并非官方公开 API，外部歌词服务可能受网络、收录或内容权限影响失败。
 - **本机词典、BYOK AI 学习与 DeepSeek 网页搜索**：划词默认调用系统 `CoreServices.DictionaryServices` 与 `NaturalLanguage` 在本机离线查询。AI 学习与 DeepSeek 网页搜索请求（`/v1/tools/search` 与 `/v1/tools/fetch`）均仅由 `Packages/ShinAIProvider/Sources/ShinAIProvider/OpenAICompatibleClient.swift` 发往用户配置的 HTTPS 或本地回环 HTTP 端点；学习任务按需发送歌词、参考译文和曲目信息（整句追问附带当前问题、必要上下文、已有 AI 解析和最近三轮问答），网页搜索须由用户显式触发、仅传输入的歌名与歌手，经两步人工选源、严格提取正文（不编造时间戳）与导入预览确认后写库。AI 功能不读取或发送音乐库清单与 Cookie，API Key 仅存于 macOS 钥匙串（`com.shinapple.ai-credentials`）。文本注音与唱法贴士仅基于歌词文字生成，不读取音频，不代表歌手实际演唱唱法。
 - **链接音频导入与 CC 字幕提取**：子进程调用严格限定于 `Packages/ShinAppServices/Sources/ShinAppServices/AudioLinkImportService.swift`，仅以 `Foundation.Process` 参数数组（禁止 shell 拼接）调用本机安装的 `yt-dlp` 与 `ffmpeg` 完成音频下载、可选人工 CC 字幕提取（不抓自动机翻字幕，失败不阻断入库）与元数据封装；用户选择的浏览器或 `cookies.txt` 仅透传来源参数/文件路径，应用本身绝不读取、解析、日志输出或持久化 Cookie 内容。
+- **应用更新与安装包校验**：更新检查与安装包下载仅经 `Packages/ShinAppServices/Sources/ShinAppServices/AppUpdateNetworkClient.swift` 匿名访问 GitHub Releases（域名集中限定于 `api.github.com`、`github.com`、`objects.githubusercontent.com`、`release-assets.githubusercontent.com` 与 `github-releases.githubusercontent.com`，仅 HTTPS、禁用 Cookie、校验重定向域名、强制 `sha256:` 摘要校验，零遥测或数据上传）；解包验签与原子替换子进程仅限 `Packages/ShinAppServices/Sources/ShinAppServices/AppUpdateInstaller.swift`（限 `/usr/bin/ditto`、`/usr/bin/hdiutil`、`/usr/bin/codesign` 与脱离主进程的静态参数化 `/bin/zsh` 替换脚本），替换前校验 `.app` 结构、`CFBundleIdentifier`、版本与 `codesign`，完整保留本机歌词库、生词本、偏好与钥匙串凭据并保护开发构建目录。
 - **当前明确未提供功能**：逐字卡拉 OK、TTML、基于音频识别的自动打轴（已提供手动「空格打轴」模式）、变速播放、Apple Music 全曲库搜索与账号管理。
 
 </details>

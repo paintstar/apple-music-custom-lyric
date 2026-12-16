@@ -25,6 +25,7 @@ struct ContentView: View {
     @State var revealTask: Task<Void, Never>?
     @State private var isBatchSyncSheetPresented = false
     @State private var hasPendingOverwriteDialog = false
+    @State private var isUpdateSheetPresented = false
     @AppStorage("player.showLibraryLyrics") var showsLibraryLyrics = true
     var floatingLyricsWindow: FloatingLyricsWindowController?
     var menuRouter: MusicWindowMenuRouter?
@@ -64,6 +65,7 @@ struct ContentView: View {
             || model.isAIStudyPreviewPresented || model.isAIKeyPointsPresented
             || isBatchSyncSheetPresented || model.appleMusicLyricsSync.isBatchSheetPresented
             || hasPendingOverwriteDialog || model.appleMusicLyricsSync.pendingOverwrite != nil
+            || isUpdateSheetPresented || model.appUpdate.isUpdateSheetPresented
     }
 
     var body: some View {
@@ -138,6 +140,7 @@ struct ContentView: View {
             if let keyPointsModel = model.aiKeyPointsModel { AIKeyPointsView(model: keyPointsModel) }
         })
         .modifier(AppleMusicLyricsSyncOverlay(syncModel: model.appleMusicLyricsSync))
+        .modifier(AppUpdateOverlay(updateModel: model.appUpdate))
         .onAppear {
             configureMainWindowPresentation()
             if hasPresentedSheet { expandForSheet(true) }
@@ -153,6 +156,10 @@ struct ContentView: View {
             expandForSheet(shown)
         }
         .onReceive(model.appleMusicLyricsSync.$pendingOverwrite) { hasPendingOverwriteDialog = ($0 != nil) }
+        .onReceive(model.appUpdate.$isUpdateSheetPresented) { shown in
+            if isUpdateSheetPresented != shown { isUpdateSheetPresented = shown }
+            expandForSheet(shown)
+        }
         .onChange(of: presentation) { _, mode in
             preferences.set(mode.rawValue, forKey: "player.presentationMode")
             if mode != .browser { showsPlaybackList = false }

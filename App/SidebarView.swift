@@ -59,8 +59,10 @@ struct SidebarView: View {
                     }
                 }
                 .padding(.horizontal, 8)
-                .padding(.bottom, 20)
+                .padding(.bottom, 12)
             }
+            Divider().opacity(0.6)
+            SidebarVersionFooter(updateModel: model.appUpdate)
         }
         .background {
             VisualEffectBackground(material: .sidebar)
@@ -121,5 +123,61 @@ struct SidebarView: View {
         .background(isSelected ? Color.primary.opacity(0.09) : .clear,
                     in: RoundedRectangle(cornerRadius: 8))
         .contentShape(Rectangle())
+    }
+}
+
+/// 侧栏底部固定版本条：展示当前版本号与更新状态徽标，点击打开更新弹窗或跳转到「关于与更新」。
+private struct SidebarVersionFooter: View {
+    @ObservedObject var updateModel: AppUpdateModel
+    @State private var isHovered = false
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        Button {
+            if updateModel.hasSidebarBadge {
+                updateModel.openUpdateModal()
+            } else {
+                NotificationCenter.default.post(name: .shinSelectSettingsPage, object: SettingsCategory.about)
+            }
+        } label: {
+            HStack(spacing: 8) {
+                Text(updateModel.bundleInfo.displayVersion)
+                    .font(.caption.monospacedDigit().weight(.medium))
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+                if let badgeText = updateModel.sidebarBadgeLabel {
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(badgeTint)
+                            .frame(width: 6, height: 6)
+                        Text(badgeText)
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .foregroundStyle(badgeTint)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(badgeTint.opacity(0.14), in: Capsule())
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(isHovered ? Color.primary.opacity(0.06) : .clear, in: shape)
+            .contentShape(shape)
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .help(updateModel.hasSidebarBadge ? "查看可用更新" : "查看版本信息与更新设置")
+    }
+
+    private var badgeTint: Color {
+        if case .readyToInstall = updateModel.phase {
+            return .green
+        }
+        if updateModel.isBusyDownloadingOrInstalling {
+            return .indigo
+        }
+        return Color.appleMusicPink
     }
 }

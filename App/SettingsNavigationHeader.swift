@@ -7,6 +7,7 @@ enum SettingsCategory: String, CaseIterable, Identifiable {
     case aiStudy
     case display
     case data
+    case about
 
     static let preferenceKey = "settings.selectedCategory"
 
@@ -19,6 +20,7 @@ enum SettingsCategory: String, CaseIterable, Identifiable {
         case .aiStudy: return "AI 与学习"
         case .display: return "歌词显示"
         case .data: return "本地数据"
+        case .about: return "关于与更新"
         }
     }
 
@@ -29,6 +31,7 @@ enum SettingsCategory: String, CaseIterable, Identifiable {
         case .aiStudy: return "sparkles"
         case .display: return "textformat.size"
         case .data: return "externaldrive.fill"
+        case .about: return "arrow.down.circle.fill"
         }
     }
 
@@ -39,6 +42,7 @@ enum SettingsCategory: String, CaseIterable, Identifiable {
         case .aiStudy: return .purple
         case .display: return .teal
         case .data: return .orange
+        case .about: return .indigo
         }
     }
 
@@ -49,6 +53,7 @@ enum SettingsCategory: String, CaseIterable, Identifiable {
         case .aiStudy: return "AI 服务商、钥匙串密钥、注音偏好与划词窗口"
         case .display: return "中文译文、注音字号、回到当前歌词与悬浮歌词排版"
         case .data: return "保存位置、本地歌词资源与备份导出"
+        case .about: return "当前版本信息、自动更新检查与安装包下载目录"
         }
     }
 }

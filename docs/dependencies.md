@@ -16,8 +16,8 @@ Swift Package manifests 使用 `swift-tools-version: 6.0`，App 部署目标为 
 
 ## 外部服务与安全
 
-官方「音乐」App 自行处理账号和音频服务，ShinApple 不访问其音频流。`ShinMusicScript` 是唯一发送 Music Apple Events 的模块；`ShinLyricsProvider` 是唯一访问网易云音乐的 HTTP 获取模块，只查询歌曲信息和歌词文本，不读存登录凭据（网易云歌词端点并非官方公开 API，不能保证长期可用）；`ShinAIProvider` 是唯一访问用户配置 OpenAI 兼容学习服务端的 HTTP 模块（仅 `OpenAICompatibleClient.swift` 持有 `URLSession`，强制 HTTPS 或本地回环地址 HTTP），用户自备 API Key 仅保存于系统钥匙串（`com.shinapple.ai-credentials`），不进入数据库、偏好设置、日志或导出备份。
+官方「音乐」App 自行处理账号和音频服务，ShinApple 不访问其音频流。`ShinMusicScript` 是唯一发送 Music Apple Events 的模块；`ShinLyricsProvider` 是唯一访问网易云音乐的 HTTP 获取模块，只查询歌曲信息和歌词文本，不读存登录凭据（网易云歌词端点并非官方公开 API，不能保证长期可用）；`ShinAIProvider` 是唯一访问用户配置 OpenAI 兼容学习服务端的 HTTP 模块（仅 `OpenAICompatibleClient.swift` 持有 `URLSession`，强制 HTTPS 或本地回环地址 HTTP），用户自备 API Key 仅保存于系统钥匙串（`com.shinapple.ai-credentials`），不进入数据库、偏好设置、日志或导出备份；应用内检查更新与下载安装包仅由 `Packages/ShinAppServices/Sources/ShinAppServices/AppUpdateNetworkClient.swift` 匿名访问 GitHub Releases（限制集中定义的 HTTPS 域名且禁用 Cookie）。
 
-歌词、注音、学习笔记和译文按纯文本渲染，网络结果复用导入校验；应用不提供 HTML 或脚本执行入口。`scripts/audit-outbound.sh` 审计 `ShinMusicScript`、`ShinLyricsProvider`、`ShinAIProvider` 与 `AudioLinkImportService.swift` 的出站及子进程边界，`scripts/check-secrets.sh` 检查危险文件与凭据形态，`scripts/ci-local.sh` 统一执行七包单元测试、纯播放脚本分支检查、App typecheck、`swiftlint lint --strict --quiet`、密钥检查、出站审计与未签名 Release 构建。固定协议常量不是账号凭据，但也不能用白名单绕过真实用户密钥检查。
+歌词、注音、学习笔记和译文按纯文本渲染，网络结果复用导入校验；应用不提供 HTML 或脚本执行入口。`scripts/audit-outbound.sh` 审计 `ShinMusicScript`、`ShinLyricsProvider`、`ShinAIProvider`、`AudioLinkImportService.swift`、`AppUpdateNetworkClient.swift` 与 `AppUpdateInstaller.swift` 的出站及子进程边界，`scripts/check-secrets.sh` 检查危险文件与凭据形态，`scripts/ci-local.sh` 统一执行七包单元测试、纯播放脚本分支检查、App typecheck、`swiftlint lint --strict --quiet`、密钥检查、出站审计与未签名 Release 构建。固定协议常量不是账号凭据，但也不能用白名单绕过真实用户密钥检查。
 
 当前应用无遥测或日志上报。调试日志限于固定阶段和错误码，不应记录原始脚本、歌词、音乐库清单或服务凭据。

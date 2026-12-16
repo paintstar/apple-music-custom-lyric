@@ -37,6 +37,13 @@ struct ShinAppleApp: App {
         .defaultSize(width: 1180, height: 780)
         .windowStyle(.hiddenTitleBar)
         .commands {
+            CommandGroup(after: .appInfo) {
+                Divider()
+                Button("检查更新…") {
+                    model.appUpdate.openUpdateSheetFromUserAction()
+                }
+                .disabled(playbackState.isTerminating)
+            }
             SystemViewCommands(window: windowMenuActions)
             SystemPlaybackCommands(model: model, menuRouter: menuRouter, playback: playbackState, window: windowMenuActions)
             CommandMenu("悬浮歌词") {

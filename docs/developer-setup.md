@@ -56,7 +56,7 @@ open -n .build/xcode/Build/Products/Debug/ShinApple.app --args --mock
 bash scripts/ci-local.sh
 ```
 
-Mock 使用原创虚构数据和每次新建的临时数据库，不播放音频、不控制 Music、不访问真实网络，也不读写系统钥匙串中的 AI 凭据。`ci-local.sh` 执行七包单元测试（含 `ShinAIProvider`）、纯播放脚本分支检查、App typecheck、SwiftLint（`--strict --quiet`）、密钥检查、出站审计、工程生成与未签名 Release 构建。HTTP 与 AI 客户端测试均通过注入 `URLSession` 与 `URLProtocol` 拦截，默认不访问真实网络。
+Mock 使用原创虚构数据和每次新建的临时数据库，不播放音频、不控制 Music、不访问真实网络，也不读写系统钥匙串中的 AI 凭据。`ci-local.sh` 执行七包单元测试（含 `ShinAIProvider`）、纯播放脚本分支检查、App typecheck、SwiftLint（`--strict --quiet`）、密钥检查、出站审计、工程生成与未签名 Release 构建。HTTP 与 AI 客户端测试均通过注入 `URLSession` 与 `URLProtocol` 拦截，默认不访问真实网络；`AppUpdateClientTests` 与 `AppUpdateInstallerTests` 同样通过注入 `URLSessionConfiguration`（`URLProtocol`）与 `AppUpdateProcessRunning` 离线隔离测试，不访问真实 GitHub 或替换真实应用。
 
 界面改动按范围运行以下检查。GUI 检查应串行执行，避免窗口焦点冲突；首次执行省略 `--skip-build`，之后可复用已构建的依赖，包装脚本仍会编译检查程序：
 

@@ -18,7 +18,8 @@ ShinApple 是 macOS 歌曲语言学习播放器。官方「音乐」App 负责�
 - `Packages/ShinMusicScript` 是唯一允许发送 Music Apple Events 的模块。UI 与服务层通过项目协议使用播放能力；固定脚本和受验证参数，不把歌词、歌名等用户文本拼接为可执行代码。除播放控制、曲库读取与音频入库外，亦支持经静态参数化 AppleScript Handler（`NSAppleEventDescriptor`）按用户显式触发或可选开关将本机纯文本歌词写入 Music.app 公开 `track.lyrics` 字段（写前检查已有自定义歌词防静默覆盖、写后回读校验，绝不抓取或存储 Apple 官方歌词）。
 - `Packages/ShinLyricsProvider` 是唯一允许访问在线歌词 HTTP 端点的歌词获取模块，端点 host 集中定义，限于 `music.163.com`、`interface3.music.163.com` 和 `lrclib.net`。只查询歌曲信息、歌词与翻译，匿名访问，不读存登录凭据，不绕过受限内容（LRCLIB 禁用 Cookie）。
 - `Packages/ShinAIProvider` 是唯一允许向用户配置的 OpenAI 兼容 HTTPS 或本机回环 HTTP 端点发起学习文本请求及 DeepSeek 网页搜索（`/v1/tools/search`、`/v1/tools/fetch`）的模块（仅 `OpenAICompatibleClient.swift` 允许持有与调用 `URLSession`）。API Key 仅存于 macOS 钥匙串（`com.shinapple.ai-credentials`），不进入本地库、日志、UserDefaults 或导出备份；提示词仅传递必要的歌词文本、译文与曲目名称，网页搜索仅传用户输入的歌名与歌手、须由用户显式触发并经两步选源与导入预览确认后落库（不编造时间戳），不读传音乐库清单或 Cookie。
-- `Packages/ShinAppServices/Sources/ShinAppServices/AudioLinkImportService.swift` 是唯一允许使用 `Foundation.Process` 的文件，仅用于通过参数数组（禁止 shell 拼接）调用本机安装的 `yt-dlp` 与 `ffmpeg` 完成链接音频下载、可选人工 CC 字幕提取（转 LRC，不抓自动机翻字幕，失败不阻断音频导入）、元数据写入及本地导入「音乐」资料库的前置准备；入库仍经 `Packages/ShinMusicScript` 的公开 Apple Events 完成。
+- `Packages/ShinAppServices/Sources/ShinAppServices/AppUpdateNetworkClient.swift` 是唯一允许访问 GitHub Releases 的应用更新网络客户端，集中 host 常量限于 `api.github.com`、`github.com`、`objects.githubusercontent.com`、`release-assets.githubusercontent.com` 和 `github-releases.githubusercontent.com`（仅 HTTPS、禁用 Cookie、校验重定向域名、强制 `sha256:` 摘要校验），Mock 模式完全离线。
+- `Foundation.Process` 在 `Packages/ShinAppServices` 中仅允许位于 `AudioLinkImportService.swift` 与 `AppUpdateInstaller.swift`：前者仅通过参数数组（禁止 shell 拼接）调用本机安装的 `yt-dlp` 与 `ffmpeg` 完成链接音频下载、可选人工 CC 字幕提取（转 LRC，不抓自动机翻字幕，失败不阻断音频导入）、元数据写入及本地导入「音乐」资料库的前置准备（入库仍经 `Packages/ShinMusicScript` 的公开 Apple Events 完成）；后者仅限 `/usr/bin/ditto`、`/usr/bin/hdiutil`、`/usr/bin/codesign` 与脱离主进程的静态参数化 `/bin/zsh` 原子替换脚本（绝不拼接路径），替换前验证 `CFBundleIdentifier`、版本、`codesign` 与盘面文件，保留本机歌词库、生词本、偏好与钥匙串并清理旧版本与应用安装包，绝不修改 `.build/`/`DerivedData/` 开发构建目录。
 - 仅按用户选择向 `yt-dlp` 透传 `--cookies-from-browser` 或 `--cookies` 文件路径，应用本身不读取、解析、日志输出或持久化 Cookie 内容。
 - 网易云歌词端点并非官方公开 API，LRCLIB 等外部歌词响应解析失败亦应明确报告，不能猜测返回结构。获取请求串行限速，自动获取只由用户配置的播放列表成员变化触发；无时间轴的纯文本歌词不得高置信自动落位。
 - 学习资料和获取结果只存本机，无云端、账号系统、遥测、上传或公共歌词库。备份为本地文件导出。
@@ -39,7 +40,7 @@ ShinApple 是 macOS 歌曲语言学习播放器。官方「音乐」App 负责�
 
 ## 验证与隐私
 
-- 本地源码按七个 Swift 包组织：`ShinAppleKit`（领域模型与协议）、`ShinLyricsEngine`（纯时间轴索引与分段查询）、`ShinAppleData`（GRDB/SQLite 存储、迁移与备份）、`ShinAppServices`（业务工作流、本机离线词典与链接音频/字幕导入）、`ShinMusicScript`（唯一 Music Apple Events 适配）、`ShinLyricsProvider`（唯一在线歌词 HTTP 获取：网易云与 LRCLIB）与 `ShinAIProvider`（唯一 OpenAI 兼容学习文本与 DeepSeek 网页搜索客户端及钥匙串凭据存储）。
+- 本地源码按七个 Swift 包组织：`ShinAppleKit`（领域模型与协议）、`ShinLyricsEngine`（纯时间轴索引与分段查询）、`ShinAppleData`（GRDB/SQLite 存储、迁移与备份）、`ShinAppServices`（业务工作流、本机离线词典、链接音频/字幕导入与 GitHub Releases 应用自动更新）、`ShinMusicScript`（唯一 Music Apple Events 适配）、`ShinLyricsProvider`（唯一在线歌词 HTTP 获取：网易云与 LRCLIB）与 `ShinAIProvider`（唯一 OpenAI 兼容学习文本与 DeepSeek 网页搜索客户端及钥匙串凭据存储）。
 - 测试、截图、示例只使用原创虚构内容；不提交真实用户歌词、音乐库清单、凭据或个人环境文件。HTTP 测试通过注入会话与 URLProtocol 拦截，默认不访问真实网络。
 - 系统接口有疑问时先查本机脚本词典和官方文档。终端脚本可用不代表打包 App 已获权限，相关变更分别验证终端与 App。
 - 执行适用的 lint、typecheck、单元测试、集成检查、GUI 检查和构建。真实 Music 授权、播放和在线接口联测不进入无人值守 CI；自动化通过不等于真实环境通过，未执行如实标注。

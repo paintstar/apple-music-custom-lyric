@@ -104,4 +104,15 @@ extension AppModel {
         // 原曲重新开始也可能是合法的上一曲/单曲循环结果；正常向前推进不能当作切歌成功。
         return newPosition < oldPosition
     }
+
+    /// 仅持有既有独立命令的任务句柄，完成即释放，退出时统一取消。
+    func launchPlaybackTask(_ operation: @escaping @MainActor () async -> Void) {
+        guard !isTerminating else { return }
+        let id = UUID()
+        playbackTasks[id] = Task { [weak self] in
+            defer { self?.playbackTasks[id] = nil }
+            guard !Task.isCancelled, self?.isTerminating == false else { return }
+            await operation()
+        }
+    }
 }

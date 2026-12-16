@@ -105,6 +105,7 @@ final class AppModel: ObservableObject {
     @Published var aiKeyPointsModel: AIKeyPointsModel?
     @Published var lyricsStudy: LyricsStudyModel?
     let appleMusicLyricsSync = AppleMusicLyricsSyncModel()
+    let appUpdate: AppUpdateModel
     /// 上一次由播放快照触发歌词查询的曲目键与 epoch。
     private var lastLyricsTrackKey: String?
     private var lastLyricsEpoch: Int?
@@ -124,7 +125,7 @@ final class AppModel: ObservableObject {
     /// 请求序号：丢弃过期的搜索响应。
     private var searchSequence = 0
     private var debounceTask: Task<Void, Never>?
-    private var playbackTasks: [UUID: Task<Void, Never>] = [:]
+    var playbackTasks: [UUID: Task<Void, Never>] = [:]
     private var lyricsRefreshTask: Task<Void, Never>?
     /// 当前歌词库的文件变更订阅；换库扩展安装，退出或释放时取消。
     var lyricsStoreChangesTask: Task<Void, Never>?
@@ -146,6 +147,7 @@ final class AppModel: ObservableObject {
         self.makeLyricsDatabase = makeLyricsDatabase ?? { try await LyricsDatabase.makeStore(isMock: isMock) }
         self.audioLinkImporter = audioLinkImporter
             ?? Self.makeDefaultAudioLinkImporter(isMock: isMock, controller: controller)
+        self.appUpdate = Self.makeAppUpdateModel(isMock: isMock)
     }
 
     deinit {
@@ -182,6 +184,7 @@ final class AppModel: ObservableObject {
                 await self.setupLyricsServices()
                 guard !self.isTerminating, !Task.isCancelled else { return }
                 if self.setup == .loading { self.setup = .ready }
+                self.startAppUpdate()
                 // 歌单自动获取：就绪后跑一轮快照 diff（未启用则无操作）。
                 await self.autoFetch?.refreshNow()
             }
@@ -468,6 +471,7 @@ extension AppModel {
         aiKeyPointsModel = nil
         lyricsStudy?.invalidate()
         appleMusicLyricsSync.invalidate()
+        terminateAppUpdate()
         lyricsPanel?.setAutoScrollSuspended(true)
         artworkStore.handleTrackChange(PlaybackSnapshot(), controller: controller)
         musicLibraryBrowser.cancelForTermination()
@@ -476,16 +480,5 @@ extension AppModel {
         waitingForTransportChange = nil
         pendingSeek = nil
         controller.dispose()
-    }
-
-    /// 仅持有既有独立命令的任务句柄，完成即释放，退出时统一取消。
-    func launchPlaybackTask(_ operation: @escaping @MainActor () async -> Void) {
-        guard !isTerminating else { return }
-        let id = UUID()
-        playbackTasks[id] = Task { [weak self] in
-            defer { self?.playbackTasks[id] = nil }
-            guard !Task.isCancelled, self?.isTerminating == false else { return }
-            await operation()
-        }
     }
 }

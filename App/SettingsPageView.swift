@@ -135,6 +135,8 @@ struct SettingsPageView: View {
             displaySection
         case .data:
             SettingsDataSectionView(isResourceManagementPresented: $isResourceManagementPresented)
+        case .about:
+            SettingsAboutUpdateView(updateModel: model.appUpdate)
         }
     }
 
