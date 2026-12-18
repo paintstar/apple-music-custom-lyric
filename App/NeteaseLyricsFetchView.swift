@@ -46,19 +46,6 @@ struct NeteaseLyricsFetchView: View {
                 selectedCandidateId = nil
             }
         }
-        .onChange(of: model.searchScope) { _, _ in
-            guard model.activeMode == .library, canSearch else { return }
-            let hasSearchedBefore: Bool
-            if case .candidates = model.phase {
-                hasSearchedBefore = true
-            } else {
-                hasSearchedBefore = model.alertMessage != nil
-            }
-            let hasTitle = !model.queryTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            if hasSearchedBefore && hasTitle {
-                Task { await model.search() }
-            }
-        }
         .onDisappear { model.cancel() }
     }
 
@@ -198,7 +185,7 @@ struct NeteaseLyricsFetchView: View {
             Text("来源")
                 .font(.caption)
                 .foregroundStyle(.secondary)
-            Picker("歌词来源", selection: $model.searchScope) {
+            Picker("歌词来源", selection: searchScopeBinding) {
                 ForEach(LyricsSearchScope.allCases) { scope in
                     Text(scope.displayName).tag(scope)
                 }
@@ -212,6 +199,15 @@ struct NeteaseLyricsFetchView: View {
         }
     }
 
+    private var searchScopeBinding: Binding<LyricsSearchScope> {
+        Binding(
+            get: { model.searchScope },
+            set: { scope in
+                Task { await model.selectSearchScope(scope) }
+            }
+        )
+    }
+
     private var idleContent: some View {
         VStack(spacing: 10) {
             if case .searching = model.phase {
@@ -221,24 +217,55 @@ struct NeteaseLyricsFetchView: View {
                         .foregroundStyle(.secondary)
                 }
             } else {
-                Text("输入歌名（可加歌手）同时搜索网易云与 LRCLIB 歌词库。\n同名歌曲较多，请按来源、歌手和时长核对候选。")
+                Text(idleGuidanceText)
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
-                if model.alertMessage != nil {
-                    webSearchFallbackButton
+                if model.alertMessage != nil && model.hasAttemptedLibrarySearch {
+                    fallbackActionButtons
                 }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
     }
 
+    private var idleGuidanceText: String {
+        switch model.searchScope {
+        case .netease:
+            return "输入歌名（可加歌手）优先搜索网易云歌词库。\n若未找到或需要欧美同步词，可切换至 LRCLIB 备选或 DeepSeek 网页搜索。"
+        case .lrclib:
+            return "当前使用 LRCLIB 备选歌词库，候选会展示正文首句预览。\n若遇到罗马音歌词，建议切回网易云或使用 DeepSeek 网页搜索。"
+        case .all:
+            return "同时搜索网易云与 LRCLIB 歌词库（同分优先网易云，疑似罗马音自动降权）。\n同名歌曲较多，请按来源、歌手、时长与正文预览核对候选。"
+        }
+    }
+
     private var searchingStatusText: String {
         switch model.searchScope {
-        case .all: return "正在搜索网易云与 LRCLIB 歌词库……"
         case .netease: return "正在搜索网易云音乐……"
         case .lrclib: return "正在搜索 LRCLIB 歌词库……"
+        case .all: return "正在搜索网易云与 LRCLIB 歌词库……"
         }
+    }
+
+    private var fallbackActionButtons: some View {
+        HStack(spacing: 8) {
+            if model.searchScope == .netease {
+                lrclibFallbackButton
+            }
+            webSearchFallbackButton
+        }
+    }
+
+    private var lrclibFallbackButton: some View {
+        Button {
+            Task { await model.switchToLRCLibAndSearch() }
+        } label: {
+            Label("试试 LRCLIB 备选", systemImage: "text.quote")
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .disabled(!canSearch || isActiveModeSearching)
     }
 
     private var webSearchFallbackButton: some View {
@@ -261,10 +288,13 @@ struct NeteaseLyricsFetchView: View {
             Spacer(minLength: 0)
         }
     }
+}
+
+private extension NeteaseLyricsFetchView {
 
     // MARK: - 候选列表
 
-    private func candidateList(_ ranked: [RankedOnlineCandidate]) -> some View {
+    func candidateList(_ ranked: [RankedOnlineCandidate]) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             if let note = model.searchFallbackNote {
                 HStack(spacing: 4) {
@@ -275,58 +305,73 @@ struct NeteaseLyricsFetchView: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             }
-            if ranked.isEmpty {
-                VStack(spacing: 10) {
-                    Text("没有搜到匹配的歌词候选。")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                    webSearchFallbackButton
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
-            } else {
-                Text("候选（按匹配度排序，请核对来源、歌手与时长）")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 6) {
-                        ForEach(ranked) { item in
-                            OnlineLyricsCandidateRow(
-                                item: item,
-                                localDurationMs: model.matchQuery.durationMs,
-                                isSelected: selectedCandidateId == item.candidate.id,
-                                onSelect: { selectedCandidateId = item.candidate.id },
-                                onDoubleClick: {
-                                    guard canSearch else { return }
-                                    Task { await model.deliver(item) }
-                                }
-                            )
-                        }
+            Text("候选（按匹配度排序，请核对来源、歌手、时长与正文预览）")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 6) {
+                    ForEach(ranked) { item in
+                        OnlineLyricsCandidateRow(
+                            item: item,
+                            localDurationMs: model.matchQuery.durationMs,
+                            isSelected: selectedCandidateId == item.candidate.id,
+                            onSelect: { selectedCandidateId = item.candidate.id },
+                            onDoubleClick: {
+                                guard canSearch else { return }
+                                Task { await model.deliver(item) }
+                            }
+                        )
                     }
                 }
-                .frame(maxHeight: .infinity)
-                HStack {
-                    Button("没找到？试试 DeepSeek 网页搜索 →") {
+            }
+            .frame(maxHeight: .infinity)
+            candidateFooter(ranked)
+        }
+    }
+
+    func candidateFooter(_ ranked: [RankedOnlineCandidate]) -> some View {
+        HStack {
+            if model.searchScope == .netease {
+                HStack(spacing: 4) {
+                    Text("没找到？")
+                        .foregroundStyle(.secondary)
+                    Button("试试 LRCLIB") {
+                        Task { await model.switchToLRCLibAndSearch() }
+                    }
+                    .buttonStyle(.link)
+                    .disabled(!canSearch || isActiveModeSearching)
+                    Text("·")
+                        .foregroundStyle(.secondary)
+                    Button("DeepSeek 网页搜索 →") {
                         model.switchToWebSearchAndSearch()
                     }
                     .buttonStyle(.link)
-                    .font(.caption)
-                    Spacer()
-                    Button("获取歌词") {
-                        guard let id = selectedCandidateId,
-                              let item = ranked.first(where: { $0.candidate.id == id }) else { return }
-                        Task { await model.deliver(item) }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(selectedCandidateId == nil)
+                    .disabled(!canSearch)
                 }
+                .font(.caption)
+            } else {
+                Button("没找到？试试 DeepSeek 网页搜索 →") {
+                    model.switchToWebSearchAndSearch()
+                }
+                .buttonStyle(.link)
+                .font(.caption)
+                .disabled(!canSearch)
             }
+            Spacer()
+            Button("获取歌词") {
+                guard let id = selectedCandidateId,
+                      let item = ranked.first(where: { $0.candidate.id == id }) else { return }
+                Task { await model.deliver(item) }
+            }
+            .buttonStyle(.borderedProminent)
+            .keyboardShortcut(.defaultAction)
+            .disabled(selectedCandidateId == nil)
         }
     }
 
     // MARK: - 取词与完成态
 
-    private func fetchingContent(_ candidate: OnlineLyricsCandidate) -> some View {
+    func fetchingContent(_ candidate: OnlineLyricsCandidate) -> some View {
         VStack(spacing: 10) {
             ProgressView().controlSize(.regular)
             Text("正在从 \(candidate.source.displayName) 获取《\(candidate.title)》的歌词……")
@@ -335,7 +380,7 @@ struct NeteaseLyricsFetchView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private var deliveredContent: some View {
+    var deliveredContent: some View {
         VStack(spacing: 10) {
             Image(systemName: "checkmark.circle")
                 .font(.system(size: 32))
@@ -344,111 +389,5 @@ struct NeteaseLyricsFetchView: View {
                 .foregroundStyle(.secondary)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-}
-
-/// 歌词库单条候选行（含来源胶囊、同步状态标识、匹配置信度与时长对照）。
-private struct OnlineLyricsCandidateRow: View {
-    let item: RankedOnlineCandidate
-    let localDurationMs: Int64?
-    let isSelected: Bool
-    let onSelect: () -> Void
-    let onDoubleClick: () -> Void
-
-    var body: some View {
-        HStack(spacing: 10) {
-            Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(item.candidate.title)
-                        .lineLimit(1)
-                    sourceBadge(item.candidate.source)
-                    if let syncState = item.candidate.hasSyncedLyrics {
-                        syncStatusBadge(isSynced: syncState)
-                    }
-                    confidenceBadge(item.score.confidence)
-                }
-                HStack(spacing: 8) {
-                    Text(item.candidate.artistLine.isEmpty ? "（无歌手信息）" : item.candidate.artistLine)
-                    if let album = item.candidate.album {
-                        Text("· \(album)")
-                    }
-                    if let text = durationLine {
-                        Text("· \(text)")
-                    }
-                }
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                if let aliasLine = item.candidate.aliasLine {
-                    Text(aliasLine)
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
-                        .lineLimit(1)
-                }
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
-        .background(
-            RoundedRectangle(cornerRadius: 8)
-                .fill(isSelected ? Color.accentColor.opacity(0.12) : Color.clear)
-        )
-        .contentShape(Rectangle())
-        .onTapGesture(count: 2) {
-            onSelect()
-            onDoubleClick()
-        }
-        .onTapGesture { onSelect() }
-    }
-
-    private func sourceBadge(_ source: LyricsProviderSource) -> some View {
-        let tint: Color = source == .netease ? .blue : .teal
-        return Text(source.displayName)
-            .font(.caption2)
-            .padding(.horizontal, 5)
-            .padding(.vertical, 1)
-            .background(Capsule().fill(tint.opacity(0.16)))
-            .foregroundStyle(tint)
-    }
-
-    private func syncStatusBadge(isSynced: Bool) -> some View {
-        let tint: Color = isSynced ? .mint : .secondary
-        return Text(isSynced ? "同步" : "纯文本")
-            .font(.caption2)
-            .padding(.horizontal, 5)
-            .padding(.vertical, 1)
-            .background(Capsule().fill(tint.opacity(0.16)))
-            .foregroundStyle(tint)
-    }
-
-    private func confidenceBadge(_ confidence: MatchConfidence) -> some View {
-        let tint = badgeColor(confidence)
-        return Text(confidence.displayName)
-            .font(.caption2)
-            .padding(.horizontal, 5)
-            .padding(.vertical, 1)
-            .background(Capsule().fill(tint.opacity(0.16)))
-            .foregroundStyle(tint)
-    }
-
-    private func badgeColor(_ confidence: MatchConfidence) -> Color {
-        switch confidence {
-        case .high: return .green
-        case .medium: return .orange
-        case .low: return .secondary
-        }
-    }
-
-    /// 时长对照行：本地已知时长时显示差值，否则显示候选自身时长。
-    private var durationLine: String? {
-        guard let remote = item.candidate.durationMs else { return nil }
-        if let local = localDurationMs {
-            let delta = abs(local - remote)
-            return "时长差 \(String(format: "%.1f", Double(delta) / 1000))s"
-        }
-        return "时长 \(String(format: "%.1f", Double(remote) / 1000))s"
     }
 }

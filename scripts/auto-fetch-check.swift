@@ -140,23 +140,202 @@ private struct FixtureFetchService: LyricsFetchServicing {
         configuration.timeoutIntervalForResource = 20
         client = NeteaseLyricsClient(session: URLSession(configuration: configuration), minimumRequestInterval: 0)
     }
-    func searchSongs(query: String) async throws -> [NeteaseSongCandidate] { try await client.searchSongs(query: query) }
-    func fetchLyrics(songId: Int64) async throws -> NeteaseLyrics {
-        fixture.selectSong(songId)
-        return try await client.fetchLyrics(songId: songId)
+
+    func searchOnlineSongs(
+        query: String,
+        title: String,
+        artist: String?,
+        source: LyricsProviderSource
+    ) async throws -> [OnlineLyricsCandidate] {
+        switch source {
+        case .netease:
+            do {
+                return try await client.searchSongs(query: query).map(OnlineLyricsCandidate.init(netease:))
+            } catch let error as NeteaseLyricsError {
+                throw OnlineLyricsError(netease: error)
+            }
+        case .lrclib:
+            throw OnlineLyricsError.noResults
+        }
+    }
+
+    func fetchOnlineLyrics(for candidate: OnlineLyricsCandidate) async throws -> OnlineLyricsPayload {
+        switch candidate.source {
+        case .netease:
+            fixture.selectSong(candidate.songId)
+            do {
+                return OnlineLyricsPayload(netease: try await client.fetchLyrics(songId: candidate.songId))
+            } catch let error as NeteaseLyricsError {
+                throw OnlineLyricsError(netease: error)
+            }
+        case .lrclib:
+            throw OnlineLyricsError.noLyrics
+        }
     }
 }
 
 private actor ManualSearchFixture: LyricsFetchServicing {
-    private(set) var keywords: [String] = []
-    let candidates: [NeteaseSongCandidate]
-    init(candidates: [NeteaseSongCandidate] = []) { self.candidates = candidates }
-    func searchSongs(query: String) async throws -> [NeteaseSongCandidate] {
-        keywords.append(query)
-        return candidates
+    struct SearchRequest: Equatable, Sendable {
+        let source: LyricsProviderSource
+        let query: String
     }
-    func fetchLyrics(songId: Int64) async throws -> NeteaseLyrics {
-        NeteaseLyrics(songId: songId, originalLRC: "[00:01.000]原创纸舟沿岸出发", translatedLRC: nil)
+
+    private(set) var requests: [SearchRequest] = []
+    private(set) var fetchedRefs: [String] = []
+    var keywords: [String] { requests.map(\.query) }
+    let candidatesBySource: [LyricsProviderSource: [OnlineLyricsCandidate]]
+    let payloadsByRef: [String: OnlineLyricsPayload]
+    let searchErrorsBySource: [LyricsProviderSource: any Error]
+    let fetchErrorsByRef: [String: any Error]
+
+    init(
+        candidates: [OnlineLyricsCandidate] = [],
+        lrclibCandidates: [OnlineLyricsCandidate] = [],
+        payloadsByRef: [String: OnlineLyricsPayload] = [:],
+        searchErrorsBySource: [LyricsProviderSource: any Error] = [:],
+        fetchErrorsByRef: [String: any Error] = [:]
+    ) {
+        var map: [LyricsProviderSource: [OnlineLyricsCandidate]] = [:]
+        if !candidates.isEmpty { map[.netease] = candidates }
+        if !lrclibCandidates.isEmpty { map[.lrclib] = lrclibCandidates }
+        self.candidatesBySource = map
+        self.payloadsByRef = payloadsByRef
+        self.searchErrorsBySource = searchErrorsBySource
+        self.fetchErrorsByRef = fetchErrorsByRef
+    }
+
+    func searchOnlineSongs(
+        query: String,
+        title: String,
+        artist: String?,
+        source: LyricsProviderSource
+    ) async throws -> [OnlineLyricsCandidate] {
+        requests.append(SearchRequest(source: source, query: query))
+        if let error = searchErrorsBySource[source] {
+            throw error
+        }
+        let items = candidatesBySource[source] ?? []
+        if items.isEmpty { throw OnlineLyricsError.noResults }
+        return items
+    }
+
+    func fetchOnlineLyrics(for candidate: OnlineLyricsCandidate) async throws -> OnlineLyricsPayload {
+        fetchedRefs.append(candidate.externalRef)
+        if let error = fetchErrorsByRef[candidate.externalRef] {
+            throw error
+        }
+        if let payload = payloadsByRef[candidate.externalRef] {
+            return payload
+        }
+        if let synced = candidate.prefetchedSyncedLyrics, !synced.isEmpty {
+            return OnlineLyricsPayload(
+                source: candidate.source,
+                externalRef: candidate.externalRef,
+                originalLRC: synced,
+                translatedLRC: nil,
+                isSynced: true
+            )
+        }
+        return OnlineLyricsPayload(
+            source: candidate.source,
+            externalRef: candidate.externalRef,
+            originalLRC: "[00:01.000]原创纸舟沿岸出发",
+            translatedLRC: nil,
+            isSynced: true
+        )
+    }
+}
+
+private actor SuspendableSearchFixture: LyricsFetchServicing {
+    private let neteaseCandidates: [OnlineLyricsCandidate]
+    private let lrclibCandidates: [OnlineLyricsCandidate]
+    private var heldContinuation: CheckedContinuation<[OnlineLyricsCandidate], any Error>?
+    private(set) var requests: [ManualSearchFixture.SearchRequest] = []
+    var hasHeldNeteaseSearch: Bool { heldContinuation != nil }
+
+    init(neteaseCandidates: [OnlineLyricsCandidate], lrclibCandidates: [OnlineLyricsCandidate]) {
+        self.neteaseCandidates = neteaseCandidates
+        self.lrclibCandidates = lrclibCandidates
+    }
+
+    func searchOnlineSongs(
+        query: String,
+        title: String,
+        artist: String?,
+        source: LyricsProviderSource
+    ) async throws -> [OnlineLyricsCandidate] {
+        requests.append(.init(source: source, query: query))
+        switch source {
+        case .netease:
+            return try await withCheckedThrowingContinuation { continuation in
+                heldContinuation = continuation
+            }
+        case .lrclib:
+            return lrclibCandidates
+        }
+    }
+
+    func releaseNeteaseSearch() throws {
+        guard let continuation = heldContinuation else {
+            throw CheckError.failed("网易云搜索未进入挂起点")
+        }
+        heldContinuation = nil
+        continuation.resume(returning: neteaseCandidates)
+    }
+
+    func fetchOnlineLyrics(for candidate: OnlineLyricsCandidate) async throws -> OnlineLyricsPayload {
+        throw OnlineLyricsError.noLyrics
+    }
+}
+
+private actor SuspendableManualGuardFixture: LyricsFetchServicing {
+    private let lrclibCandidates: [OnlineLyricsCandidate]
+    private let payload: OnlineLyricsPayload
+    private var heldSearch: CheckedContinuation<[OnlineLyricsCandidate], any Error>?
+    private var heldFetch: CheckedContinuation<OnlineLyricsPayload, any Error>?
+    private(set) var requests: [ManualSearchFixture.SearchRequest] = []
+    private(set) var fetchCount = 0
+    var hasHeldSearch: Bool { heldSearch != nil }
+    var hasHeldFetch: Bool { heldFetch != nil }
+
+    init(lrclibCandidates: [OnlineLyricsCandidate], payload: OnlineLyricsPayload) {
+        self.lrclibCandidates = lrclibCandidates
+        self.payload = payload
+    }
+
+    func searchOnlineSongs(
+        query: String,
+        title: String,
+        artist: String?,
+        source: LyricsProviderSource
+    ) async throws -> [OnlineLyricsCandidate] {
+        requests.append(.init(source: source, query: query))
+        return try await withCheckedThrowingContinuation { continuation in
+            heldSearch = continuation
+        }
+    }
+
+    func releaseSearch() throws {
+        guard let continuation = heldSearch else {
+            throw CheckError.failed("手动搜索未进入挂起点")
+        }
+        heldSearch = nil
+        continuation.resume(returning: lrclibCandidates)
+    }
+
+    func fetchOnlineLyrics(for candidate: OnlineLyricsCandidate) async throws -> OnlineLyricsPayload {
+        fetchCount += 1
+        return try await withCheckedThrowingContinuation { continuation in
+            heldFetch = continuation
+        }
+    }
+
+    func releaseFetch() throws {
+        guard let continuation = heldFetch else {
+            throw CheckError.failed("手动取词未进入挂起点")
+        }
+        heldFetch = nil
+        continuation.resume(returning: payload)
     }
 }
 
@@ -184,6 +363,14 @@ private struct AutoFetchCheck {
         let clock = ContinuousClock()
         let deadline = clock.now + .seconds(10)
         while !condition() {
+            if clock.now >= deadline { throw CheckError.failed("等待超时：\(message)") }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+    }
+    @MainActor static func waitAsync(_ message: String, until condition: () async -> Bool) async throws {
+        let clock = ContinuousClock()
+        let deadline = clock.now + .seconds(10)
+        while !(await condition()) {
             if clock.now >= deadline { throw CheckError.failed("等待超时：\(message)") }
             try await Task.sleep(for: .milliseconds(5))
         }
@@ -488,8 +675,8 @@ private struct AutoFetchCheck {
             try require(model.matchQuery == query && model.target == target, "回填清理改写了原始匹配或导入目标")
         }
         let returned = [
-            NeteaseSongCandidate(songId: 1070, title: "原创晨岸 (Live)", artists: ["纸舟乐队"], durationMs: 20_000),
-            NeteaseSongCandidate(songId: 1071, title: "原创晨岸 [翻唱]", artists: ["纸舟乐队"], durationMs: 20_000)
+            OnlineLyricsCandidate(source: .netease, songId: 1070, title: "原创晨岸 (Live)", artists: ["纸舟乐队"], durationMs: 20_000),
+            OnlineLyricsCandidate(source: .netease, songId: 1071, title: "原创晨岸 [翻唱]", artists: ["纸舟乐队"], durationMs: 20_000)
         ]
         let service = ManualSearchFixture(candidates: returned)
         let model = NeteaseLyricsFetchModel(
@@ -606,6 +793,764 @@ private struct AutoFetchCheck {
         print("PASS 当前歌词在批量获取尚未完成时即时显示，后续取消不遗留无歌词状态")
     }
 
+    @MainActor static func manualFetchDefaultsToNeteaseAndLRCLibFallback() async throws {
+        let neteaseCandidate = OnlineLyricsCandidate(
+            source: .netease, songId: 7001, title: "原创晚舟", artists: ["纸灯乐团"], durationMs: 210_000
+        )
+        let lrclibCandidate = OnlineLyricsCandidate(
+            source: .lrclib, songId: 7002, title: "原创晚舟", artists: ["纸灯乐团"], durationMs: 210_000,
+            hasSyncedLyrics: true,
+            prefetchedSyncedLyrics: "[00:01.000]晚风拂过虚构长堤\n[00:05.000]纸灯照亮静止港湾"
+        )
+        let service = ManualSearchFixture(candidates: [neteaseCandidate], lrclibCandidates: [lrclibCandidate])
+        let model = NeteaseLyricsFetchModel(
+            service: service,
+            matchQuery: LyricsMatchQuery(title: "原创晚舟", artist: "纸灯乐团", durationMs: 210_000),
+            target: ImportSessionTarget(trackKey: "music-script:persistent:FA000080", titleHint: "原创晚舟")
+        )
+        try require(model.searchScope == .netease, "手动在线获取默认搜索范围应为网易云")
+        try require(!model.hasAttemptedLibrarySearch, "初始不应标记为已发起歌词库搜索")
+
+        // 未搜词前预选来源仅更新 scope，不发网络请求。
+        await model.selectSearchScope(.lrclib)
+        try require(model.searchScope == .lrclib && !model.hasAttemptedLibrarySearch, "未搜索前切换来源仅应预选")
+        try require(await service.requests.isEmpty, "未搜索前预选来源不得发起网络请求")
+        await model.selectSearchScope(.netease)
+        let requestsAfterPreselect = await service.requests
+        try require(model.searchScope == .netease && requestsAfterPreselect.isEmpty, "切回网易云预选仍不得发请求")
+
+        await model.search()
+        try require(model.hasAttemptedLibrarySearch, "非空搜索后应标记 hasAttemptedLibrarySearch")
+        try require(
+            await service.requests == [.init(source: .netease, query: "原创晚舟 纸灯乐团")],
+            "默认搜索应仅请求网易云一次"
+        )
+        guard case let .candidates(initialRanked) = model.phase,
+              initialRanked.map(\.candidate) == [neteaseCandidate] else {
+            throw CheckError.failed("默认搜索未返回网易云候选")
+        }
+
+        await model.switchToLRCLibAndSearch()
+        try require(model.searchScope == .lrclib, "一键切换备选后搜索范围应变为 LRCLIB")
+        try require(
+            await service.requests == [
+                .init(source: .netease, query: "原创晚舟 纸灯乐团"),
+                .init(source: .lrclib, query: "原创晚舟 纸灯乐团")
+            ],
+            "切换至 LRCLIB 备选应仅新增一次 LRCLIB 请求"
+        )
+        guard case let .candidates(lrclibRanked) = model.phase,
+              lrclibRanked.map(\.candidate) == [lrclibCandidate] else {
+            throw CheckError.failed("切换备选后未返回 LRCLIB 候选")
+        }
+
+        await model.selectSearchScope(.all)
+        try require(model.searchScope == .all, "切换全部来源后 searchScope 应变为 .all")
+        try require(
+            await service.requests.count == 4,
+            "在候选态切换至全部来源应新增网易云与 LRCLIB 两次请求"
+        )
+        guard case let .candidates(allRanked) = model.phase,
+              allRanked.map(\.candidate) == [neteaseCandidate, lrclibCandidate] else {
+            throw CheckError.failed("全部来源未按同分优先网易云返回双源候选")
+        }
+
+        await model.selectSearchScope(.all)
+        try require(await service.requests.count == 4, "重复选择相同来源不得发起多余请求")
+
+        let mockLRCLib = try await MockLyricsFetchService().searchOnlineSongs(
+            query: "模拟歌曲", title: "模拟歌曲", artist: "演示歌手一", source: .lrclib
+        )
+        try require(mockLRCLib.contains { $0.hasSyncedLyrics == true && !$0.isSuspectedRomajiLyrics && $0.lyricsPreview != nil },
+                    "Mock LRCLIB 缺少正常同步预览候选")
+        try require(mockLRCLib.contains { $0.hasSyncedLyrics == false && $0.lyricsPreview != nil },
+                    "Mock LRCLIB 缺少无时间轴候选")
+        try require(mockLRCLib.contains { $0.isSuspectedRomajiLyrics && $0.lyricsPreview != nil },
+                    "Mock LRCLIB 缺少疑似日语罗马音候选")
+        print("PASS 手动获取默认仅搜网易云，切源状态机预选与重搜均不重发多余请求")
+    }
+
+    @MainActor static func scopeSwitchDuringSearchingDiscardsStaleResults() async throws {
+        let neteaseCandidate = OnlineLyricsCandidate(
+            source: .netease, songId: 7101, title: "原创潮汐灯", artists: ["纸灯乐团"], durationMs: 210_000
+        )
+        let lrclibCandidate = OnlineLyricsCandidate(
+            source: .lrclib, songId: 7102, title: "原创潮汐灯", artists: ["纸灯乐团"], durationMs: 210_000,
+            hasSyncedLyrics: true,
+            prefetchedSyncedLyrics: "[00:01.000]原创潮汐灯亮在海岸\n[00:05.000]温柔风声拂过长堤"
+        )
+        let service = SuspendableSearchFixture(
+            neteaseCandidates: [neteaseCandidate],
+            lrclibCandidates: [lrclibCandidate]
+        )
+        let model = NeteaseLyricsFetchModel(
+            service: service,
+            matchQuery: LyricsMatchQuery(title: "原创潮汐灯", artist: "纸灯乐团", durationMs: 210_000),
+            target: ImportSessionTarget(trackKey: "music-script:persistent:FA000089", titleHint: "原创潮汐灯")
+        )
+
+        let staleSearch = Task { await model.search() }
+        try await waitAsync("网易云搜索已挂起") { await service.hasHeldNeteaseSearch }
+        try require(model.phase == .searching && model.searchScope == .netease, "挂起期间应处于网易云搜索态")
+
+        await model.selectSearchScope(.lrclib)
+        try require(model.searchScope == .lrclib, "搜索中切源后 searchScope 应立即更新为 LRCLIB")
+        guard case let .candidates(lrclibRanked) = model.phase,
+              lrclibRanked.map(\.candidate) == [lrclibCandidate] else {
+            throw CheckError.failed("搜索中切源后未返回 LRCLIB 候选")
+        }
+
+        try await service.releaseNeteaseSearch()
+        await staleSearch.value
+        try require(model.searchScope == .lrclib, "放行旧请求后 searchScope 被意外改写")
+        guard case let .candidates(finalRanked) = model.phase,
+              finalRanked.map(\.candidate) == [lrclibCandidate] else {
+            throw CheckError.failed("旧网易云搜索结果未按 generation 丢弃，串台覆盖了 LRCLIB 候选")
+        }
+        print("PASS 搜索挂起期间切换来源不串台，旧来源返回结果被 generation 准确丢弃")
+    }
+
+    @MainActor static func emptyTitleScopeSwitchAndFallbackResetState() async throws {
+        let neteaseCandidate = OnlineLyricsCandidate(
+            source: .netease, songId: 7201, title: "原创晚风集", artists: ["纸灯乐团"], durationMs: 205_000
+        )
+        let lrclibCandidate = OnlineLyricsCandidate(
+            source: .lrclib, songId: 7202, title: "原创晚风集", artists: ["纸灯乐团"], durationMs: 205_000,
+            hasSyncedLyrics: true,
+            prefetchedSyncedLyrics: "[00:01.000]原创晚风吹过旧岸\n[00:05.000]月光留在纸页之间"
+        )
+        let service = ManualSearchFixture(candidates: [neteaseCandidate], lrclibCandidates: [lrclibCandidate])
+        let model = NeteaseLyricsFetchModel(
+            service: service,
+            matchQuery: LyricsMatchQuery(title: "原创晚风集", artist: "纸灯乐团", durationMs: 205_000),
+            target: ImportSessionTarget(trackKey: "music-script:persistent:FA000090", titleHint: "原创晚风集")
+        )
+
+        await model.search()
+        guard case .candidates = model.phase else { throw CheckError.failed("首次搜索应进入候选态") }
+        try require(model.hasAttemptedLibrarySearch, "首次有效搜索后 hasAttemptedLibrarySearch 应为 true")
+
+        model.queryTitle = "   \t "
+        await model.switchToLRCLibAndSearch()
+        try require(model.searchScope == .lrclib, "空歌名一键切换备选后 scope 应更新为 LRCLIB")
+        try require(model.phase == .idle, "空歌名切换备选未清理旧候选")
+        try require(model.alertMessage == OnlineLyricsError.emptyQuery.userMessage, "空歌名切换备选未设置空词提示")
+        try require(!model.hasAttemptedLibrarySearch, "空歌名校验失败不得残留 hasAttemptedLibrarySearch")
+        try require(await service.requests.count == 1, "空歌名切换备选不应发起新网络请求")
+
+        model.queryTitle = "原创晚风集"
+        await model.search()
+        guard case .candidates = model.phase else { throw CheckError.failed("恢复歌名后应重新进入候选态") }
+        try require(model.hasAttemptedLibrarySearch, "恢复歌名重搜后 hasAttemptedLibrarySearch 应为 true")
+
+        model.queryTitle = "\n "
+        await model.selectSearchScope(.all)
+        try require(model.searchScope == .all, "空歌名切至全部来源后 scope 应更新为 .all")
+        try require(model.phase == .idle, "空歌名切源未重置为空闲态")
+        try require(model.alertMessage == OnlineLyricsError.emptyQuery.userMessage, "空歌名切源未提示输入歌名")
+        try require(!model.hasAttemptedLibrarySearch, "空歌名切源后 hasAttemptedLibrarySearch 应复位为 false")
+        try require(await service.requests.count == 2, "空歌名切源不得发起新网络请求")
+
+        model.queryTitle = "原创晚风集"
+        await model.search()
+        model.cancel()
+        try require(model.phase == .idle && !model.hasAttemptedLibrarySearch, "cancel() 未复位 hasAttemptedLibrarySearch")
+        print("PASS 空歌名边界清空旧候选并复位 hasAttemptedLibrarySearch，不误触发备选回退按钮")
+    }
+
+    @MainActor static func autoFetchPendingFiltersRomajiRecommendation(_ root: URL) async throws {
+        let romajiLRC = """
+        [00:01.000]Yoru no kaze ga kokoro ni fukeba
+        [00:05.200]Shizuka na yume wo zutto miteiru
+        [00:09.600]Ashita no sora wa kitto hareru yo
+        """
+
+        // 1) 网易云低置信跨语种真词（50 分）+ LRCLIB 罗马音（45 分）→ 待确认推荐网易云真词。
+        let crossLangTrack = MusicLibraryTrack(
+            persistentID: "FA000083", title: "Haru no Akari", artist: "原创歌手甲", durationMs: 200_000
+        )
+        let neteaseReal = OnlineLyricsCandidate(
+            source: .netease, songId: 8301, title: "原创春灯", artists: ["原创歌手甲"], durationMs: 202_000
+        )
+        let lrclibRomaji = OnlineLyricsCandidate(
+            source: .lrclib, songId: 8302, title: "Haru no Akari", artists: ["原创歌手甲"], durationMs: 200_000,
+            hasSyncedLyrics: true, prefetchedSyncedLyrics: romajiLRC
+        )
+        let crossQuery = LyricsMatchQuery(
+            title: crossLangTrack.title, artist: crossLangTrack.artist, durationMs: crossLangTrack.durationMs
+        )
+        try require(LyricsMatchRanker.score(candidate: neteaseReal, query: crossQuery).totalScore == 50,
+                    "夹具错误：跨语种真词候选应为 50 分")
+        try require(LyricsMatchRanker.score(candidate: lrclibRomaji, query: crossQuery).totalScore == 45,
+                    "夹具错误：罗马音候选应为 45 分")
+
+        let mixedStore = try makeStore(root, "pending-filter-mixed")
+        let mixedModel = AutoFetchModel(
+            store: mixedStore,
+            library: FixtureLibrary(["A": [crossLangTrack]]),
+            fetchService: ManualSearchFixture(candidates: [neteaseReal], lrclibCandidates: [lrclibRomaji])
+        )
+        try await configure(mixedModel, playlists: ["A"])
+        await mixedModel.refreshNow()
+        try require(try await mixedStore.document(forTrackKey: crossLangTrack.trackRef) == nil,
+                    "低置信候选不应自动落位")
+        guard let mixedPending = mixedModel.pendingItems.first(where: { $0.trackKey == crossLangTrack.trackRef }) else {
+            throw CheckError.failed("跨语种低置信场景未进入待确认列表")
+        }
+        try require(mixedPending.topCandidateTitle == "原创春灯" && mixedPending.topCandidateArtist == "原创歌手甲",
+                    "有非罗马音候选时应推荐网易云真词")
+
+        // 2) 网易云更低分真词（30 分，无时长）+ LRCLIB 罗马音（45 分）→ 依然跳过罗马音推荐网易云真词。
+        let lowerScoreTrack = MusicLibraryTrack(
+            persistentID: "FA000084", title: "Kaze no Michi", artist: "原创歌手甲", durationMs: 200_000
+        )
+        let neteaseLower = OnlineLyricsCandidate(
+            source: .netease, songId: 8401, title: "原创风路", artists: ["原创歌手甲"], durationMs: nil
+        )
+        let lrclibHigherRomaji = OnlineLyricsCandidate(
+            source: .lrclib, songId: 8402, title: "Kaze no Michi", artists: ["原创歌手甲"], durationMs: 200_000,
+            hasSyncedLyrics: true, prefetchedSyncedLyrics: romajiLRC
+        )
+        let lowerQuery = LyricsMatchQuery(
+            title: lowerScoreTrack.title, artist: lowerScoreTrack.artist, durationMs: lowerScoreTrack.durationMs
+        )
+        try require(LyricsMatchRanker.score(candidate: neteaseLower, query: lowerQuery).totalScore == 30
+                    && LyricsMatchRanker.score(candidate: lrclibHigherRomaji, query: lowerQuery).totalScore == 45,
+                    "夹具错误：低分真词应低于罗马音得分以验证跳过逻辑")
+        let lowerStore = try makeStore(root, "pending-filter-lower-real")
+        let lowerModel = AutoFetchModel(
+            store: lowerStore,
+            library: FixtureLibrary(["A": [lowerScoreTrack]]),
+            fetchService: ManualSearchFixture(candidates: [neteaseLower], lrclibCandidates: [lrclibHigherRomaji])
+        )
+        try await configure(lowerModel, playlists: ["A"])
+        await lowerModel.refreshNow()
+        guard let lowerPending = lowerModel.pendingItems.first(where: { $0.trackKey == lowerScoreTrack.trackRef }) else {
+            throw CheckError.failed("低分真词场景未进入待确认列表")
+        }
+        try require(lowerPending.topCandidateTitle == "原创风路", "即使罗马音分数更高，待确认仍应跳过罗马音推荐真词")
+
+        // 3) 仅有 LRCLIB 罗马音候选 → topCandidateTitle 必须为 nil。
+        let romajiOnlyTrack = MusicLibraryTrack(
+            persistentID: "FA000085", title: "Yoru no Fune", artist: "原创歌手甲", durationMs: 200_000
+        )
+        let romajiOnlyCandidate = OnlineLyricsCandidate(
+            source: .lrclib, songId: 8501, title: "Yoru no Fune", artists: ["原创歌手甲"], durationMs: 200_000,
+            hasSyncedLyrics: true, prefetchedSyncedLyrics: romajiLRC
+        )
+        let romajiOnlyStore = try makeStore(root, "pending-filter-romaji-only")
+        let romajiOnlyModel = AutoFetchModel(
+            store: romajiOnlyStore,
+            library: FixtureLibrary(["A": [romajiOnlyTrack]]),
+            fetchService: ManualSearchFixture(candidates: [], lrclibCandidates: [romajiOnlyCandidate])
+        )
+        try await configure(romajiOnlyModel, playlists: ["A"])
+        await romajiOnlyModel.refreshNow()
+        try require(try await romajiOnlyStore.document(forTrackKey: romajiOnlyTrack.trackRef) == nil,
+                    "纯罗马音候选不应自动落位")
+        guard let romajiPending = romajiOnlyModel.pendingItems.first(where: { $0.trackKey == romajiOnlyTrack.trackRef }) else {
+            throw CheckError.failed("纯罗马音场景未进入待确认列表")
+        }
+        try require(
+            romajiPending.topCandidateTitle == nil
+                && romajiPending.topCandidateArtist == nil
+                && romajiPending.note?.contains("罗马音") == true,
+            "仅有罗马音候选时不得向用户推荐罗马音，并应填写罗马音说明"
+        )
+
+        // 4) 仅无时间轴纯文本候选 → 审计文案应明确注明「缺少同步时间轴，待确认」。
+        let plainTrack = MusicLibraryTrack(
+            persistentID: "FA000088", title: "原创晴窗清唱", artist: "原创歌手甲", durationMs: 200_000
+        )
+        let plainCandidate = OnlineLyricsCandidate(
+            source: .lrclib, songId: 8801, title: "原创晴窗清唱", artists: ["原创歌手甲"], durationMs: 200_000,
+            hasSyncedLyrics: false, prefetchedSyncedLyrics: nil,
+            prefetchedPlainLyrics: "清晨微风拂过虚构庭院\n纸舟停在温柔河岸"
+        )
+        let plainStore = try makeStore(root, "pending-unsynced-audit")
+        let plainModel = AutoFetchModel(
+            store: plainStore,
+            library: FixtureLibrary(["A": [plainTrack]]),
+            fetchService: ManualSearchFixture(candidates: [], lrclibCandidates: [plainCandidate])
+        )
+        try await configure(plainModel, playlists: ["A"])
+        await plainModel.refreshNow()
+        try require(try await plainStore.document(forTrackKey: plainTrack.trackRef) == nil,
+                    "无时间轴候选不应自动落位")
+        let plainAudit = await plainModel.repository.auditEntries()
+        try require(
+            plainAudit.contains {
+                $0.trackKey == plainTrack.trackRef && $0.action == .pending
+                    && $0.detail.contains("缺少同步时间轴，待确认")
+            },
+            "纯文本无时间轴待确认审计未注明缺少同步时间轴"
+        )
+        print("PASS 待确认列表过滤罗马音推荐（有真词推真词、仅罗马音置空）且无时间轴审计文案清晰")
+    }
+
+    @MainActor static func autoFetchFallsBackToLRCLibWhenNeteaseHighRejected(_ root: URL) async throws {
+        let romajiLRC = """
+        [00:01.000]Yoru no kaze ga kokoro ni fukeba
+        [00:05.200]Shizuka na yume wo zutto miteiru
+        [00:09.600]Ashita no sora wa kitto hareru yo
+        """
+
+        // 1) 网易云高置信候选取词返回无时间轴纯文本 → 自动回退查 LRCLIB 命中同步词并落位。
+        let unsyncedTrack = MusicLibraryTrack(
+            persistentID: "FA000086", title: "原创雨后晴桥", artist: "原创歌手甲", durationMs: 200_000
+        )
+        let neteaseUnsynced = OnlineLyricsCandidate(
+            source: .netease, songId: 8601, title: unsyncedTrack.title, artists: ["原创歌手甲"], durationMs: 200_000
+        )
+        let neteaseUnsyncedPayload = OnlineLyricsPayload(
+            source: .netease,
+            externalRef: neteaseUnsynced.externalRef,
+            originalLRC: "原创雨后晴桥上的微风\n轻轻吹过清晨的窗沿",
+            translatedLRC: nil,
+            isSynced: false
+        )
+        let lrclibSynced1 = OnlineLyricsCandidate(
+            source: .lrclib, songId: 8602, title: unsyncedTrack.title, artists: ["原创歌手甲"], durationMs: 200_000,
+            hasSyncedLyrics: true,
+            prefetchedSyncedLyrics: "[00:01.000]原创雨后晴桥上的微风\n[00:05.000]纸灯映着微亮水面"
+        )
+        let store1 = try makeStore(root, "fallback-after-netease-unsynced")
+        let service1 = ManualSearchFixture(
+            candidates: [neteaseUnsynced],
+            lrclibCandidates: [lrclibSynced1],
+            payloadsByRef: [neteaseUnsynced.externalRef: neteaseUnsyncedPayload]
+        )
+        let model1 = AutoFetchModel(store: store1, library: FixtureLibrary(["A": [unsyncedTrack]]), fetchService: service1)
+        try await configure(model1, playlists: ["A"])
+        await model1.refreshNow()
+        guard let imported1 = try await store1.document(forTrackKey: unsyncedTrack.trackRef) else {
+            throw CheckError.failed("网易云无时间轴被拦截后未回退 LRCLIB 自动落位")
+        }
+        try require(imported1.fetchProvider == "lrclib" && imported1.isAutoFetched && imported1.lines.count == 2,
+                    "回退 LRCLIB 落位文档来源或内容不正确")
+        try require(model1.pendingItems.isEmpty, "回退 LRCLIB 成功落位后不应残留待确认项")
+        try require(await service1.requests.map(\.source) == [.netease, .lrclib],
+                    "应先搜网易云，取词被拒后再补充搜索 LRCLIB")
+
+        // 2) 网易云高置信候选取词返回疑似罗马音 → 自动回退查 LRCLIB 命中真词并落位。
+        let romajiTrack = MusicLibraryTrack(
+            persistentID: "FA000087", title: "原创星河灯岸", artist: "原创歌手甲", durationMs: 200_000
+        )
+        let neteaseRomaji = OnlineLyricsCandidate(
+            source: .netease, songId: 8701, title: romajiTrack.title, artists: ["原创歌手甲"], durationMs: 200_000
+        )
+        let neteaseRomajiPayload = OnlineLyricsPayload(
+            source: .netease,
+            externalRef: neteaseRomaji.externalRef,
+            originalLRC: romajiLRC,
+            translatedLRC: nil,
+            isSynced: true
+        )
+        let lrclibSynced2 = OnlineLyricsCandidate(
+            source: .lrclib, songId: 8702, title: romajiTrack.title, artists: ["原创歌手甲"], durationMs: 200_000,
+            hasSyncedLyrics: true,
+            prefetchedSyncedLyrics: "[00:01.000]星河映在原创灯岸\n[00:06.000]长风轻轻拂过旧桥"
+        )
+        let store2 = try makeStore(root, "fallback-after-netease-romaji")
+        let service2 = ManualSearchFixture(
+            candidates: [neteaseRomaji],
+            lrclibCandidates: [lrclibSynced2],
+            payloadsByRef: [neteaseRomaji.externalRef: neteaseRomajiPayload]
+        )
+        let model2 = AutoFetchModel(store: store2, library: FixtureLibrary(["A": [romajiTrack]]), fetchService: service2)
+        try await configure(model2, playlists: ["A"])
+        await model2.refreshNow()
+        guard let imported2 = try await store2.document(forTrackKey: romajiTrack.trackRef) else {
+            throw CheckError.failed("网易云疑似罗马音被拦截后未回退 LRCLIB 自动落位")
+        }
+        try require(imported2.fetchProvider == "lrclib" && imported2.isAutoFetched && imported2.lines.count == 2,
+                    "罗马音拦截回退 LRCLIB 落位文档来源或内容不正确")
+        try require(model2.pendingItems.isEmpty, "罗马音拦截回退 LRCLIB 成功后不应残留待确认项")
+        try require(await service2.requests.map(\.source) == [.netease, .lrclib],
+                    "罗马音拦截后应按网易云 → LRCLIB 顺序回退")
+        print("PASS 网易云高置信取词遇无时间轴或疑似罗马音时自动回退 LRCLIB 命中同步词落位")
+    }
+
+    @MainActor static func autoFetchBlocksRomajiLyricsFromLRCLib(_ root: URL) async throws {
+        let romajiLRC = """
+        [00:01.000]Yoru no kaze ga kokoro ni fukeba
+        [00:05.200]Shizuka na yume wo zutto miteiru
+        [00:09.600]Ashita no sora wa kitto hareru yo
+        """
+
+        // 1) 搜索阶段预取的原创罗马音歌词（歌名/歌手/时长全匹配且带时间轴）不得自动落位。
+        let prefetchedSong = track("FA000081", "原创星夜回声")
+        let prefetchedCandidate = OnlineLyricsCandidate(
+            source: .lrclib,
+            songId: 8001,
+            title: prefetchedSong.title,
+            artists: [prefetchedSong.artist ?? "原创歌手甲"],
+            durationMs: prefetchedSong.durationMs,
+            hasSyncedLyrics: true,
+            prefetchedSyncedLyrics: romajiLRC
+        )
+        try require(prefetchedCandidate.isSuspectedRomajiLyrics, "预取原创罗马音夹具应触发罗马音检测")
+        let prefetchedStore = try makeStore(root, "romaji-prefetched")
+        let prefetchedService = ManualSearchFixture(candidates: [], lrclibCandidates: [prefetchedCandidate])
+        let prefetchedModel = AutoFetchModel(
+            store: prefetchedStore,
+            library: FixtureLibrary(["A": [prefetchedSong]]),
+            fetchService: prefetchedService
+        )
+        try await configure(prefetchedModel, playlists: ["A"])
+        await prefetchedModel.refreshNow()
+        try require(try await prefetchedStore.document(forTrackKey: prefetchedSong.trackRef) == nil,
+                    "搜索阶段预取的疑似罗马音歌词意外落位入库")
+        try require(try await prefetchedStore.allDocuments().isEmpty, "预取罗马音拦截后遗留文档")
+        let prefetchedPending = await prefetchedModel.repository.pendingItems()
+        try require(prefetchedPending.contains { $0.trackKey == prefetchedSong.trackRef },
+                    "预取罗马音候选未进入待确认列表")
+        try require(prefetchedModel.pendingItems.contains { $0.trackKey == prefetchedSong.trackRef },
+                    "预取罗马音候选未刷新到模型 pendingItems")
+        let prefetchedAudit = await prefetchedModel.repository.auditEntries()
+        try require(
+            prefetchedAudit.contains {
+                $0.trackKey == prefetchedSong.trackRef && $0.action == .pending
+                    && $0.detail.contains("歌词疑似日语罗马音，待确认")
+            },
+            "预取罗马音待确认审计未注明罗马音原因"
+        )
+
+        // 2) 拉取详情阶段（未预取正文）返回原创罗马音同步歌词时同样不得自动落位。
+        let fetchedSong = track("FA000082", "原创海风灯塔")
+        let fetchedCandidate = OnlineLyricsCandidate(
+            source: .lrclib,
+            songId: 8002,
+            title: fetchedSong.title,
+            artists: [fetchedSong.artist ?? "原创歌手甲"],
+            durationMs: fetchedSong.durationMs,
+            hasSyncedLyrics: true,
+            prefetchedSyncedLyrics: nil,
+            prefetchedPlainLyrics: nil
+        )
+        let fetchedPayload = OnlineLyricsPayload(
+            source: .lrclib,
+            externalRef: fetchedCandidate.externalRef,
+            originalLRC: romajiLRC,
+            translatedLRC: nil,
+            isSynced: true
+        )
+        try require(!fetchedCandidate.isSuspectedRomajiLyrics && fetchedPayload.isSuspectedRomajiLyrics,
+                    "详情阶段夹具应仅在取回正文后检出罗马音")
+        let fetchedStore = try makeStore(root, "romaji-fetched")
+        let fetchedService = ManualSearchFixture(
+            candidates: [],
+            lrclibCandidates: [fetchedCandidate],
+            payloadsByRef: [fetchedCandidate.externalRef: fetchedPayload]
+        )
+        let fetchedModel = AutoFetchModel(
+            store: fetchedStore,
+            library: FixtureLibrary(["A": [fetchedSong]]),
+            fetchService: fetchedService
+        )
+        try await configure(fetchedModel, playlists: ["A"])
+        await fetchedModel.refreshNow()
+        try require(try await fetchedStore.document(forTrackKey: fetchedSong.trackRef) == nil,
+                    "详情阶段返回的疑似罗马音歌词意外落位入库")
+        try require(try await fetchedStore.allDocuments().isEmpty, "详情罗马音拦截后遗留文档")
+        let fetchedPending = await fetchedModel.repository.pendingItems()
+        try require(fetchedPending.contains { $0.trackKey == fetchedSong.trackRef },
+                    "详情罗马音候选未进入待确认列表")
+        try require(fetchedModel.pendingItems.contains { $0.trackKey == fetchedSong.trackRef },
+                    "详情罗马音候选未刷新到模型 pendingItems")
+        let fetchedAudit = await fetchedModel.repository.auditEntries()
+        try require(
+            fetchedAudit.contains {
+                $0.trackKey == fetchedSong.trackRef && $0.action == .pending
+                    && $0.detail.contains("疑似为日语罗马音，已转入待确认列表")
+            },
+            "详情罗马音待确认审计未注明罗马音原因"
+        )
+        print("PASS 自动获取回退 LRCLIB 时，搜索预取与详情拉取两阶段均拦截疑似罗马音并转入待确认")
+    }
+
+    @MainActor static func autoFetchTriesNextHighNeteaseCandidateBeforeLRCLib(_ root: URL) async throws {
+        let romajiLRC = """
+        [00:01.000]Yoru no kaze ga kokoro ni fukeba
+        [00:05.200]Shizuka na yume wo zutto miteiru
+        [00:09.600]Ashita no sora wa kitto hareru yo
+        """
+        let song = MusicLibraryTrack(
+            persistentID: "FA000091", title: "原创风铃渡口", artist: "原创歌手乙", durationMs: 200_000
+        )
+        let candidateA = OnlineLyricsCandidate(
+            source: .netease, songId: 9101, title: song.title, artists: ["原创歌手乙"], durationMs: 200_000
+        )
+        let candidateB = OnlineLyricsCandidate(
+            source: .netease, songId: 9102, title: song.title, artists: ["原创歌手乙"], durationMs: 200_000
+        )
+        let lrclibCandidate = OnlineLyricsCandidate(
+            source: .lrclib, songId: 9103, title: song.title, artists: ["原创歌手乙"], durationMs: 200_000,
+            hasSyncedLyrics: true,
+            prefetchedSyncedLyrics: "[00:01.000]备选开源同步歌词"
+        )
+        let romajiPayload = OnlineLyricsPayload(
+            source: .netease, externalRef: candidateA.externalRef,
+            originalLRC: romajiLRC, translatedLRC: nil, isSynced: true
+        )
+        let realPayload = OnlineLyricsPayload(
+            source: .netease, externalRef: candidateB.externalRef,
+            originalLRC: "[00:01.000]原创风铃在渡口轻轻摇晃\n[00:05.000]晚霞映照宁静的水面",
+            translatedLRC: nil, isSynced: true
+        )
+        let store = try makeStore(root, "netease-second-high-wins")
+        let service = ManualSearchFixture(
+            candidates: [candidateA, candidateB],
+            lrclibCandidates: [lrclibCandidate],
+            payloadsByRef: [
+                candidateA.externalRef: romajiPayload,
+                candidateB.externalRef: realPayload
+            ]
+        )
+        let model = AutoFetchModel(store: store, library: FixtureLibrary(["A": [song]]), fetchService: service)
+        try await configure(model, playlists: ["A"])
+        await model.refreshNow()
+
+        guard let imported = try await store.document(forTrackKey: song.trackRef) else {
+            throw CheckError.failed("网易云候选 A 为罗马音时未继续尝试同源高置信候选 B 落位")
+        }
+        try require(
+            imported.fetchProvider == "netease"
+                && imported.metadata[FetchedLyricsMetadataKeys.externalRef]?.first == candidateB.externalRef
+                && imported.isAutoFetched && imported.lines.count == 2,
+            "应直接落位网易云候选 B 的同步真词"
+        )
+        try require(await service.requests.map(\.source) == [.netease], "同源高置信候选 B 已落位，不应触发 LRCLIB 请求")
+        try require(
+            await service.fetchedRefs == [candidateA.externalRef, candidateB.externalRef],
+            "应按序尝试候选 A 后直接落位候选 B"
+        )
+        try require(model.pendingItems.isEmpty, "候选 B 落位成功后不应残留待确认项")
+        print("PASS 双高置信网易云候选：A 罗马音被拒后由 B 同步真词直接落位且不触发 LRCLIB")
+    }
+
+    @MainActor static func autoFetchContinuesPastNoLyricsAndFallsBackOrEnqueuesPending(_ root: URL) async throws {
+        let romajiLRC = """
+        [00:01.000]Yoru no kaze ga kokoro ni fukeba
+        [00:05.200]Shizuka na yume wo zutto miteiru
+        [00:09.600]Ashita no sora wa kitto hareru yo
+        """
+
+        // 1) 候选 A 罗马音 + 候选 B 抛 noLyrics → 不记 .failed，自动回退 LRCLIB 命中同步词落位。
+        let fallbackSong = MusicLibraryTrack(
+            persistentID: "FA000092", title: "原创晨雾木桥", artist: "原创歌手乙", durationMs: 200_000
+        )
+        let neteaseA1 = OnlineLyricsCandidate(
+            source: .netease, songId: 9201, title: fallbackSong.title, artists: ["原创歌手乙"], durationMs: 200_000
+        )
+        let neteaseB1 = OnlineLyricsCandidate(
+            source: .netease, songId: 9202, title: fallbackSong.title, artists: ["原创歌手乙"], durationMs: 200_000
+        )
+        let lrclibHit = OnlineLyricsCandidate(
+            source: .lrclib, songId: 9203, title: fallbackSong.title, artists: ["原创歌手乙"], durationMs: 200_000,
+            hasSyncedLyrics: true,
+            prefetchedSyncedLyrics: "[00:01.000]原创晨雾轻轻掠过木桥\n[00:05.500]远处灯火照亮微凉河面"
+        )
+        let store1 = try makeStore(root, "h1-romaji-nolyrics-lrclib-hit")
+        let service1 = ManualSearchFixture(
+            candidates: [neteaseA1, neteaseB1],
+            lrclibCandidates: [lrclibHit],
+            payloadsByRef: [
+                neteaseA1.externalRef: OnlineLyricsPayload(
+                    source: .netease, externalRef: neteaseA1.externalRef,
+                    originalLRC: romajiLRC, translatedLRC: nil, isSynced: true
+                )
+            ],
+            fetchErrorsByRef: [neteaseB1.externalRef: OnlineLyricsError.noLyrics]
+        )
+        let model1 = AutoFetchModel(store: store1, library: FixtureLibrary(["A": [fallbackSong]]), fetchService: service1)
+        try await configure(model1, playlists: ["A"])
+        await model1.refreshNow()
+        guard let imported1 = try await store1.document(forTrackKey: fallbackSong.trackRef) else {
+            throw CheckError.failed("候选 A 罗马音 + 候选 B noLyrics 后未自动回退 LRCLIB 落位")
+        }
+        try require(imported1.fetchProvider == "lrclib" && imported1.isAutoFetched, "应由 LRCLIB 同步词落位")
+        try require(model1.pendingItems.isEmpty, "LRCLIB 落位后不应有待确认项")
+        try require(await service1.requests.map(\.source) == [.netease, .lrclib], "应顺次查网易云后回退 LRCLIB")
+        let audit1 = await model1.repository.auditEntries()
+        try require(audit1.allSatisfy { $0.action != .failed }, "单条候选 noLyrics 不应记为 .failed")
+
+        // 2) 候选 A 罗马音 + 候选 B 抛 noLyrics + LRCLIB 无结果 → 进入待确认而非 .failed，不死循环重试。
+        let pendingSong = MusicLibraryTrack(
+            persistentID: "FA000093", title: "原创星灯远岸", artist: "原创歌手乙", durationMs: 200_000
+        )
+        let neteaseA2 = OnlineLyricsCandidate(
+            source: .netease, songId: 9211, title: pendingSong.title, artists: ["原创歌手乙"], durationMs: 200_000
+        )
+        let neteaseB2 = OnlineLyricsCandidate(
+            source: .netease, songId: 9212, title: pendingSong.title, artists: ["原创歌手乙"], durationMs: 200_000
+        )
+        let store2 = try makeStore(root, "h1-romaji-nolyrics-lrclib-empty")
+        let service2 = ManualSearchFixture(
+            candidates: [neteaseA2, neteaseB2],
+            lrclibCandidates: [],
+            payloadsByRef: [
+                neteaseA2.externalRef: OnlineLyricsPayload(
+                    source: .netease, externalRef: neteaseA2.externalRef,
+                    originalLRC: romajiLRC, translatedLRC: nil, isSynced: true
+                )
+            ],
+            fetchErrorsByRef: [neteaseB2.externalRef: OnlineLyricsError.noLyrics]
+        )
+        let model2 = AutoFetchModel(store: store2, library: FixtureLibrary(["A": [pendingSong]]), fetchService: service2)
+        try await configure(model2, playlists: ["A"])
+        await model2.refreshNow()
+        try require(try await store2.document(forTrackKey: pendingSong.trackRef) == nil, "全部不可用时不应落库")
+        guard let pending2 = model2.pendingItems.first(where: { $0.trackKey == pendingSong.trackRef }) else {
+            throw CheckError.failed("LRCLIB 无结果后未转入待确认队列")
+        }
+        try require(
+            pending2.topCandidateTitle == nil && pending2.note == "已搜到候选但暂不可用，建议手动搜索确认",
+            "全部候选罗马音或不可用时应置空推荐并给出暂不可用说明"
+        )
+        let audit2 = await model2.repository.auditEntries()
+        try require(
+            audit2.contains { $0.trackKey == pendingSong.trackRef && $0.action == .pending }
+                && audit2.allSatisfy { $0.action != .failed },
+            "应记为待确认且不记 .failed"
+        )
+        try require(try await model2.repository.workItems().isEmpty, "入待确认后应完成待办，避免死循环重试")
+        print("PASS H1 回归：候选 A 罗马音 + 候选 B noLyrics 时回退 LRCLIB 落位，LRCLIB 无结果则入待确认而非 .failed")
+    }
+
+    @MainActor static func autoFetchFallsBackToLRCLibWhenSingleNeteaseHasNoLyrics(_ root: URL) async throws {
+        let song = MusicLibraryTrack(
+            persistentID: "FA000094", title: "原创青石小巷", artist: "原创歌手乙", durationMs: 200_000
+        )
+        let neteaseOnly = OnlineLyricsCandidate(
+            source: .netease, songId: 9301, title: song.title, artists: ["原创歌手乙"], durationMs: 200_000
+        )
+        let lrclibSynced = OnlineLyricsCandidate(
+            source: .lrclib, songId: 9302, title: song.title, artists: ["原创歌手乙"], durationMs: 200_000,
+            hasSyncedLyrics: true,
+            prefetchedSyncedLyrics: "[00:01.000]原创青石小巷留着雨痕\n[00:05.000]屋檐微光点亮归途"
+        )
+        let store = try makeStore(root, "single-netease-nolyrics-fallback")
+        let service = ManualSearchFixture(
+            candidates: [neteaseOnly],
+            lrclibCandidates: [lrclibSynced],
+            fetchErrorsByRef: [neteaseOnly.externalRef: OnlineLyricsError.noLyrics]
+        )
+        let model = AutoFetchModel(store: store, library: FixtureLibrary(["A": [song]]), fetchService: service)
+        try await configure(model, playlists: ["A"])
+        await model.refreshNow()
+
+        guard let imported = try await store.document(forTrackKey: song.trackRef) else {
+            throw CheckError.failed("单条高置信网易云候选 noLyrics 时未回退 LRCLIB 落位")
+        }
+        try require(imported.fetchProvider == "lrclib" && imported.isAutoFetched && imported.lines.count == 2,
+                    "回退 LRCLIB 落位文档不正确")
+        try require(await service.requests.map(\.source) == [.netease, .lrclib], "应先查网易云再回退 LRCLIB")
+        try require(model.pendingItems.isEmpty, "落位成功后不应残留待确认项")
+        let audit = await model.repository.auditEntries()
+        try require(audit.allSatisfy { $0.action != .failed }, "回退成功不应记 .failed")
+        print("PASS 单条高置信网易云候选抛 noLyrics 时自动回退 LRCLIB 命中同步词落位")
+    }
+
+    @MainActor static func autoFetchRecordsLRCLibFallbackErrorWhenRejectedMovesToPending(_ root: URL) async throws {
+        let romajiLRC = """
+        [00:01.000]Yoru no kaze ga kokoro ni fukeba
+        [00:05.200]Shizuka na yume wo zutto miteiru
+        [00:09.600]Ashita no sora wa kitto hareru yo
+        """
+        let song = MusicLibraryTrack(
+            persistentID: "FA000095", title: "原创秋风灯塔", artist: "原创歌手乙", durationMs: 200_000
+        )
+        let neteaseRomaji = OnlineLyricsCandidate(
+            source: .netease, songId: 9401, title: song.title, artists: ["原创歌手乙"], durationMs: 200_000
+        )
+        let store = try makeStore(root, "lrclib-fallback-network-error")
+        let service = ManualSearchFixture(
+            candidates: [neteaseRomaji],
+            payloadsByRef: [
+                neteaseRomaji.externalRef: OnlineLyricsPayload(
+                    source: .netease, externalRef: neteaseRomaji.externalRef,
+                    originalLRC: romajiLRC, translatedLRC: nil, isSynced: true
+                )
+            ],
+            searchErrorsBySource: [.lrclib: OnlineLyricsError.network("模拟 LRCLIB 连接超时")]
+        )
+        let model = AutoFetchModel(store: store, library: FixtureLibrary(["A": [song]]), fetchService: service)
+        try await configure(model, playlists: ["A"])
+        await model.refreshNow()
+
+        try require(try await store.document(forTrackKey: song.trackRef) == nil, "罗马音拦截且回退异常时不应落库")
+        guard let pending = model.pendingItems.first(where: { $0.trackKey == song.trackRef }) else {
+            throw CheckError.failed("LRCLIB 回退抛网络错误后未转入待确认队列")
+        }
+        try require(
+            pending.topCandidateTitle == nil && pending.note?.contains("罗马音") == true,
+            "仅剩确认罗马音候选时应置空推荐并提示罗马音原因"
+        )
+        let audit = await model.repository.auditEntries()
+        try require(audit.allSatisfy { $0.action != .failed }, "已有内容拒绝时 LRCLIB 回退异常不得覆盖为 .failed")
+        try require(
+            audit.contains {
+                $0.trackKey == song.trackRef && $0.action == .pending
+                    && $0.detail.contains("回退 LRCLIB 失败")
+                    && $0.detail.contains("网络连接失败")
+            },
+            "待确认审计未附带 LRCLIB 回退失败原因"
+        )
+        try require(try await model.repository.workItems().isEmpty, "入待确认后应完成待办")
+        print("PASS 网易云高置信被拒后 LRCLIB 回退遇网络错误：不记 .failed，入待确认并记录回退失败说明")
+    }
+
+    @MainActor static func manualFetchGuardsDuplicateLRCLibSwitchAndSearchDuringFetching() async throws {
+        let candidate = OnlineLyricsCandidate(
+            source: .lrclib, songId: 9501, title: "原创晴空纸船", artists: ["纸灯乐团"], durationMs: 205_000,
+            hasSyncedLyrics: true,
+            prefetchedSyncedLyrics: "[00:01.000]原创晴空纸船驶离河岸\n[00:05.000]微风带着轻快旋律"
+        )
+        let payload = OnlineLyricsPayload(
+            source: .lrclib, externalRef: candidate.externalRef,
+            originalLRC: "[00:01.000]原创晴空纸船驶离河岸\n[00:05.000]微风带着轻快旋律",
+            translatedLRC: nil, isSynced: true
+        )
+        let service = SuspendableManualGuardFixture(lrclibCandidates: [candidate], payload: payload)
+        let model = NeteaseLyricsFetchModel(
+            service: service,
+            matchQuery: LyricsMatchQuery(title: "原创晴空纸船", artist: "纸灯乐团", durationMs: 205_000),
+            target: ImportSessionTarget(trackKey: "music-script:persistent:FA000096", titleHint: "原创晴空纸船")
+        )
+        var delivered: FetchedLyricsDelivery?
+        model.onDelivered = { delivered = $0 }
+
+        // 1) 已在 .lrclib 搜索中重复调用 switchToLRCLibAndSearch() 不发重复请求。
+        let firstSwitch = Task { await model.switchToLRCLibAndSearch() }
+        try await waitAsync("LRCLIB 搜索已挂起") { await service.hasHeldSearch }
+        try require(model.searchScope == .lrclib && model.phase == .searching, "切至 LRCLIB 后应处于搜索态")
+        await model.switchToLRCLibAndSearch()
+        try require(await service.requests.count == 1, "已在 LRCLIB 搜索中重复点击不应发重复请求")
+        try await service.releaseSearch()
+        await firstSwitch.value
+        guard case let .candidates(ranked) = model.phase, ranked.count == 1 else {
+            throw CheckError.failed("放行 LRCLIB 搜索后未进入候选态")
+        }
+
+        // 2) .fetching 期间调用 search() 不打断正在进行的取词，也不发新请求。
+        let deliverTask = Task { await model.deliver(ranked[0]) }
+        try await waitAsync("手动取词已挂起") { await service.hasHeldFetch }
+        try require(model.phase == .fetching(candidate), "取词期间应处于 .fetching 状态")
+        await model.search()
+        try require(model.phase == .fetching(candidate), ".fetching 期间误调用 search() 打断了正在进行的取词")
+        try require(await service.requests.count == 1, ".fetching 期间调用 search() 不得发起新搜索请求")
+        try await service.releaseFetch()
+        await deliverTask.value
+        try require(model.phase == .delivered && delivered != nil, "放行取词后应顺利交付")
+
+        // 3) .delivered 之后调用 search() 同样直接忽略。
+        await model.search()
+        let finalRequestCount = await service.requests.count
+        try require(model.phase == .delivered && finalRequestCount == 1, ".delivered 后调用 search() 不应改状态或发请求")
+        print("PASS 手动获取防护：LRCLIB 搜索中连点幂等不重发，.fetching/.delivered 期间 search() 不打断取词")
+    }
+
     @MainActor static func main() async {
         do {
             guard let fakeHome = ProcessInfo.processInfo.environment["CFFIXED_USER_HOME"] else {
@@ -630,7 +1575,18 @@ private struct AutoFetchCheck {
             try await resourceDeletionStopsQueuedWork(root)
             try await resourceDeletionFailureRestoresState(root)
             try await importedLyricsRefreshBeforeBatchEnds(root)
-            print("auto-fetch-check：12 项模型集成场景通过；真实 Music/网络未访问。")
+            try await manualFetchDefaultsToNeteaseAndLRCLibFallback()
+            try await scopeSwitchDuringSearchingDiscardsStaleResults()
+            try await emptyTitleScopeSwitchAndFallbackResetState()
+            try await autoFetchBlocksRomajiLyricsFromLRCLib(root)
+            try await autoFetchPendingFiltersRomajiRecommendation(root)
+            try await autoFetchFallsBackToLRCLibWhenNeteaseHighRejected(root)
+            try await autoFetchTriesNextHighNeteaseCandidateBeforeLRCLib(root)
+            try await autoFetchContinuesPastNoLyricsAndFallsBackOrEnqueuesPending(root)
+            try await autoFetchFallsBackToLRCLibWhenSingleNeteaseHasNoLyrics(root)
+            try await autoFetchRecordsLRCLibFallbackErrorWhenRejectedMovesToPending(root)
+            try await manualFetchGuardsDuplicateLRCLibSwitchAndSearchDuringFetching()
+            print("auto-fetch-check：23 项模型集成场景通过；真实 Music/网络未访问。")
         } catch {
             FileHandle.standardError.write(Data("FAIL auto-fetch-check：\(error)\n".utf8))
             exit(1)

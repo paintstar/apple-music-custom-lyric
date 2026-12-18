@@ -6,7 +6,7 @@ import ShinLyricsProvider
 // 在线歌词获取状态机，负责手动获取流程（歌词库搜索 + DeepSeek 网页搜索）。
 // - 只负责「搜索 → 候选展示 → 取词 → 交付导入预览」；解析/校验/确认
 //   一律交回既有导入流程（用户看到熟悉的预览再决定是否写库）；
-// - 世代号（generation / webSearchGeneration）分别丢弃被取消或被取代的旧结果；
+// - 世代号（generation / webSearchGeneration）与显式任务取消共同丢弃被取代的旧结果；
 // - 真实模式走网易云 + LRCLIB（以及可选 DeepSeek 网页搜索）；Mock 模式走原创虚构数据，零网络。
 
 @MainActor
@@ -43,7 +43,7 @@ final class NeteaseLyricsFetchModel: ObservableObject {
     }
 
     @Published var activeMode: SheetMode = .library
-    @Published var searchScope: LyricsSearchScope = .all
+    @Published private(set) var searchScope: LyricsSearchScope = .netease
     @Published private(set) var phase: Phase = .idle
     /// 搜索词（预填去除末尾括号附注的当前曲目标题，可改）。
     @Published var queryTitle = ""
@@ -52,6 +52,8 @@ final class NeteaseLyricsFetchModel: ObservableObject {
     @Published var alertMessage: String?
     /// 自动回退或单源未命中时的轻量说明；nil = 未触发。
     @Published private(set) var searchFallbackNote: String?
+    /// 是否已实际发起过非空歌名的歌词库查询（区分空词校验提示与真实搜词失败）。
+    @Published private(set) var hasAttemptedLibrarySearch = false
     /// AI 推测的原曲搜索建议列表（仅用户主动点击触发；扩展写入）。
     @Published var aiSuggestions: [AISearchQuerySuggestion] = []
     @Published var isSuggestingWithAI = false
@@ -94,7 +96,8 @@ final class NeteaseLyricsFetchModel: ObservableObject {
     let webLyricsClient: (any AIWebLyricsProviding)?
     let settingsStore: AIServiceSettingsStore
     let credentialStore: any AICredentialStoring
-    private var generation = 0
+    private(set) var generation = 0
+    private var activeSearchTask: Task<Void, Never>?
     var aiSuggestionGeneration = 0
     var aiSuggestionTask: Task<Void, Never>?
     var webSearchGeneration = 0
@@ -153,45 +156,74 @@ final class NeteaseLyricsFetchModel: ObservableObject {
         return nil
     }
 
+    private var canStartLibrarySearch: Bool {
+        guard phase != .delivered else { return false }
+        if case .fetching = phase { return false }
+        return true
+    }
+
     // MARK: - 歌词库搜索
 
     func search() async {
+        guard canStartLibrarySearch else { return }
+
         let title = queryTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         let artist = queryArtist.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !title.isEmpty else {
+            activeSearchTask?.cancel()
+            activeSearchTask = nil
+            generation += 1
+            phase = .idle
+            searchFallbackNote = nil
+            hasAttemptedLibrarySearch = false
             alertMessage = OnlineLyricsError.emptyQuery.userMessage
             return
         }
+
+        activeSearchTask?.cancel()
         generation += 1
         let currentGeneration = generation
         let selectedSources = searchScope.sources
+        hasAttemptedLibrarySearch = true
         phase = .searching
         alertMessage = nil
         searchFallbackNote = nil
 
         let query = LyricsMatchQuery(
-            title: title,
-            artist: artist.isEmpty ? nil : artist,
-            durationMs: matchQuery.durationMs
+            title: title, artist: artist.isEmpty ? nil : artist, durationMs: matchQuery.durationMs
         )
-        let outcome = await searchWithFallback(
-            title: title,
-            artist: artist,
-            query: query,
-            sources: selectedSources,
-            generation: currentGeneration
-        )
-        guard currentGeneration == generation else { return }
+        let searchTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if currentGeneration == self.generation {
+                    self.activeSearchTask = nil
+                }
+            }
+            let outcome = await self.searchWithFallback(
+                title: title,
+                artist: artist,
+                query: query,
+                sources: selectedSources,
+                generation: currentGeneration
+            )
+            guard currentGeneration == self.generation, !Task.isCancelled else { return }
 
-        searchFallbackNote = outcome.fallbackNote
-        if let terminalError = outcome.terminalError, outcome.ranked.isEmpty {
-            phase = .idle
-            alertMessage = terminalError
-        } else if outcome.ranked.isEmpty {
-            phase = .idle
-            alertMessage = OnlineLyricsError.noResults.userMessage
-        } else {
-            phase = .candidates(outcome.ranked)
+            self.searchFallbackNote = outcome.fallbackNote
+            if let terminalError = outcome.terminalError, outcome.ranked.isEmpty {
+                self.phase = .idle
+                self.alertMessage = terminalError
+            } else if outcome.ranked.isEmpty {
+                self.phase = .idle
+                self.alertMessage = OnlineLyricsError.noResults.userMessage
+            } else {
+                self.phase = .candidates(outcome.ranked)
+            }
+        }
+        activeSearchTask = searchTask
+        await withTaskCancellationHandler {
+            await searchTask.value
+        } onCancel: {
+            searchTask.cancel()
         }
     }
 
@@ -201,6 +233,7 @@ final class NeteaseLyricsFetchModel: ObservableObject {
         artist: String? = nil,
         replaceArtist: Bool = false
     ) async {
+        guard canStartLibrarySearch else { return }
         queryTitle = title
         if let artist {
             let trimmed = artist.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -215,7 +248,39 @@ final class NeteaseLyricsFetchModel: ObservableObject {
 
     /// 清空歌手字段，仅按当前歌名重新搜索。
     func searchTitleOnly() async {
+        guard canStartLibrarySearch else { return }
         queryArtist = ""
+        await search()
+    }
+
+    /// 切换歌词库来源；仅在已搜索过或正处于搜索/候选态时按新来源重搜，取词与交付态不允许切换。
+    func selectSearchScope(_ scope: LyricsSearchScope) async {
+        guard scope != searchScope else { return }
+        let shouldRerun: Bool
+        switch phase {
+        case .delivered, .fetching:
+            return
+        case .searching, .candidates:
+            shouldRerun = true
+        case .idle:
+            shouldRerun = hasAttemptedLibrarySearch
+        }
+        searchScope = scope
+        guard shouldRerun else { return }
+        await search()
+    }
+
+    /// 一键切换至 LRCLIB 备选并按当前关键词搜索；已在 LRCLIB 搜索中时幂等返回。
+    func switchToLRCLibAndSearch() async {
+        switch phase {
+        case .delivered, .fetching:
+            return
+        case .searching:
+            guard searchScope != .lrclib else { return }
+        case .idle, .candidates:
+            break
+        }
+        searchScope = .lrclib
         await search()
     }
 
@@ -224,6 +289,8 @@ final class NeteaseLyricsFetchModel: ObservableObject {
     /// 用户选定歌词库候选：取词 → 构造统一交付载荷 → 交回导入流程。
     func deliver(_ ranked: RankedOnlineCandidate) async {
         guard case let .candidates(candidates) = phase else { return }
+        activeSearchTask?.cancel()
+        activeSearchTask = nil
         generation += 1
         let currentGeneration = generation
         phase = .fetching(ranked.candidate)
@@ -240,9 +307,7 @@ final class NeteaseLyricsFetchModel: ObservableObject {
                 queryArtist: trimmedArtist.isEmpty ? nil : trimmedArtist
             )
             let delivery = FetchedLyricsDelivery(
-                originalLRC: payload.originalLRC,
-                translatedLRC: payload.translatedLRC,
-                provenance: provenance
+                originalLRC: payload.originalLRC, translatedLRC: payload.translatedLRC, provenance: provenance
             )
             markDelivered(delivery)
         } catch {
@@ -256,6 +321,8 @@ final class NeteaseLyricsFetchModel: ObservableObject {
     /// 供歌词库与 DeepSeek 网页搜索共用的交付出口（防重入并立即收口进行中的任务）。
     func markDelivered(_ delivery: FetchedLyricsDelivery) {
         guard phase != .delivered else { return }
+        activeSearchTask?.cancel()
+        activeSearchTask = nil
         generation += 1
         webSearchGeneration += 1
         webSearchTask?.cancel()
@@ -266,6 +333,8 @@ final class NeteaseLyricsFetchModel: ObservableObject {
 
     /// 关闭/取消：丢弃一切进行中的结果（歌词库、AI 建议与网页搜索一并清理）。
     func cancel() {
+        activeSearchTask?.cancel()
+        activeSearchTask = nil
         generation += 1
         aiSuggestionGeneration += 1
         aiSuggestionTask?.cancel()
@@ -274,213 +343,9 @@ final class NeteaseLyricsFetchModel: ObservableObject {
         aiSuggestionError = nil
         aiSuggestionNeedsSettings = false
         cancelWebSearch()
+        hasAttemptedLibrarySearch = false
         phase = .idle
         alertMessage = nil
         searchFallbackNote = nil
-    }
-}
-
-private extension NeteaseLyricsFetchModel {
-    struct SearchOutcome {
-        let ranked: [RankedOnlineCandidate]
-        let fallbackNote: String?
-        let terminalError: String?
-    }
-
-    struct FallbackQuery {
-        let query: String
-        let title: String
-        let artist: String?
-    }
-
-    struct FallbackSearchContext {
-        let title: String
-        let artist: String
-        let primaryKeyword: String
-        let query: LyricsMatchQuery
-        let sources: [LyricsProviderSource]
-        let generation: Int
-    }
-
-    struct CandidateAccumulator {
-        var merged: [OnlineLyricsCandidate] = []
-        var seenIds: Set<String> = []
-        var ranked: [RankedOnlineCandidate] = []
-
-        @discardableResult
-        mutating func append(_ incoming: [OnlineLyricsCandidate]) -> Bool {
-            var added = false
-            for candidate in incoming where seenIds.insert(candidate.id).inserted {
-                merged.append(candidate)
-                added = true
-            }
-            return added
-        }
-
-        mutating func rerank(query: LyricsMatchQuery) {
-            ranked = LyricsMatchRanker.rankOnline(candidates: merged, query: query)
-        }
-    }
-
-    static let cancelledOutcome = SearchOutcome(ranked: [], fallbackNote: nil, terminalError: nil)
-
-    func searchWithFallback(
-        title: String,
-        artist: String,
-        query: LyricsMatchQuery,
-        sources: [LyricsProviderSource],
-        generation currentGeneration: Int
-    ) async -> SearchOutcome {
-        let keyword = artist.isEmpty ? title : "\(title) \(artist)"
-        let batches = await LyricsMultiSourceHelper.fetchBatches(
-            service: service,
-            sources: sources,
-            query: keyword,
-            title: title,
-            artist: artist.isEmpty ? nil : artist
-        )
-        guard currentGeneration == generation else { return Self.cancelledOutcome }
-
-        var accumulator = CandidateAccumulator()
-        for batch in batches {
-            accumulator.append(batch.candidates)
-        }
-        accumulator.rerank(query: query)
-
-        let fatalSources = Set(batches.compactMap { batch -> LyricsProviderSource? in
-            guard let error = batch.error, !LyricsMultiSourceHelper.isNoResultsError(error) else { return nil }
-            return batch.source
-        })
-        let fallbackSources = sources.filter { !fatalSources.contains($0) }
-        var notes: [String] = []
-
-        if !fallbackSources.isEmpty {
-            let context = FallbackSearchContext(
-                title: title,
-                artist: artist,
-                primaryKeyword: keyword,
-                query: query,
-                sources: fallbackSources,
-                generation: currentGeneration
-            )
-            if let kanaNote = await runKanaFallbackIfNeeded(context: context, accumulator: &accumulator) {
-                notes.append(kanaNote)
-            }
-            guard currentGeneration == generation else { return Self.cancelledOutcome }
-
-            if let titleOnlyNote = await runTitleOnlyFallbackIfNeeded(context: context, accumulator: &accumulator) {
-                notes.append(titleOnlyNote)
-            }
-            guard currentGeneration == generation else { return Self.cancelledOutcome }
-        }
-
-        if let partialNote = LyricsMultiSourceHelper.partialFailureNote(
-            batches: batches,
-            merged: accumulator.merged
-        ) {
-            notes.append(partialNote)
-        }
-
-        let terminalError = accumulator.merged.isEmpty
-            ? LyricsMultiSourceHelper.terminalErrorMessage(from: batches) : nil
-        let combinedNote = notes.isEmpty ? nil : notes.joined(separator: "；")
-        return SearchOutcome(
-            ranked: accumulator.ranked,
-            fallbackNote: combinedNote,
-            terminalError: terminalError
-        )
-    }
-
-    func runKanaFallbackIfNeeded(
-        context: FallbackSearchContext,
-        accumulator: inout CandidateAccumulator
-    ) async -> String? {
-        guard !accumulator.ranked.contains(where: { $0.score.isAutoHighEligible }),
-              let kana = JapaneseRomajiTransliterator.toHiraganaIfLikelyRomaji(context.title) else {
-            return nil
-        }
-        var note: String?
-        let kanaQueries = Self.kanaFallbackQueries(
-            kana: kana,
-            artist: context.artist,
-            primaryKeyword: context.primaryKeyword
-        )
-        for fallback in kanaQueries {
-            guard !accumulator.ranked.contains(where: { $0.score.isAutoHighEligible }) else { break }
-            let batches = await LyricsMultiSourceHelper.fetchBatches(
-                service: service,
-                sources: context.sources,
-                query: fallback.query,
-                title: fallback.title,
-                artist: fallback.artist
-            )
-            guard context.generation == generation else { return nil }
-            var added = false
-            for batch in batches where accumulator.append(batch.candidates) {
-                added = true
-            }
-            if added {
-                note = "已自动补充搜索假名「\(fallback.query)」的候选"
-                accumulator.rerank(query: context.query)
-            }
-        }
-        return note
-    }
-
-    func runTitleOnlyFallbackIfNeeded(
-        context: FallbackSearchContext,
-        accumulator: inout CandidateAccumulator
-    ) async -> String? {
-        guard !Self.hasTitleHit(accumulator.ranked),
-              !context.artist.isEmpty,
-              !accumulator.ranked.contains(where: {
-                  $0.score.artistExact || $0.score.artistTransliterationMatch
-              }) else {
-            return nil
-        }
-        let batches = await LyricsMultiSourceHelper.fetchBatches(
-            service: service,
-            sources: context.sources,
-            query: context.title,
-            title: context.title,
-            artist: nil
-        )
-        guard context.generation == generation else { return nil }
-        var added = false
-        for batch in batches where accumulator.append(batch.candidates) {
-            added = true
-        }
-        if added {
-            accumulator.rerank(query: context.query)
-            return "已自动补充仅按歌名搜索的候选"
-        }
-        return nil
-    }
-
-    static func kanaFallbackQueries(
-        kana: String,
-        artist: String,
-        primaryKeyword: String
-    ) -> [FallbackQuery] {
-        var queries: [FallbackQuery] = []
-        if !artist.isEmpty {
-            let kanaWithArtist = "\(kana) \(artist)"
-            if kanaWithArtist != primaryKeyword {
-                queries.append(FallbackQuery(query: kanaWithArtist, title: kana, artist: artist))
-            }
-        }
-        if kana != primaryKeyword {
-            queries.append(FallbackQuery(query: kana, title: kana, artist: nil))
-        }
-        return queries
-    }
-
-    static func hasTitleHit(_ ranked: [RankedOnlineCandidate]) -> Bool {
-        ranked.contains { item in
-            item.score.titleExact
-                || item.score.titleContains
-                || item.score.titleTransliterationMatch
-                || item.score.titleAliasMatch
-        }
     }
 }

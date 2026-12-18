@@ -63,16 +63,29 @@ public struct LyricsMatchScore: Equatable, Sendable {
     public let confidence: MatchConfidence
     /// 自动落位门槛：歌名精确 + 歌手精确 +（若可比）时长差 ≤3s；
     /// 或标题/歌手任一经跨文字音译匹配（另一项精确或音译）+ 双方时长均已知且差值 ≤3s。
+    /// 明确无时间轴的纯文本与疑似日语罗马音歌词不可自动落位。
     public let isAutoHighEligible: Bool
+    /// 候选歌词是否疑似整段日语罗马音（为 true 时降权、禁止自动落位且置信度上限为 `.low`）。
+    public let isSuspectedRomajiLyrics: Bool
 }
 
 /// 打分器。全部逻辑为纯函数，便于单测与复核。
 public enum LyricsMatchRanker {
 
+    /// 时长差阈值：≤1s 视为同一录音的紧时长高度一致区间（用于跨语种同歌手加权）。
+    public static let tightDurationToleranceMs: Int64 = 1_000
     /// 时长差阈值：≤3s 视为同一录音的常规元数据误差。
     public static let closeDurationToleranceMs: Int64 = 3_000
     /// 时长差在 3–8s 之间：疑似（单曲版 / MV 混音常见），给部分分。
     public static let looseDurationToleranceMs: Int64 = 8_000
+    /// 查询与候选均提供歌手但完全不匹配时的扣分：精确歌名 + 繁简/译名歌手差 + 近时长得 55 分（.low），
+    /// 低于跨语种同歌手紧时长 60 分（.medium），同时高于缺歌手缺时长的 50 分。
+    private static let artistMismatchPenalty = 15
+    /// 标题未命中但分属不同文字体系（东亚文字 vs 纯拉丁字母）、歌手精确或日语读音音译匹配且时长差 ≤1s 时的加分，
+    /// 提升跨语种同曲辨识度（仍不放行自动落位）。
+    private static let crossLanguageTightDurationBonus = 10
+    /// 疑似日语罗马音歌词扣分：即便元数据 100 分全匹配最高也仅 45 分，低于所有 ≥50 分的正常候选。
+    private static let suspectedRomajiPenalty = 55
 
     // 固定版本标签规则，只识别标题中的明确标记，不根据歌手或专辑推断。
     // 「伴奏」需独立成段；「伴奏版」可紧接歌名；英文按完整单词识别，可接「版」。
@@ -130,7 +143,8 @@ public enum LyricsMatchRanker {
                 artists: candidate.artists,
                 durationMs: candidate.durationMs,
                 aliases: candidate.aliases,
-                hasSyncedLyrics: nil
+                hasSyncedLyrics: nil,
+                isSuspectedRomajiLyrics: false
             ),
             query: query
         )
@@ -142,9 +156,11 @@ public enum LyricsMatchRanker {
         let durationMs: Int64?
         let aliases: [String]
         let hasSyncedLyrics: Bool?
+        let isSuspectedRomajiLyrics: Bool
     }
 
-    /// 多源共享的核心打分实现；`hasSyncedLyrics == false` 时阻断自动高置信并限制置信度最高为 `.medium`。
+    /// 多源共享的核心打分实现；`hasSyncedLyrics == false` 时阻断自动高置信并限制置信度最高为 `.medium`，
+    /// `isSuspectedRomajiLyrics == true` 时大幅扣分、阻断自动落位并锁定置信度为 `.low`。
     static func scoreCore(input: ScoreInput, query: LyricsMatchQuery) -> LyricsMatchScore {
         let titleMatch = evaluateTitleMatch(title: input.title, aliases: input.aliases, query: query)
         let artistMatch = evaluateArtistMatch(artists: input.artists, query: query)
@@ -153,6 +169,10 @@ public enum LyricsMatchRanker {
         if let local = query.durationMs, let remote = input.durationMs {
             durationDelta = abs(local - remote)
         }
+
+        let durationTightConfirmed = durationDelta.map { $0 <= tightDurationToleranceMs } ?? false
+        let durationCloseConfirmed = durationDelta.map { $0 <= closeDurationToleranceMs } ?? false
+        let durationConflicts = durationDelta.map { $0 > closeDurationToleranceMs } ?? false
 
         var total = titleMatch.score + artistMatch.score
         if let delta = durationDelta {
@@ -164,22 +184,34 @@ public enum LyricsMatchRanker {
                 total -= 10
             }
         }
+        if artistMatch.isExplicitMismatch {
+            total -= artistMismatchPenalty
+        }
+        if !titleMatch.matched
+            && (artistMatch.exact || artistMatch.transliteration)
+            && durationTightConfirmed
+            && titlesUseDifferentWritingSystems(query.title, input.title) {
+            total += crossLanguageTightDurationBonus
+        }
+        if input.isSuspectedRomajiLyrics {
+            total -= suspectedRomajiPenalty
+        }
 
         // 自动落位门槛：
         // 1) 歌名精确 + 歌手精确 + 时长不冲突（未知视为通过）；
         // 2) 标题或歌手任一使用跨文字音译匹配（另一项精确或音译）+ 双方时长均已知且差值 ≤3s。
-        // 明确无时间轴的纯文本歌词（hasSyncedLyrics == false）一律不得自动落位，且置信度最高不超过 .medium。
-        let durationConflicts = durationDelta.map { $0 > closeDurationToleranceMs } ?? false
-        let durationCloseConfirmed = durationDelta.map { $0 <= closeDurationToleranceMs } ?? false
+        // 明确无时间轴的纯文本歌词或疑似日语罗马音歌词一律不得自动落位。
         let exactAutoEligible = titleMatch.exact && artistMatch.exact && !durationConflicts
         let transliterationAutoEligible = (titleMatch.exact || titleMatch.transliteration)
             && (artistMatch.exact || artistMatch.transliteration)
             && durationCloseConfirmed
-        let allowsAutoHigh = input.hasSyncedLyrics != false
+        let allowsAutoHigh = (input.hasSyncedLyrics != false) && !input.isSuspectedRomajiLyrics
         let autoEligible = allowsAutoHigh && (exactAutoEligible || transliterationAutoEligible)
 
         let confidence: MatchConfidence
-        if autoEligible {
+        if input.isSuspectedRomajiLyrics {
+            confidence = .low
+        } else if autoEligible {
             confidence = .high
         } else if total >= 60 {
             confidence = .medium
@@ -198,7 +230,8 @@ public enum LyricsMatchRanker {
             durationDeltaMs: durationDelta,
             totalScore: total,
             confidence: confidence,
-            isAutoHighEligible: autoEligible
+            isAutoHighEligible: autoEligible,
+            isSuspectedRomajiLyrics: input.isSuspectedRomajiLyrics
         )
     }
 
@@ -206,6 +239,7 @@ public enum LyricsMatchRanker {
         let exact: Bool
         let transliteration: Bool
         let contains: Bool
+        let isExplicitMismatch: Bool
 
         var score: Int {
             if exact || transliteration { return 30 }
@@ -245,10 +279,17 @@ public enum LyricsMatchRanker {
                 candidateArtists.contains { $0.contains(queryArtist) || queryArtist.contains($0) }
             }
 
+        let isExplicitMismatch = !queryArtists.isEmpty
+            && !candidateArtists.isEmpty
+            && !artistExact
+            && !artistTransliteration
+            && !artistContains
+
         return ArtistMatchResult(
             exact: artistExact,
             transliteration: artistTransliteration,
-            contains: artistContains
+            contains: artistContains,
+            isExplicitMismatch: isExplicitMismatch
         )
     }
 
@@ -257,6 +298,10 @@ public enum LyricsMatchRanker {
         let transliteration: Bool
         let alias: Bool
         let contains: Bool
+
+        var matched: Bool {
+            exact || transliteration || alias || contains
+        }
 
         var score: Int {
             if exact { return 50 }
@@ -370,6 +415,17 @@ public enum LyricsMatchRanker {
         }
         result.append(String(text[searchStart..<text.endIndex]))
         return result
+    }
+
+    /// 判断查询标题与候选标题是否分属不同文字体系（一侧含东亚文字，另一侧含 ASCII 拉丁字母且不含东亚文字）。
+    private static func titlesUseDifferentWritingSystems(_ lhs: String, _ rhs: String) -> Bool {
+        let lhsHasEastAsian = lhs.unicodeScalars.contains(where: JapaneseRomajiTransliterator.isCJKOrKanaOrHangulScalar)
+        let rhsHasEastAsian = rhs.unicodeScalars.contains(where: JapaneseRomajiTransliterator.isCJKOrKanaOrHangulScalar)
+        guard lhsHasEastAsian != rhsHasEastAsian else { return false }
+        let nonEastAsianSide = lhsHasEastAsian ? rhs : lhs
+        return nonEastAsianSide.unicodeScalars.contains { scalar in
+            (0x41...0x5A).contains(scalar.value) || (0x61...0x7A).contains(scalar.value)
+        }
     }
 }
 

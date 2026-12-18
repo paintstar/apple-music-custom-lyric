@@ -82,6 +82,8 @@ public struct PendingAutoFetchItem: Equatable, Codable, Sendable, Identifiable {
     public let topCandidateTitle: String?
     public let topCandidateArtist: String?
     public let enqueuedAt: String
+    /// 无推荐候选或进入待确认队列的原因说明（展示用）。
+    public let note: String?
 
     public var id: String { trackKey }
 
@@ -91,7 +93,8 @@ public struct PendingAutoFetchItem: Equatable, Codable, Sendable, Identifiable {
         artist: String?,
         topCandidateTitle: String?,
         topCandidateArtist: String?,
-        enqueuedAt: String = LyricTimestamp.now()
+        enqueuedAt: String = LyricTimestamp.now(),
+        note: String? = nil
     ) {
         self.trackKey = trackKey
         self.title = title
@@ -99,6 +102,7 @@ public struct PendingAutoFetchItem: Equatable, Codable, Sendable, Identifiable {
         self.topCandidateTitle = topCandidateTitle
         self.topCandidateArtist = topCandidateArtist
         self.enqueuedAt = enqueuedAt
+        self.note = note
     }
 }
 

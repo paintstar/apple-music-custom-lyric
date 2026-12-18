@@ -14,7 +14,9 @@ struct OnlineLyricsRankerTests {
         artists: [String],
         durationMs: Int64? = nil,
         aliases: [String] = [],
-        hasSyncedLyrics: Bool? = nil
+        hasSyncedLyrics: Bool? = nil,
+        prefetchedSyncedLyrics: String? = nil,
+        prefetchedPlainLyrics: String? = nil
     ) -> OnlineLyricsCandidate {
         OnlineLyricsCandidate(
             source: source,
@@ -23,7 +25,9 @@ struct OnlineLyricsRankerTests {
             artists: artists,
             durationMs: durationMs,
             aliases: aliases,
-            hasSyncedLyrics: hasSyncedLyrics
+            hasSyncedLyrics: hasSyncedLyrics,
+            prefetchedSyncedLyrics: prefetchedSyncedLyrics,
+            prefetchedPlainLyrics: prefetchedPlainLyrics
         )
     }
 
@@ -54,6 +58,9 @@ struct OnlineLyricsRankerTests {
         #expect(converted.hasSyncedLyrics == nil)
         #expect(converted.prefetchedSyncedLyrics == nil)
         #expect(converted.prefetchedPlainLyrics == nil)
+        #expect(!converted.isSuspectedRomajiLyrics)
+        #expect(converted.lyricsPreview == nil)
+        #expect(converted.lyricsPreviewTooltip == nil)
         #expect(converted.artistLine == "虚拟歌手甲 / 客串歌手乙")
         #expect(converted.aliasLine == "星河小舟")
 
@@ -63,7 +70,16 @@ struct OnlineLyricsRankerTests {
         #expect(payload.source == .netease)
         #expect(payload.externalRef == "netease:song:1001")
         #expect(payload.isSynced)
+        #expect(!payload.isSuspectedRomajiLyrics)
         #expect(payload.translatedLRC == "[00:01.00]虚构译文")
+
+        let romajiPayload = OnlineLyricsPayload(
+            source: .lrclib,
+            externalRef: "lrclib:track:999",
+            originalLRC: OnlineLyricsRankerQualityTests.fictionalRomajiLRC,
+            isSynced: true
+        )
+        #expect(romajiPayload.isSuspectedRomajiLyrics)
 
         let unsyncedNeteasePayload = OnlineLyricsPayload(
             netease: NeteaseLyrics(songId: 1002, originalLRC: "虚构无时间轴纯文本\n第二行纯文本", translatedLRC: nil)
@@ -191,8 +207,8 @@ struct OnlineLyricsRankerTests {
         #expect(lowUnsyncedScore.confidence == .low)
     }
 
-    @Test("同分排序：优先有时间轴（hasSyncedLyrics != false），再按毫秒时长差升序，最后保序")
-    func equalScoreOrdersSyncedBeforeUnsyncedThenDurationDeltaThenInputOrder() {
+    @Test("同分排序：有时间轴/未知优先于纯文本，网易云优先于 LRCLIB，再按毫秒时长差升序")
+    func equalScoreOrdersSyncedBeforeUnsyncedThenNeteaseThenDurationDelta() {
         let query = LyricsMatchQuery(title: "星河纸船", artist: "虚拟歌手甲", durationMs: 234_000)
         let unsyncedClosest = onlineCandidate(
             source: .lrclib,
@@ -228,12 +244,12 @@ struct OnlineLyricsRankerTests {
         )
 
         let ranked = LyricsMatchRanker.rankOnline(
-            candidates: [unsyncedClosest, syncedLooseInTolerance, neteaseCloser, syncedTieFirst],
+            candidates: [unsyncedClosest, syncedLooseInTolerance, syncedTieFirst, neteaseCloser],
             query: query
         )
         // 四条均为 100 分：
-        // neteaseCloser(delta=200) 与 syncedTieFirst(delta=200) 均为有轴/未知，按输入顺序排前两位；
-        // syncedLooseInTolerance(delta=2500) 排第三；
+        // 有轴/未知优先于纯文本，且网易云优先于 LRCLIB，因此 neteaseCloser 即使输入靠后也排首位；
+        // 同源 LRCLIB 内按时长差升序：syncedTieFirst(delta=200) 排在 syncedLooseInTolerance(delta=2500) 前；
         // unsyncedClosest 即使 delta=0 也因无时间轴排在最后。
         #expect(ranked.allSatisfy { $0.score.totalScore == 100 })
         #expect(ranked.map(\.candidate.id) == [
@@ -265,5 +281,136 @@ struct OnlineLyricsRankerTests {
 
         #expect(onlineRanked.map(\.candidate.songId) == neteaseRanked.map(\.candidate.songId))
         #expect(onlineRanked.map(\.score) == neteaseRanked.map(\.score))
+    }
+}
+
+@Suite("OnlineLyricsRankerQuality")
+struct OnlineLyricsRankerQualityTests {
+
+    static let fictionalRomajiLRC = """
+    [00:01.00]Kimi no koto zutto omotte iru
+    [00:05.00]Yoru no sora ni kaze ga fuku
+    [00:09.00]Namida wa mou misenai yo
+    """
+
+    private func onlineCandidate(
+        source: LyricsProviderSource,
+        id: Int64,
+        title: String,
+        artists: [String],
+        durationMs: Int64? = nil,
+        hasSyncedLyrics: Bool? = nil,
+        prefetchedSyncedLyrics: String? = nil,
+        prefetchedPlainLyrics: String? = nil
+    ) -> OnlineLyricsCandidate {
+        OnlineLyricsCandidate(
+            source: source,
+            songId: id,
+            title: title,
+            artists: artists,
+            durationMs: durationMs,
+            hasSyncedLyrics: hasSyncedLyrics,
+            prefetchedSyncedLyrics: prefetchedSyncedLyrics,
+            prefetchedPlainLyrics: prefetchedPlainLyrics
+        )
+    }
+
+    @Test("同分排序：网易云优先于 LRCLIB，即使 LRCLIB 时长差更小且输入靠前")
+    func equalScorePrefersNeteaseOverLRCLibEvenWithLargerDurationDelta() {
+        let query = LyricsMatchQuery(title: "星河纸船", artist: "虚拟歌手甲", durationMs: 234_000)
+        let lrclibExactDuration = onlineCandidate(
+            source: .lrclib, id: 10, title: "星河纸船", artists: ["虚拟歌手甲"], durationMs: 234_000,
+            hasSyncedLyrics: true, prefetchedSyncedLyrics: "[00:01.00]夜の港に風が吹く\n[00:05.00]静かな波に星が揺れる"
+        )
+        let neteaseLargerDelta = onlineCandidate(
+            source: .netease, id: 20, title: "星河纸船", artists: ["虚拟歌手甲"], durationMs: 236_500
+        )
+        let ranked = LyricsMatchRanker.rankOnline(candidates: [lrclibExactDuration, neteaseLargerDelta], query: query)
+        #expect(ranked.allSatisfy { $0.score.totalScore == 100 })
+        #expect(ranked.map(\.candidate.id) == ["netease:song:20", "lrclib:track:10"])
+    }
+
+    @Test("疑似罗马音候选：总分扣 55（45 分）、置信度锁定 .low、禁止自动落位，纯文本+罗马音同样锁定 .low")
+    func suspectedRomajiCandidateIsPenalizedCappedAndDemoted() {
+        let query = LyricsMatchQuery(title: "星河纸船", artist: "虚拟歌手甲", durationMs: 200_000)
+        let romajiExact = onlineCandidate(
+            source: .lrclib, id: 1, title: "星河纸船", artists: ["虚拟歌手甲"], durationMs: 200_000,
+            hasSyncedLyrics: true, prefetchedSyncedLyrics: Self.fictionalRomajiLRC
+        )
+        #expect(romajiExact.isSuspectedRomajiLyrics)
+        #expect(romajiExact.lyricsPreview == "Kimi no koto zutto omotte iru / Yoru no sora ni kaze ga fuku")
+        #expect(romajiExact.lyricsPreviewTooltip?.contains("\n") == true)
+
+        // 歌名精确 +50 + 歌手精确 +30 + 近时长 +20 - 疑似罗马音 55 = 45
+        let romajiScore = LyricsMatchRanker.score(candidate: romajiExact, query: query)
+        #expect(romajiScore.totalScore == 45 && romajiScore.isSuspectedRomajiLyrics)
+        #expect(romajiScore.confidence == .low && !romajiScore.isAutoHighEligible)
+
+        // hasSyncedLyrics == false && isSuspectedRomajiLyrics == true 同时成立：仍锁定 .low 且不可自动落位
+        let unsyncedRomaji = onlineCandidate(
+            source: .lrclib, id: 4, title: "星河纸船", artists: ["虚拟歌手甲"], durationMs: 200_000,
+            hasSyncedLyrics: false, prefetchedPlainLyrics: Self.fictionalRomajiLRC
+        )
+        let unsyncedRomajiScore = LyricsMatchRanker.score(candidate: unsyncedRomaji, query: query)
+        #expect(unsyncedRomajiScore.totalScore == 45 && unsyncedRomajiScore.isSuspectedRomajiLyrics)
+        #expect(unsyncedRomajiScore.confidence == .low && !unsyncedRomajiScore.isAutoHighEligible)
+
+        // 同为 45 分的非罗马音候选（标题包含 +25 + 近时长 +20，缺歌手）必须排在疑似罗马音前
+        let nonRomajiTie = onlineCandidate(
+            source: .lrclib, id: 2, title: "星河纸船 (Live)", artists: [], durationMs: 200_000,
+            hasSyncedLyrics: true, prefetchedSyncedLyrics: "[00:01.00]夜の港に風が吹く\n[00:05.00]静かな波に星が揺れる"
+        )
+        let neteaseNormal = onlineCandidate(
+            source: .netease, id: 3, title: "星河纸船", artists: ["虚拟歌手甲"], durationMs: 200_500
+        )
+
+        let ranked = LyricsMatchRanker.rankOnline(
+            candidates: [unsyncedRomaji, romajiExact, nonRomajiTie, neteaseNormal], query: query
+        )
+        #expect(ranked.map(\.candidate.id) == ["netease:song:3", "lrclib:track:2", "lrclib:track:1", "lrclib:track:4"])
+        #expect(ranked[1].score.totalScore == 45 && ranked[2].score.totalScore == 45)
+        #expect(!ranked[1].score.isSuspectedRomajiLyrics && ranked[2].score.isSuspectedRomajiLyrics)
+    }
+
+    @Test("跨语种综合排序：紧时长(60) > 繁简/译名歌手差(55) > 1.5s跨语种(50) > 全匹配罗马音(45)")
+    func crossLanguageOriginalBeatsArtistMismatchMissingMetaAndSuspectedRomaji() {
+        let query = LyricsMatchQuery(title: "Empty Harbor", artist: "Aoki Haru", durationMs: 200_000)
+
+        // 网易云跨语种紧时长：歌手音译(+30) + 近时长(+20) + 跨语种紧时长(+10) = 60 (.medium)
+        let neteaseCrossTight = onlineCandidate(
+            source: .netease, id: 101, title: "虚构空港", artists: ["青木ハル"], durationMs: 200_000
+        )
+        // 繁简/译名歌手差但精确歌名近时长：+50 -15 +20 = 55 (.low)
+        let artistVariantClose = onlineCandidate(
+            source: .netease, id: 102, title: "Empty Harbor", artists: ["阿奥基哈鲁"], durationMs: 201_200
+        )
+        // 跨语种同歌手 1.5s 时长差：歌手音译(+30) + 近时长(+20) = 50 (.low)
+        let neteaseCrossMid = onlineCandidate(
+            source: .netease, id: 103, title: "虚构空港", artists: ["青木ハル"], durationMs: 201_500
+        )
+        // 缺歌手缺时长精确歌名：+50 = 50 (.low)
+        let missingArtistAndDuration = onlineCandidate(
+            source: .netease, id: 104, title: "Empty Harbor", artists: [], durationMs: nil
+        )
+        // LRCLIB 元数据全匹配但疑似罗马音：+50 +30 +20 -55 = 45 (.low, !isAutoHighEligible)
+        let lrclibRomajiExact = onlineCandidate(
+            source: .lrclib, id: 105, title: "Empty Harbor", artists: ["Aoki Haru"], durationMs: 200_000,
+            hasSyncedLyrics: true, prefetchedSyncedLyrics: Self.fictionalRomajiLRC
+        )
+
+        let ranked = LyricsMatchRanker.rankOnline(
+            candidates: [
+                lrclibRomajiExact, missingArtistAndDuration, neteaseCrossMid, artistVariantClose, neteaseCrossTight
+            ],
+            query: query
+        )
+        #expect(ranked.map(\.candidate.id) == [
+            "netease:song:101", "netease:song:102", "netease:song:103", "netease:song:104", "lrclib:track:105"
+        ])
+        #expect(ranked.map(\.score.totalScore) == [60, 55, 50, 50, 45])
+        #expect(ranked[0].score.confidence == .medium && !ranked[0].score.isAutoHighEligible)
+        #expect(ranked[1].score.confidence == .low && !ranked[1].score.isAutoHighEligible)
+        #expect(ranked[2].score.confidence == .low && ranked[2].score.artistTransliterationMatch)
+        #expect(ranked[4].score.confidence == .low && !ranked[4].score.isAutoHighEligible)
     }
 }

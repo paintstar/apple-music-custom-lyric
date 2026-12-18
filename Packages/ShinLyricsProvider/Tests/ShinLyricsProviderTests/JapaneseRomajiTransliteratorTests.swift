@@ -60,6 +60,23 @@ struct JapaneseRomajiTransliteratorTests {
         #expect(JapaneseRomajiTransliterator.suggestedKanaQueries(for: title).isEmpty)
     }
 
+    @Test("纯日语短词罗马音歌名（sore/ore/are/tame）正常转平假名，不被歌词扩展英文词表误拒")
+    func shortJapaneseRomajiTitlesStillConvertToHiragana() {
+        #expect(JapaneseRomajiTransliterator.toHiraganaIfLikelyRomaji("sore") == "それ")
+        #expect(JapaneseRomajiTransliterator.toHiraganaIfLikelyRomaji("ore") == "おれ")
+        #expect(JapaneseRomajiTransliterator.toHiraganaIfLikelyRomaji("are") == "あれ")
+        #expect(JapaneseRomajiTransliterator.toHiraganaIfLikelyRomaji("tame") == "ため")
+        #expect(JapaneseRomajiTransliterator.suggestedKanaQueries(for: "Sore") == ["それ", "ソレ"])
+        #expect(JapaneseRomajiTransliterator.suggestedKanaQueries(for: "Are") == ["あれ", "アレ"])
+        #expect(JapaneseRomajiTransliterator.suggestedKanaQueries(for: "Ore") == ["おれ", "オレ"])
+        #expect(JapaneseRomajiTransliterator.suggestedKanaQueries(for: "Tame") == ["ため", "タメ"])
+
+        // 原有英文拒绝集保持不变
+        #expect(JapaneseRomajiTransliterator.toHiraganaIfLikelyRomaji("Time") == nil)
+        #expect(JapaneseRomajiTransliterator.toHiraganaIfLikelyRomaji("Name") == nil)
+        #expect(JapaneseRomajiTransliterator.toHiraganaIfLikelyRomaji("More") == nil)
+    }
+
     @Test("已含假名、汉字、韩文或无拉丁字母时返回 nil", arguments: [
         "カワキヲアメク",
         "かわきをあめく",

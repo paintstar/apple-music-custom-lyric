@@ -104,12 +104,12 @@
 <p align="center">
   <img src="assets/lyrics-fetch.png" width="100%" alt="多源在线获取歌词双面板：左侧网易云与 LRCLIB 歌词库候选，右侧 DeepSeek 网页搜索两步选源" />
   <br />
-  <sub><strong>左：</strong>网易云 + LRCLIB 多源歌词库按匹配度、同步状态与时长差排序 · <strong>右：</strong>DeepSeek 网页搜索两步选源提取歌词</sub>
+  <sub><strong>左：</strong>歌词库默认优先网易云（可切 LRCLIB / 全部来源），展示正文首句预览并标注「无时间轴 / 疑似罗马音」 · <strong>右：</strong>DeepSeek 网页搜索两步选源提取歌词</sub>
 </p>
 
-- **网易云 + LRCLIB 多源自由切换**：在「歌词库」模式中可按需切换「全部来源 / 网易云 / LRCLIB」，自动回填去附注歌名与歌手，直观展示来源及「同步 / 纯文本」状态；智能排除伴奏版并优先排序高置信同步候选，日语曲目还支持罗马音转假名与按需 AI 推测原曲名。
+- **网易云 + LRCLIB 多源自由切换**：手动「歌词库」模式**默认优先搜索网易云**，顶部可按需切换「网易云 / LRCLIB / 全部来源」，自动回填去附注歌名与歌手，网易云未命中时支持一键切至 LRCLIB 备选或 DeepSeek 网页搜索；候选列表直接展示预取歌词正文首句预览（如 LRCLIB），仅在无时间轴时标注「无时间轴」、检测到纯日语罗马音正文时标注「疑似罗马音」并自动降权，不再对 LRCLIB 单独展示易歧义的「同步」标签；排序自动排除伴奏版，同分优先非罗马音、有时间轴与网易云，并避免仅同名但歌手无关的曲目压过同歌手跨语种曲目；日语曲目继续支持罗马音转假名与按需 AI 推测原曲名。
 - **DeepSeek 网页搜索两步选源**：两家歌词库均未收录时，可显式切换「DeepSeek 网页搜索」——第一步仅凭歌名与歌手检索候选网页供人工挑选可信来源，第二步抓取正文严格提取纯净歌词与可选双语拆分，绝不补全缺句或编造时间戳。
-- **歌单监听自动配词（纯文本不误落位）**：在设置中勾选关注播放列表，曲目成员变化时自动优先查网易云并回退 LRCLIB，标注「自动获取，未核对」；**仅高置信同步歌词可自动落位**，纯文本与不确定匹配统一进入待确认列表交由人工复核。
+- **歌单监听自动配词（纯文本与罗马音不误落位）**：在设置中勾选关注播放列表，曲目成员变化时自动优先查网易云并回退 LRCLIB，标注「自动获取，未核对」；**仅带同步时间轴、非疑似纯罗马音的高置信候选可自动落位**，无时间轴纯文本、疑似日语罗马音与不确定匹配统一进入待确认列表交由人工复核。
 - **人工成果永远优先**：所有在线获取结果均须经导入预览确认（明确展示译文配对行数或未配对情况）后才会落库，绝不静默覆盖手动导入或精修过的歌词与翻译。
 
 ### 05. 空格一键打轴、精修与可迁移本地数据
@@ -225,7 +225,7 @@ ShinApple 坚持 **Local-First · Zero Telemetry** 原则：无自建服务端�
 - **Music 自动化**：仅经 `Packages/ShinMusicScript` 调用 Music.app 公开 Apple Events / AppleScript / Scripting Bridge，不使用私有 MediaRemote API，不读取、录制、下载或分发受保护 Apple Music 音频流，也不读取或采集 Apple 官方歌词。同步本地歌词仅经静态参数化 AppleScript Handler（`NSAppleEventDescriptor` 传参，绝不拼接歌词文本为可执行代码）按用户显式触发或可选开关写入公开 `track.lyrics` 字段，写前检查已有自定义歌词防静默覆盖、写后强制回读校验。播放快照中的位置为权威时间（内部使用整数毫秒，未知为 `nil`），展示层仅允许有上限（默认 1 秒）的单调时钟短时插值。
 - **随机与临时管理歌单**：点选歌曲及筛选集合播放仅在需要保持范围与续播时创建/复用「ShinApple · 当前播放」歌单（仅含曲目引用，不改动原歌单或音频）。退出应用默认先停播并仅清理能核实归属且未被用户修改的自有管理清单（最多等待 10 秒，关闭窗口不触发）。
 - **歌词关联身份**：歌词文档与歌词行使用稳定 UUID（译文、逐行注音、整句笔记及生词出处按行 ID 与文本 revision 绑定，不用数组下标）；Music 外部引用带 `music-script:persistent:` 命名空间，不按歌名自动合并，跨机迁移后缺失可靠标识由用户确认。
-- **多源在线歌词获取（网易云 + LRCLIB）**：HTTP 请求仅限 `Packages/ShinLyricsProvider`，目标域名集中限定于 `music.163.com`、`interface3.music.163.com` 与 `lrclib.net`，匿名、串行限速（LRCLIB 禁用 Cookie），只查询歌曲信息与歌词文本，不读存登录凭据；歌单自动获取仅允许带同步时间轴的高置信候选自动落位，移出全部已选歌单时仅清理未人工编辑且不含人工翻译的自动文档。网易云端点并非官方公开 API，外部歌词服务可能受网络、收录或内容权限影响失败。
+- **多源在线歌词获取（网易云 + LRCLIB）**：HTTP 请求仅限 `Packages/ShinLyricsProvider`，目标域名集中限定于 `music.163.com`、`interface3.music.163.com` 与 `lrclib.net`，匿名、串行限速（LRCLIB 禁用 Cookie），只查询歌曲信息与歌词文本，不读存登录凭据；歌单自动获取仅允许带同步时间轴、非疑似纯罗马音的高置信候选自动落位，无时间轴纯文本、疑似日语罗马音与不确定匹配统一进入待确认列表交由人工复核，移出全部已选歌单时仅清理未人工编辑且不含人工翻译的自动文档。网易云端点并非官方公开 API，外部歌词服务可能受网络、收录或内容权限影响失败。
 - **本机词典、BYOK AI 学习与 DeepSeek 网页搜索**：划词默认调用系统 `CoreServices.DictionaryServices` 与 `NaturalLanguage` 在本机离线查询。AI 学习与 DeepSeek 网页搜索请求（`/v1/tools/search` 与 `/v1/tools/fetch`）均仅由 `Packages/ShinAIProvider/Sources/ShinAIProvider/OpenAICompatibleClient.swift` 发往用户配置的 HTTPS 或本地回环 HTTP 端点；学习任务按需发送歌词、参考译文和曲目信息（整句追问附带当前问题、必要上下文、已有 AI 解析和最近三轮问答），网页搜索须由用户显式触发、仅传输入的歌名与歌手，经两步人工选源、严格提取正文（不编造时间戳）与导入预览确认后写库。AI 功能不读取或发送音乐库清单与 Cookie，API Key 仅存于 macOS 钥匙串（`com.shinapple.ai-credentials`）。文本注音与唱法贴士仅基于歌词文字生成，不读取音频，不代表歌手实际演唱唱法。
 - **链接音频导入与 CC 字幕提取**：子进程调用严格限定于 `Packages/ShinAppServices/Sources/ShinAppServices/AudioLinkImportService.swift`，仅以 `Foundation.Process` 参数数组（禁止 shell 拼接）调用本机安装的 `yt-dlp` 与 `ffmpeg` 完成音频下载、可选人工 CC 字幕提取（不抓自动机翻字幕，失败不阻断入库）与元数据封装；用户选择的浏览器或 `cookies.txt` 仅透传来源参数/文件路径，应用本身绝不读取、解析、日志输出或持久化 Cookie 内容。
 - **应用更新与安装包校验**：更新检查与安装包下载仅经 `Packages/ShinAppServices/Sources/ShinAppServices/AppUpdateNetworkClient.swift` 匿名访问 GitHub Releases（域名集中限定于 `api.github.com`、`github.com`、`objects.githubusercontent.com`、`release-assets.githubusercontent.com` 与 `github-releases.githubusercontent.com`，仅 HTTPS、禁用 Cookie、校验重定向域名、强制 `sha256:` 摘要校验，零遥测或数据上传）；解包验签与原子替换子进程仅限 `Packages/ShinAppServices/Sources/ShinAppServices/AppUpdateInstaller.swift`（限 `/usr/bin/ditto`、`/usr/bin/hdiutil`、`/usr/bin/codesign` 与脱离主进程的静态参数化 `/bin/zsh` 替换脚本），替换前校验 `.app` 结构、`CFBundleIdentifier`、版本与 `codesign`，完整保留本机歌词库、生词本、偏好与钥匙串凭据并保护开发构建目录。

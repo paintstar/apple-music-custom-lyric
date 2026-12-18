@@ -11,77 +11,159 @@ extension AutoFetchModel {
         case imported
         case alreadyBound
         case unsyncedRequiresConfirmation
+        case romajiRequiresConfirmation
     }
 
     /// 搜索单曲候选并按置信度落位/入待确认队列。
     func fetchAndImport(track: MusicLibraryTrack, run: AutoFetchRun) async -> FetchOutcome {
         do {
-            let ranked = try await searchCandidates(for: track, run: run)
+            let searchResult = try await searchCandidates(for: track, run: run)
             guard run.isValid else { return .skipped }
-            guard let top = ranked.first else {
-                try await repository.enqueuePending(pendingItem(for: track, top: nil), isValid: { run.isValid })
-                return .pending
-            }
-            return try await handleTopCandidate(top, track: track, run: run)
+            return try await handleCandidates(searchResult, track: track, run: run)
         } catch {
             return await handleFetchError(error, track: track, run: run)
         }
     }
 
-    private func handleTopCandidate(
-        _ top: RankedOnlineCandidate,
+    private func handleCandidates(
+        _ initialResult: AutoSearchResult,
         track: MusicLibraryTrack,
         run: AutoFetchRun
     ) async throws -> FetchOutcome {
-        let sourceName = FetchProvenance.displayName(for: top.candidate.source.rawValue)
-        guard top.score.isAutoHighEligible else {
-            return try await enqueuePendingWithAudit(
-                track: track,
-                top: top,
-                detail: "最佳候选《\(top.candidate.title)》\(top.candidate.artistLine)（来源：\(sourceName)）"
-                    + "未达高置信门槛（\(top.score.confidence.displayName)），待确认",
-                run: run
+        var searchResult = initialResult
+        guard !searchResult.ranked.isEmpty else {
+            try await repository.enqueuePending(
+                pendingItem(for: track, top: nil, note: nil),
+                isValid: { run.isValid }
             )
+            return .pending
         }
-        switch try await autoImport(track: track, top: top, run: run) {
-        case .alreadyBound:
-            return .skipped
-        case .unsyncedRequiresConfirmation:
-            guard run.isValid else { return .skipped }
-            return try await enqueuePendingWithAudit(
-                track: track,
-                top: top,
-                detail: "候选歌词《\(top.candidate.title)》\(top.candidate.artistLine)（来源：\(sourceName)）"
-                    + "缺少同步时间轴，已转入待确认列表",
-                run: run
+
+        var state = EligibleImportState()
+        if let outcome = try await tryAutoImportEligible(
+            in: searchResult.ranked,
+            state: &state,
+            track: track,
+            run: run
+        ) {
+            return outcome
+        }
+
+        var lrclibFallbackNote: String?
+        if (!state.rejected.isEmpty || state.firstTransientError != nil) && !searchResult.searchedLRCLib {
+            try run.check()
+            let fallback = try await searchLRCLibFallback(
+                track: track, context: searchResult.context, run: run
             )
-        case .imported:
-            guard run.isValid else { return .skipped }
-            await repository.appendAudit(AutoFetchAuditEntry(
-                action: .imported,
-                trackKey: track.trackRef,
-                title: track.title,
-                detail: "高置信匹配《\(top.candidate.title)》\(top.candidate.artistLine)（来源：\(sourceName)），"
-                    + "已落位（自动获取，未核对）"
-            ), isValid: { run.isValid })
-            return .imported
+            lrclibFallbackNote = fallback.errorNote
+            if !fallback.candidates.isEmpty {
+                let fallbackIds = Set(fallback.candidates.map(\.id))
+                searchResult.accumulator.append(fallback.candidates, query: searchResult.context.query)
+                let fallbackRanked = searchResult.ranked.filter { fallbackIds.contains($0.candidate.id) }
+                if let outcome = try await tryAutoImportEligible(
+                    in: fallbackRanked,
+                    state: &state,
+                    track: track,
+                    run: run
+                ) {
+                    return outcome
+                }
+            }
+        }
+
+        if state.rejected.isEmpty, let transientError = state.firstTransientError {
+            throw transientError
+        }
+
+        guard run.isValid else { return .skipped }
+        return try await enqueuePendingFromCandidates(
+            ranked: searchResult.ranked,
+            rejected: state.rejected,
+            lrclibFallbackNote: lrclibFallbackNote,
+            track: track,
+            run: run
+        )
+    }
+
+    private func tryAutoImportEligible(
+        in ranked: [RankedOnlineCandidate],
+        state: inout EligibleImportState,
+        track: MusicLibraryTrack,
+        run: AutoFetchRun
+    ) async throws -> FetchOutcome? {
+        var attempts = 0
+        for item in ranked where item.score.isAutoHighEligible && !state.attemptedIds.contains(item.candidate.id) {
+            guard attempts < Self.maxEligibleAttemptsPerPass else { break }
+            state.attemptedIds.insert(item.candidate.id)
+            attempts += 1
+            try run.check()
+            if let outcome = try await attemptSingleAutoImport(
+                item: item, state: &state, track: track, run: run
+            ) {
+                return outcome
+            }
+        }
+        return nil
+    }
+
+    private func attemptSingleAutoImport(
+        item: RankedOnlineCandidate,
+        state: inout EligibleImportState,
+        track: MusicLibraryTrack,
+        run: AutoFetchRun
+    ) async throws -> FetchOutcome? {
+        do {
+            switch try await autoImport(track: track, top: item, run: run) {
+            case .alreadyBound:
+                return .skipped
+            case .unsyncedRequiresConfirmation:
+                state.rejected.append(RejectedAutoCandidate(item: item, reason: .unsynced))
+            case .romajiRequiresConfirmation:
+                state.rejected.append(RejectedAutoCandidate(item: item, reason: .romaji))
+            case .imported:
+                return await recordAutoImported(item: item, track: track, run: run)
+            }
+            return nil
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            try run.check()
+            try recordAutoImportError(error, item: item, state: &state)
+            return nil
         }
     }
 
-    private func enqueuePendingWithAudit(
+    private func recordAutoImported(
+        item: RankedOnlineCandidate,
         track: MusicLibraryTrack,
-        top: RankedOnlineCandidate,
-        detail: String,
         run: AutoFetchRun
-    ) async throws -> FetchOutcome {
-        try await repository.enqueuePending(pendingItem(for: track, top: top), isValid: { run.isValid })
+    ) async -> FetchOutcome {
+        guard run.isValid else { return .skipped }
+        let sourceName = FetchProvenance.displayName(for: item.candidate.source.rawValue)
         await repository.appendAudit(AutoFetchAuditEntry(
-            action: .pending,
+            action: .imported,
             trackKey: track.trackRef,
             title: track.title,
-            detail: detail
+            detail: "高置信匹配《\(item.candidate.title)》\(item.candidate.artistLine)（来源：\(sourceName)），"
+                + "已落位（自动获取，未核对）"
         ), isValid: { run.isValid })
-        return .pending
+        return .imported
+    }
+
+    private func recordAutoImportError(
+        _ error: any Error,
+        item: RankedOnlineCandidate,
+        state: inout EligibleImportState
+    ) throws {
+        if let reason = Self.unavailableReason(for: error) {
+            state.rejected.append(RejectedAutoCandidate(item: item, reason: .unavailable(reason)))
+        } else if Self.isTransientFetchError(error) {
+            if state.firstTransientError == nil {
+                state.firstTransientError = error
+            }
+        } else {
+            throw error
+        }
     }
 
     private func handleFetchError(
@@ -105,38 +187,15 @@ extension AutoFetchModel {
     }
 
     /// 曲目的展示/搜索用歌手（优先曲艺人，回退专辑艺人）。
-    private func artist(of track: MusicLibraryTrack) -> String? {
+    func artist(of track: MusicLibraryTrack) -> String? {
         track.artist ?? track.albumArtist
-    }
-
-    private struct AutoSearchContext {
-        let artist: String?
-        let primaryKeyword: String
-        let query: LyricsMatchQuery
-    }
-
-    private struct CandidateAccumulator {
-        var merged: [OnlineLyricsCandidate] = []
-        var seenIds: Set<String> = []
-        var ranked: [RankedOnlineCandidate] = []
-
-        mutating func append(_ incoming: [OnlineLyricsCandidate], query: LyricsMatchQuery) {
-            var added = false
-            for candidate in incoming where seenIds.insert(candidate.id).inserted {
-                merged.append(candidate)
-                added = true
-            }
-            if added {
-                ranked = LyricsMatchRanker.rankOnline(candidates: merged, query: query)
-            }
-        }
     }
 
     /// 网易云优先（含罗马音→假名回退），未命中高置信同步词时再补充搜索 LRCLIB 合并打分。
     private func searchCandidates(
         for track: MusicLibraryTrack,
         run: AutoFetchRun
-    ) async throws -> [RankedOnlineCandidate] {
+    ) async throws -> AutoSearchResult {
         let artist = artist(of: track)
         let keyword = artist.map { "\(track.title) \($0)" } ?? track.title
         let query = LyricsMatchQuery(
@@ -176,7 +235,9 @@ extension AutoFetchModel {
 
         var lrclibError: (any Error)?
         var lrclibNoResults = false
+        var searchedLRCLib = false
         if !accumulator.ranked.contains(where: { $0.score.isAutoHighEligible }) {
+            searchedLRCLib = true
             try run.check()
             do {
                 let lrclibCandidates = try await fetchService.searchOnlineSongs(
@@ -200,7 +261,7 @@ extension AutoFetchModel {
             if let lrclibError { throw lrclibError }
             if neteaseNoResults || lrclibNoResults { throw OnlineLyricsError.noResults }
         }
-        return accumulator.ranked
+        return AutoSearchResult(accumulator: accumulator, context: context, searchedLRCLib: searchedLRCLib)
     }
 
     private func appendNeteaseKanaFallback(
@@ -247,33 +308,27 @@ extension AutoFetchModel {
         }
     }
 
-    /// 待确认记录（含最佳候选摘要，帮助用户判断）。
-    private func pendingItem(
-        for track: MusicLibraryTrack, top: RankedOnlineCandidate?
-    ) -> PendingAutoFetchItem {
-        PendingAutoFetchItem(
-            trackKey: track.trackRef,
-            title: track.title,
-            artist: artist(of: track),
-            topCandidateTitle: top?.candidate.title,
-            topCandidateArtist: top?.candidate.artistLine
-        )
-    }
-
     /// 高置信候选自动落位：每首一个独立导入会话（自动管线专用实例，
     /// 不与用户手动导入互抢），走与手动导入完全相同的解析/校验/事务提交。
-    /// 任一环节发现无有效时间轴均取消会话并返回 `.unsyncedRequiresConfirmation`，由调用方转入待确认队列。
+    /// 任一环节发现无有效时间轴或疑似日语罗马音均取消会话并转入待确认队列；
+    /// 会话打开后如遇解析或确认异常亦立即取消会话再上抛。
     private func autoImport(
         track: MusicLibraryTrack, top: RankedOnlineCandidate, run: AutoFetchRun
     ) async throws -> AutoImportResult {
         guard top.candidate.hasSyncedLyrics != false else {
             return .unsyncedRequiresConfirmation
         }
+        guard !top.candidate.isSuspectedRomajiLyrics else {
+            return .romajiRequiresConfirmation
+        }
         let artist = artist(of: track)
         let payload = try await fetchService.fetchOnlineLyrics(for: top.candidate)
         try run.check()
         guard payload.isSynced else {
             return .unsyncedRequiresConfirmation
+        }
+        guard !payload.isSuspectedRomajiLyrics else {
+            return .romajiRequiresConfirmation
         }
 
         let synthesis = BilingualLRCSynthesizer.synthesizeWithStatus(
@@ -295,21 +350,30 @@ extension AutoFetchModel {
             queryArtist: artist
         )
         try await importService.openImportSession(target: target, provenance: provenance)
-        try run.check()
-        let preview = try await importService.ingest(
-            fileData: Data(synthesis.text.utf8), filename: nil
-        )
-        try run.check()
-        guard preview.timedLineCount > 0 else {
+        do {
+            try run.check()
+            let preview = try await importService.ingest(
+                fileData: Data(synthesis.text.utf8), filename: nil
+            )
+            try run.check()
+            guard preview.timedLineCount > 0 else {
+                await importService.cancel()
+                return .unsyncedRequiresConfirmation
+            }
+            if case .matched = synthesis.translationStatus, preview.pairedTimestampsAvailable {
+                _ = await importService.setBilingualMode(.pairedTimestamps)
+            }
+            try run.check()
+            let confirmed = try await importService.confirmImportIfUnbound(isValid: { run.isValid })
+            if confirmed == nil {
+                await importService.cancel()
+                return .alreadyBound
+            }
+            return .imported
+        } catch {
             await importService.cancel()
-            return .unsyncedRequiresConfirmation
+            throw error
         }
-        if case .matched = synthesis.translationStatus, preview.pairedTimestampsAvailable {
-            _ = await importService.setBilingualMode(.pairedTimestamps)
-        }
-        try run.check()
-        let confirmed = try await importService.confirmImportIfUnbound(isValid: { run.isValid })
-        return confirmed != nil ? .imported : .alreadyBound
     }
 
     /// 获取/导入失败统一记审计（用户可在设置页核对失败原因）。

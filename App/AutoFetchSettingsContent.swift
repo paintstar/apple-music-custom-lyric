@@ -41,7 +41,8 @@ struct AutoFetchSettingsContent: View {
             get: { model.settings.isEnabled },
             set: { newValue in Task { await model.setEnabled(newValue) } }
         ))
-        .help("优先由网易云提供并支持 LRCLIB 同步歌词回退（匿名、仅歌词文本）；手动导入的歌词永远优先，不会被自动获取覆盖或删除")
+        .help("优先由网易云提供并支持 LRCLIB 同步歌词回退（匿名、仅歌词文本）；无时间轴纯文本与疑似纯罗马音歌词不会自动落位，"
+            + "均转入待确认列表；手动导入的歌词永远优先，不会被自动获取覆盖或删除")
     }
 
     // MARK: - 歌单勾选
@@ -92,11 +93,16 @@ struct AutoFetchSettingsContent: View {
                             Text("\(item.title)\(item.artist.map { " — \($0)" } ?? "")")
                                 .font(.callout)
                                 .lineLimit(1)
-                            if let candidate = item.topCandidateTitle {
+                            if let candidate = item.topCandidateTitle, !candidate.isEmpty {
                                 Text("最接近的候选：\(candidate)\(item.topCandidateArtist.map { " \($0)" } ?? "")")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
+                            } else if let note = item.note, !note.isEmpty {
+                                Text(note)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
                             } else {
                                 Text("搜索无结果，可换个关键词试试")
                                     .font(.caption)
@@ -206,6 +212,7 @@ struct AutoFetchSettingsContent: View {
 
     private var behaviorNote: some View {
         Text("行为说明：优先从网易云获取，未命中高置信同步歌词时回退 LRCLIB 同步词库（匿名获取，仅歌词文本与翻译，不碰音频）；"
+            + "无时间轴纯文本与疑似纯罗马音歌词不会自动落位，均转入待确认列表。"
             + "自动获取的内容标记「自动获取，未核对」。你手动导入或人工编辑过的歌词永远优先——不会被自动获取覆盖，"
             + "移出播放列表时也不会被自动删除。取消勾选播放列表只停止监控，已获取的歌词保留。")
             .font(.caption)

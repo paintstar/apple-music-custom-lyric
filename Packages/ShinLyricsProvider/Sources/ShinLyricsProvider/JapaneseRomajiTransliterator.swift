@@ -27,10 +27,46 @@ public enum JapaneseRomajiTransliterator {
         var converted: [String] = []
         converted.reserveCapacity(loweredTokens.count)
         for token in loweredTokens {
-            guard let kana = transliterateToken(token) else { return nil }
+            guard let kana = transliterateToken(token, allowLabialNasalM: false) else { return nil }
             converted.append(kana)
         }
         return converted.joined(separator: " ")
+    }
+
+    // MARK: - 包内复用工具
+
+    /// 检测单个 Unicode 标量是否属于平假名、片假名（含半角与扩展）、中日韩汉字或韩文。
+    static func isCJKOrKanaOrHangulScalar(_ scalar: UnicodeScalar) -> Bool {
+        switch scalar.value {
+        case 0x3040...0x309F,       // 平假名
+             0x30A0...0x30FF,       // 片假名
+             0x31F0...0x31FF,       // 片假名语音扩展
+             0xFF65...0xFF9F,       // 半角片假名
+             0x3400...0x4DBF,       // CJK 扩展 A
+             0x4E00...0x9FFF,       // CJK 基本汉字
+             0xF900...0xFAFF,       // CJK 兼容汉字
+             0x20000...0x2EBEF,     // CJK 扩展 B-F
+             0x1100...0x11FF,       // 韩文字母
+             0x3130...0x318F,       // 韩文兼容字母
+             0xAC00...0xD7AF:       // 韩文音节
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// 供包内测试校验词表互斥。
+    static var commonEnglishWordSet: Set<String> { commonEnglishWords }
+
+    /// 判断小写词段是否属于碰巧符合日语音节切分的常见英文短词。
+    static func isCommonEnglishWord(_ loweredToken: String) -> Bool {
+        commonEnglishWords.contains(loweredToken)
+    }
+
+    /// 判断小写词段是否可无残留切分为合法日语音节。
+    /// - Parameter allowLabialNasalM: 为 true 时额外允许传统 Hepburn 拼写里位于 `b`/`p`/`m` 前的 `m` 作为拨音 `ん`。
+    static func isValidRomajiWord(_ loweredToken: String, allowLabialNasalM: Bool = false) -> Bool {
+        transliterateToken(loweredToken, allowLabialNasalM: allowLabialNasalM) != nil
     }
 
     /// 将平假名转为片假名。
@@ -60,24 +96,7 @@ public enum JapaneseRomajiTransliterator {
 
     /// 检测平假名、片假名（含半角与扩展）、中日韩汉字及韩文。
     private static func containsCJKOrKanaOrHangul(_ text: String) -> Bool {
-        text.unicodeScalars.contains { scalar in
-            switch scalar.value {
-            case 0x3040...0x309F,       // 平假名
-                 0x30A0...0x30FF,       // 片假名
-                 0x31F0...0x31FF,       // 片假名语音扩展
-                 0xFF65...0xFF9F,       // 半角片假名
-                 0x3400...0x4DBF,       // CJK 扩展 A
-                 0x4E00...0x9FFF,       // CJK 基本汉字
-                 0xF900...0xFAFF,       // CJK 兼容汉字
-                 0x20000...0x2EBEF,     // CJK 扩展 B-F
-                 0x1100...0x11FF,       // 韩文字母
-                 0x3130...0x318F,       // 韩文兼容字母
-                 0xAC00...0xD7AF:       // 韩文音节
-                return true
-            default:
-                return false
-            }
-        }
+        text.unicodeScalars.contains(where: isCJKOrKanaOrHangulScalar)
     }
 
     private static func isApostrophe(_ char: Character) -> Bool {
@@ -111,7 +130,10 @@ public enum JapaneseRomajiTransliterator {
 
     // MARK: - 单词段罗马音转平假名
 
-    private static func transliterateToken(_ token: String) -> String? {
+    private static func transliterateToken(
+        _ token: String,
+        allowLabialNasalM: Bool = false
+    ) -> String? {
         let chars = Array(token)
         let count = chars.count
         var index = 0
@@ -119,8 +141,13 @@ public enum JapaneseRomajiTransliterator {
         output.reserveCapacity(count)
 
         while index < count {
-            // 1. 拨音 n 特殊处理（n'、词尾 n、n 后接非元音/非 y）
-            if let consumed = consumeNasalN(chars, at: index, output: &output) {
+            // 1. 拨音特殊处理（n'、词尾 n、n 后接非元音/非 y；可选允许唇音 b/p/m 前的 m）
+            if let consumed = consumeNasal(
+                chars,
+                at: index,
+                allowLabialNasalM: allowLabialNasalM,
+                output: &output
+            ) {
                 index += consumed
                 continue
             }
@@ -142,6 +169,25 @@ public enum JapaneseRomajiTransliterator {
             return nil
         }
         return output.isEmpty ? nil : output
+    }
+
+    /// 统一处理拨音：当 `allowLabialNasalM == true` 时先识别传统 Hepburn 位于非词首且在 `b`/`p`/`m` 前的 `m`。
+    private static func consumeNasal(
+        _ chars: [Character],
+        at index: Int,
+        allowLabialNasalM: Bool,
+        output: inout String
+    ) -> Int? {
+        if allowLabialNasalM,
+           index > 0,
+           chars[index] == "m",
+           index + 2 < chars.count,
+           labialNasalFollowers.contains(chars[index + 1]),
+           vowels.contains(chars[index + 2]) || chars[index + 2] == "y" {
+            output.append("ん")
+            return 1
+        }
+        return consumeNasalN(chars, at: index, output: &output)
     }
 
     /// 处理拨音 `n`：
@@ -218,9 +264,14 @@ public enum JapaneseRomajiTransliterator {
         return nil
     }
 
-    // MARK: - 音节映射表与防误伤英文词表
+}
+
+// MARK: - 音节映射表与防误伤英文词表
+
+extension JapaneseRomajiTransliterator {
 
     private static let vowels: Set<Character> = ["a", "i", "u", "e", "o"]
+    private static let labialNasalFollowers: Set<Character> = ["b", "p", "m"]
     private static let sokuonConsonants: Set<Character> = ["k", "s", "t", "p", "c", "b", "d", "g", "z"]
 
     private static let vowelMap: [Character: String] = [
@@ -232,7 +283,7 @@ public enum JapaneseRomajiTransliterator {
     ]
 
     private static let threeLetterMap: [String: String] = [
-        "shi": "し", "chi": "ち", "tsu": "つ",
+        "shi": "し", "chi": "ち", "tsu": "つ", "dzu": "づ",
         "sha": "しゃ", "shu": "しゅ", "she": "しぇ", "sho": "しょ",
         "cha": "ちゃ", "chu": "ちゅ", "che": "ちぇ", "cho": "ちょ",
         "kya": "きゃ", "kyu": "きゅ", "kyo": "きょ",

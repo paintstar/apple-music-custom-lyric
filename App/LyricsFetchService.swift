@@ -9,25 +9,25 @@ import ShinLyricsProvider
 
 /// 在线歌词库搜索范围。
 enum LyricsSearchScope: String, CaseIterable, Identifiable, Equatable, Sendable {
-    case all
     case netease
     case lrclib
+    case all
 
     var id: String { rawValue }
 
     var displayName: String {
         switch self {
-        case .all: return "全部来源"
         case .netease: return "网易云"
         case .lrclib: return "LRCLIB"
+        case .all: return "全部来源"
         }
     }
 
     var sources: [LyricsProviderSource] {
         switch self {
-        case .all: return [.netease, .lrclib]
         case .netease: return [.netease]
         case .lrclib: return [.lrclib]
+        case .all: return [.netease, .lrclib]
         }
     }
 }
@@ -255,6 +255,17 @@ struct MockLyricsFetchService: LyricsFetchServicing {
                 hasSyncedLyrics: false,
                 prefetchedSyncedLyrics: nil,
                 prefetchedPlainLyrics: mockLRCLibPlainLyrics
+            ),
+            OnlineLyricsCandidate(
+                source: .lrclib,
+                songId: 8_200_103,
+                title: "模拟歌曲 (Romaji)",
+                artists: ["演示歌手一"],
+                album: "虚构罗马音演示集",
+                durationMs: 201_000,
+                hasSyncedLyrics: true,
+                prefetchedSyncedLyrics: mockLRCLibRomajiLRC,
+                prefetchedPlainLyrics: nil
             )
         ]
     }
@@ -283,6 +294,12 @@ struct MockLyricsFetchService: LyricsFetchServicing {
     星光照亮虚构的海岸线
     夜风吹过未曾命名的街
     旋律在演示回声里盘旋
+    """
+
+    private static let mockLRCLibRomajiLRC = """
+    [00:01.000]Yoru no kaze ga kokoro ni fukeba
+    [00:05.200]Shizuka na yume wo zutto miteiru
+    [00:09.600]Ashita no sora wa kitto hareru yo
     """
 }
 

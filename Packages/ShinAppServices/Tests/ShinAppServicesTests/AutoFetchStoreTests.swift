@@ -198,6 +198,62 @@ struct AutoFetchStoreTests {
         #expect(!pending.contains { $0.trackKey == "k-bulk-5" })
     }
 
+    @Test("待确认记录：兼容不含 note 字段的旧版 JSON，并支持带 note 存取往返")
+    func pendingItemLegacyDecodeAndNoteRoundTrip() async throws {
+        let (store, dir) = try TestEnv.makeTempStore()
+        defer { TestEnv.cleanup(dir) }
+        let repo = AutoFetchStore(store: store)
+
+        // 不含 note 键的旧版持久化 JSON 应无损解码且 note 为 nil。
+        let legacyJSON = """
+        [
+            {
+                "trackKey": "k-legacy",
+                "title": "旧版虚构曲目",
+                "artist": "虚构演唱者",
+                "topCandidateTitle": "旧版候选",
+                "topCandidateArtist": "候选演唱者",
+                "enqueuedAt": "2026-01-01T00:00:00Z"
+            }
+        ]
+        """
+        let decodedDirect = try JSONDecoder().decode([PendingAutoFetchItem].self, from: Data(legacyJSON.utf8))
+        #expect(decodedDirect == [
+            PendingAutoFetchItem(
+                trackKey: "k-legacy",
+                title: "旧版虚构曲目",
+                artist: "虚构演唱者",
+                topCandidateTitle: "旧版候选",
+                topCandidateArtist: "候选演唱者",
+                enqueuedAt: "2026-01-01T00:00:00Z",
+                note: nil
+            )
+        ])
+
+        try await store.setSettingValue(legacyJSON, forKey: AutoFetchStore.pendingKey)
+        let loadedLegacy = await repo.pendingItems()
+        #expect(loadedLegacy == decodedDirect)
+        #expect(loadedLegacy.first?.note == nil)
+
+        // 带 note 字段的新记录应能正常存取往返，且不影响已有无 note 记录。
+        let itemWithNote = PendingAutoFetchItem(
+            trackKey: "k-note",
+            title: "虚构待确认曲目",
+            artist: "虚构歌手",
+            topCandidateTitle: nil,
+            topCandidateArtist: nil,
+            enqueuedAt: "2026-01-02T00:00:00Z",
+            note: "仅找到疑似罗马音候选，建议切源或手动确认"
+        )
+        try await repo.enqueuePending(itemWithNote)
+
+        let restarted = AutoFetchStore(store: store)
+        let pending = await restarted.pendingItems()
+        #expect(pending.count == 2)
+        #expect(pending.first { $0.trackKey == "k-legacy" }?.note == nil)
+        #expect(pending.first { $0.trackKey == "k-note" } == itemWithNote)
+    }
+
     @Test("显式资源删除仅清目标歌曲获取和待确认，保留其他工作与成员基准")
     func discardOnlyTargetFetchWork() async throws {
         let (store, dir) = try TestEnv.makeTempStore()

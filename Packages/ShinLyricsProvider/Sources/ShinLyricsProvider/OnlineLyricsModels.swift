@@ -50,6 +50,12 @@ public struct OnlineLyricsCandidate: Identifiable, Equatable, Sendable {
     public let prefetchedSyncedLyrics: String?
     /// 搜索响应已附带的纯文本歌词原文（无时间轴）。
     public let prefetchedPlainLyrics: String?
+    /// 基于搜索响应附带歌词检测到的疑似日语罗马音歌词标记；无预取歌词时为 false。
+    public let isSuspectedRomajiLyrics: Bool
+    /// 候选卡片单行歌词摘要预览；无预取歌词或清洗后为空时为 nil。
+    public let lyricsPreview: String?
+    /// 候选卡片悬停多行歌词预览；无预取歌词或清洗后为空时为 nil。
+    public let lyricsPreviewTooltip: String?
 
     /// UI 展示用歌手行（空列表返回空串，不冒充「未知」）。
     public var artistLine: String { artists.joined(separator: " / ") }
@@ -85,6 +91,14 @@ public struct OnlineLyricsCandidate: Identifiable, Equatable, Sendable {
         self.hasSyncedLyrics = hasSyncedLyrics
         self.prefetchedSyncedLyrics = prefetchedSyncedLyrics
         self.prefetchedPlainLyrics = prefetchedPlainLyrics
+
+        let inspection = LyricsTextQualityInspector.inspect(
+            syncedLyrics: prefetchedSyncedLyrics,
+            plainLyrics: prefetchedPlainLyrics
+        )
+        self.isSuspectedRomajiLyrics = inspection.isSuspectedRomajiLyrics
+        self.lyricsPreview = inspection.preview
+        self.lyricsPreviewTooltip = inspection.tooltipPreview
     }
 
     /// 从既有网易云候选构造统一多源候选（搜索阶段是否含时间轴未知，保持为 nil）。
@@ -115,6 +129,8 @@ public struct OnlineLyricsPayload: Equatable, Sendable {
     public let translatedLRC: String?
     /// 是否包含时间轴（true = 同步 LRC，false = 仅纯文本）。
     public let isSynced: Bool
+    /// 原文歌词是否疑似整段为日语罗马音转写（构造时一次性计算并缓存）。
+    public let isSuspectedRomajiLyrics: Bool
 
     public init(
         source: LyricsProviderSource,
@@ -128,6 +144,7 @@ public struct OnlineLyricsPayload: Equatable, Sendable {
         self.originalLRC = originalLRC
         self.translatedLRC = translatedLRC
         self.isSynced = isSynced
+        self.isSuspectedRomajiLyrics = LyricsTextQualityInspector.isSuspectedJapaneseRomajiLyrics(originalLRC)
     }
 
     /// 检测歌词文本中是否包含至少一条合法的行首 LRC 时间标签（秒数须在 `00...59`）。
