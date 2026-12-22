@@ -76,6 +76,7 @@ extension LyricsPanelModel {
     /// 协调器从不用计时器累加，重算即从真实位置重新出发。
     func refreshSyncFromForeground() {
         coordinator?.refresh()
+        refreshLivePresentation(forceReanchor: true)
     }
 
     func clearStudyMarks() {

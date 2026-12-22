@@ -1,4 +1,6 @@
+import CommonCrypto
 import Foundation
+import os
 import Testing
 @testable import ShinLyricsProvider
 
@@ -86,7 +88,7 @@ struct NeteaseLyricsClientTests {
         ) { #expect($0 == .emptyQuery) }
     }
 
-    @Test("歌词请求走 eapi 形态：POST + 加密 body + interface3 host")
+    @Test("歌词请求走 eapi v1 形态：POST + 加密 body 含 YRC 参数 + 匿名 Cookie + interface3 host")
     func lyricsRequestUsesEAPI() async throws {
         var captured: URLRequest?
         MockURLProtocol.handler = { request in
@@ -100,7 +102,8 @@ struct NeteaseLyricsClientTests {
         let request = try #require(captured)
         #expect(request.httpMethod == "POST")
         #expect(request.url?.host == "interface3.music.163.com")
-        #expect(request.url?.path == "/eapi/song/lyric")
+        #expect(request.url?.path == "/eapi/song/lyric/v1")
+        #expect(request.value(forHTTPHeaderField: "Cookie") == "os=pc")
         let body = String(
             data: try #require(request.httpBody ?? request.httpBodyStream.map { stream in
                 stream.open()
@@ -123,6 +126,17 @@ struct NeteaseLyricsClientTests {
         #expect(!hex.isEmpty)
         #expect(hex.allSatisfy { $0.isHexDigit && !$0.isLowercase })
         #expect(hex.count % 32 == 0)   // AES 块（16 字节 = 32 hex 字符）的整数倍
+
+        let decrypted = try decryptEAPIParams(hex)
+        #expect(decrypted.apiPath == "/api/song/lyric/v1")
+        #expect(decrypted.body["id"] as? String == "1001")
+        #expect(decrypted.body["lv"] as? Int == -1)
+        #expect(decrypted.body["tv"] as? Int == -1)
+        #expect(decrypted.body["rv"] as? Int == -1)
+        #expect(decrypted.body["yv"] as? Int == -1)
+        #expect(decrypted.body["ytv"] as? Int == -1)
+        #expect(decrypted.body["yrv"] as? Int == -1)
+        #expect(decrypted.body["cp"] as? Bool == false)
     }
 
     @Test("eapi 参数加密：结构自洽（含路径/分隔符/摘要，可确定性重现）")
@@ -130,15 +144,17 @@ struct NeteaseLyricsClientTests {
         let body: [String: Any] = [
             "header": ["os": "pc"],
             "id": "1001",
-            "lv": -1, "kv": -1, "tv": -1, "rv": -1
+            "cp": false,
+            "lv": -1, "kv": -1, "tv": -1, "rv": -1,
+            "yv": -1, "ytv": -1, "yrv": -1
         ]
         let params = try NeteaseLyricsClient.eapiParams(
-            apiPath: "/api/song/lyric", body: body
+            apiPath: "/api/song/lyric/v1", body: body
         )
         // 同一输入确定性输出（ECB 无 IV；body 经 JSONSerialization 键序在单次
         // 进程内稳定——此处只断言两次生成一致与基本形态）。
         let again = try NeteaseLyricsClient.eapiParams(
-            apiPath: "/api/song/lyric", body: body
+            apiPath: "/api/song/lyric/v1", body: body
         )
         #expect(params == again)
         #expect(params.range(of: "^[0-9A-F]+$", options: .regularExpression) != nil)
@@ -236,5 +252,216 @@ struct NeteaseLyricsClientTests {
         )
         let lyrics = try await makeClient().fetchLyrics(songId: 7)
         #expect(lyrics.translatedLRC == nil)
+        #expect(lyrics.yrcLyrics == nil)
+    }
+
+    @Test("歌词 v1：同时返回 YRC + ytlrc + yromalrc 与 LRC + tlyric 时优先产出 .yrc 并保留兜底")
+    func lyricsFetchParsesYRCAndBuildsPayloadWithFallback() async throws {
+        let yrcText = [
+            #"{\"t\":0,\"c\":[{\"tx\":\"作词: 虚构作者\"}]}"#,
+            "[1000,3000](1000,600,0)夜(1600,400,0)の(2000,800,0)港(2800,1200,0)に",
+            "[5000,3000](5000,800,0)静(5800,600,0)か(6400,600,0)な(7000,1000,0)波"
+        ].joined(separator: #"\n"#)
+        let json = """
+        {
+          "code": 200,
+          "lrc": {"lyric": "[00:01.000]夜の港に風が吹く\\n[00:05.000]静かな波に星が揺れる"},
+          "tlyric": {"lyric": "[00:01.000]LRC旧译文一\\n[00:05.000]LRC旧译文二"},
+          "romalrc": {"lyric": "[00:01.000]yoru no minato ni"},
+          "yrc": {"lyric": "\(yrcText)"},
+          "ytlrc": {"lyric": "[00:01.000]YRC对齐译文一\\n[00:05.000]YRC对齐译文二"},
+          "yromalrc": {"lyric": "[00:01.000]yoru no minato ni\\n[00:05.000]shizuka na nami"}
+        }
+        """
+        MockURLProtocol.respond(json: json)
+
+        let lyrics = try await makeClient().fetchLyrics(songId: 3001)
+        #expect(lyrics.yrcLyrics?.contains("[1000,3000]") == true)
+        #expect(lyrics.yrcTranslatedLRC?.contains("YRC对齐译文一") == true)
+        #expect(lyrics.yrcRomanizedLRC?.contains("yoru no minato ni") == true)
+        #expect(lyrics.romanizedLRC?.contains("yoru no minato ni") == true)
+
+        let payload = OnlineLyricsPayload(netease: lyrics)
+        #expect(payload.format == .yrc)
+        #expect(payload.isSynced)
+        #expect(payload.originalLRC == lyrics.yrcLyrics)
+        #expect(payload.translatedLRC == lyrics.yrcTranslatedLRC)
+        #expect(payload.romanizedLRC == lyrics.yrcRomanizedLRC)
+        #expect(payload.fallbackLRC == lyrics.originalLRC)
+        #expect(payload.fallbackTranslatedLRC == lyrics.translatedLRC)
+        #expect(!payload.isSuspectedRomajiLyrics)
+    }
+
+    @Test("歌词 v1：YRC 缺少 ytlrc 时绝不拿不对齐的 tlyric 硬配，仅将其保存在 fallbackTranslatedLRC")
+    func lyricsYRCDoesNotAttachMismatchedTlyric() async throws {
+        let json = #"""
+        {
+          "code": 200,
+          "lrc": {"lyric": "[00:01.000]虚构LRC原文"},
+          "tlyric": {"lyric": "[00:01.000]不对齐的LRC译文"},
+          "yrc": {"lyric": "[1200,2500](1200,500,0)虚(1700,500,0)构(2200,1500,0)逐字"}
+        }
+        """#
+        MockURLProtocol.respond(json: json)
+
+        let lyrics = try await makeClient().fetchLyrics(songId: 3002)
+        let payload = OnlineLyricsPayload(netease: lyrics)
+        #expect(payload.format == .yrc)
+        #expect(payload.translatedLRC == nil)
+        #expect(payload.fallbackLRC == "[00:01.000]虚构LRC原文")
+        #expect(payload.fallbackTranslatedLRC == "[00:01.000]不对齐的LRC译文")
+    }
+
+    @Test("歌词 v1：无 lrc/tlyric 但返回有效 YRC 时不误抛 noLyrics；无有效 YRC 则回退 LRC + romalrc")
+    func lyricsYRCOnlyAndLRCFallback() async throws {
+        // 1. 仅返回有效 YRC（无 lrc 与 tlyric）
+        let yrcOnlyJSON = #"""
+        {
+          "code": 200,
+          "lrc": {"lyric": ""},
+          "tlyric": {"lyric": ""},
+          "yrc": {"lyric": "[1000,2000](1000,500,0)星(1500,1500,0)光"},
+          "ytlrc": {"lyric": "[00:01.000]Starlight"}
+        }
+        """#
+        MockURLProtocol.respond(json: yrcOnlyJSON)
+        let yrcOnly = try await makeClient().fetchLyrics(songId: 3003)
+        let yrcOnlyPayload = OnlineLyricsPayload(netease: yrcOnly)
+        #expect(yrcOnlyPayload.format == .yrc)
+        #expect(yrcOnlyPayload.isSynced)
+        #expect(yrcOnlyPayload.originalLRC == "[1000,2000](1000,500,0)星(1500,1500,0)光")
+        #expect(yrcOnlyPayload.translatedLRC == "[00:01.000]Starlight")
+        #expect(yrcOnlyPayload.fallbackLRC == nil)
+        #expect(yrcOnlyPayload.fallbackTranslatedLRC == nil)
+
+        // 2. 无 lrc/tlyric 且 yrc 仅含制作人 JSON 无 [ms,dur] 行 -> 仍归类 noLyrics
+        let metadataOnlyYRC = #"{"code":200,"lrc":{"lyric":""},"yrc":{"lyric":"{\"t\":0,\"c\":[{\"tx\":\"作词\"}]}"}}"#
+        MockURLProtocol.respond(json: metadataOnlyYRC)
+        await expectTypedError(
+            try await makeClient().fetchLyrics(songId: 3004)
+        ) { #expect($0 == .noLyrics) }
+
+        // 3. yrc 缺失时回退 .lrc 并保留 romalrc
+        let lrcOnlyWithRoma = #"""
+        {
+          "code": 200,
+          "lrc": {"lyric": "[00:01.000]夜の港に風が吹く"},
+          "tlyric": {"lyric": "[00:01.000]夜晚的港口微风吹拂"},
+          "romalrc": {"lyric": "[00:01.000]yoru no minato ni kaze ga fuku"}
+        }
+        """#
+        MockURLProtocol.respond(json: lrcOnlyWithRoma)
+        let lrcResult = try await makeClient().fetchLyrics(songId: 3005)
+        let lrcPayload = OnlineLyricsPayload(netease: lrcResult)
+        #expect(lrcPayload.format == .lrc)
+        #expect(lrcPayload.isSynced)
+        #expect(lrcPayload.originalLRC == "[00:01.000]夜の港に風が吹く")
+        #expect(lrcPayload.translatedLRC == "[00:01.000]夜晚的港口微风吹拂")
+        #expect(lrcPayload.romanizedLRC == "[00:01.000]yoru no minato ni kaze ga fuku")
+        #expect(lrcPayload.fallbackLRC == nil)
+    }
+}
+
+extension NeteaseLyricsClientTests {
+
+    @Test("等待限速期间取消任务：抛出 CancellationError 且不会发出第二次 HTTP 请求")
+    func cancellingDuringRequestPacingThrowsCancellationWithoutSecondHTTPRequest() async throws {
+        let requestCount = OSAllocatedUnfairLock(initialState: 0)
+        MockURLProtocol.handler = { request in
+            requestCount.withLock { $0 += 1 }
+            let response = HTTPURLResponse(
+                url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil
+            )!
+            return (response, Data(Fixtures.lyricsJSON.utf8))
+        }
+        defer { MockURLProtocol.reset() }
+
+        let client = NeteaseLyricsClient(
+            session: MockURLProtocol.makeSession(),
+            minimumRequestInterval: 2.0
+        )
+
+        _ = try await client.fetchLyrics(songId: 1001)
+        #expect(requestCount.withLock { $0 } == 1)
+
+        let clock = ContinuousClock()
+        let startedAt = clock.now
+        let secondTask = Task {
+            try await client.fetchLyrics(songId: 1002)
+        }
+        try await Task.sleep(for: .milliseconds(50))
+        secondTask.cancel()
+
+        do {
+            _ = try await secondTask.value
+            Issue.record("期望抛出 CancellationError，但成功返回了")
+        } catch is CancellationError {
+            // 预期行为
+        } catch {
+            Issue.record("期望 CancellationError，实际抛出：\(error)")
+        }
+
+        let elapsed = clock.now - startedAt
+        #expect(elapsed < .seconds(1))
+        #expect(requestCount.withLock { $0 } == 1)
+    }
+
+    @Test("HTTP 层取消错误（URLError.cancelled）直接抛出 CancellationError，不包成 network")
+    func cancelledURLErrorPropagatesAsCancellationError() async {
+        MockURLProtocol.handler = { _ in throw URLError(.cancelled) }
+        defer { MockURLProtocol.reset() }
+
+        do {
+            _ = try await makeClient().searchSongs(query: "取消测试")
+            Issue.record("期望抛出 CancellationError，但成功返回了")
+        } catch is CancellationError {
+            // 预期行为
+        } catch {
+            Issue.record("期望 CancellationError，实际抛出：\(error)")
+        }
+    }
+}
+
+private extension NeteaseLyricsClientTests {
+    /// 解密 eapi `params` 十六进制载荷（仅用于单测核验请求体字段，复用公开协议固定密钥）。
+    func decryptEAPIParams(_ hex: String) throws -> (apiPath: String, body: [String: Any]) {
+        var ciphertext = Data()
+        var index = hex.startIndex
+        while index < hex.endIndex {
+            let next = hex.index(index, offsetBy: 2)
+            let byte = try #require(UInt8(hex[index..<next], radix: 16))
+            ciphertext.append(byte)
+            index = next
+        }
+        let key = Data("e82ckenh8dichen8".utf8)
+        var plaintext = Data(repeating: 0, count: ciphertext.count + kCCBlockSizeAES128)
+        var outLength = 0
+        let status = plaintext.withUnsafeMutableBytes { outRaw in
+            key.withUnsafeBytes { keyRaw in
+                ciphertext.withUnsafeBytes { inRaw in
+                    CCCrypt(
+                        CCOperation(kCCDecrypt),
+                        CCAlgorithm(kCCAlgorithmAES128),
+                        CCOptions(kCCOptionECBMode | kCCOptionPKCS7Padding),
+                        keyRaw.baseAddress,
+                        kCCKeySizeAES128,
+                        nil,
+                        inRaw.baseAddress,
+                        ciphertext.count,
+                        outRaw.baseAddress,
+                        outRaw.count,
+                        &outLength
+                    )
+                }
+            }
+        }
+        #expect(status == kCCSuccess)
+        let decoded = try #require(String(data: plaintext.prefix(outLength), encoding: .utf8))
+        let parts = decoded.components(separatedBy: "-36cd479b6b5-")
+        #expect(parts.count == 3)
+        let bodyObj = try #require(
+            JSONSerialization.jsonObject(with: Data(parts[1].utf8)) as? [String: Any]
+        )
+        return (parts[0], bodyObj)
     }
 }

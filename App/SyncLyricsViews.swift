@@ -1,5 +1,6 @@
 import SwiftUI
 import ShinAppleKit
+import ShinLyricsEngine
 
 // 同步歌词视图组件：歌词面板与播放器页面共用同一套同步渲染。
 // - 歌词菜单组件见 LyricsMenuActions.swift；
@@ -81,10 +82,21 @@ struct LyricsTypography {
     static let lineSpacingFactor: CGFloat = 0.12
     /// 大字歌词组间留白；强调变化不改动间距。
     static let groupSpacing: CGFloat = 30
+    /// 背景和声紧贴所属主句时的段后间距（严格 > 6pt 最大模糊半径 + 2pt 局部脏矩形外扩，防止 60fps 误触相邻模糊行 vImage 卷积）。
+    static let backgroundAttachmentSpacing: CGFloat = 12
+    /// 背景和声层级微缩进（左对齐设首行/悬挂缩进，右对齐设负尾缩进）。
+    static let backgroundIndent: CGFloat = 10
+    /// 背景和声字号缩放比例（原文 0.74x，注音与译文 0.88x）。
+    static let backgroundLineScale: CGFloat = 0.74
+    static let backgroundAnnotationScale: CGFloat = 0.88
     /// 原文与注音的间距。
     static let pronunciationSpacing: CGFloat = 3
     /// 原文/注音与译文的间距（紧贴原文或注音行下 4~6pt）。
     static let translationSpacing: CGFloat = 4
+
+    var backgroundLineSize: CGFloat { max(13, (lineSize * Self.backgroundLineScale).rounded()) }
+    var backgroundPronunciationSize: CGFloat { max(10, (pronunciationSize * Self.backgroundAnnotationScale).rounded()) }
+    var backgroundTranslationSize: CGFloat { max(11, (translationSize * Self.backgroundAnnotationScale).rounded()) }
     /// 非当前行透明度分层：相邻 0.65，线性衰减到 0.35 封底。
     static func opacity(distance: Int) -> Double {
         guard distance > 0 else { return 1.0 }
@@ -198,6 +210,11 @@ struct SyncLyricsArea<MenuContent: View>: View {
     var interactionIdentity = ""
     var waitingPosition: (() -> Int64?)?
     var isPlaying = false
+    var karaokeHighlightEnabled = FloatingLyricsSettings.defaultKaraokeHighlightEnabled
+    var karaokePosition: (() -> Int64?)?
+    var wordProgressesForLine: ((UUID, Int64) -> [LyricsWordProgress]?)?
+    var karaokeIsPlaying = false
+    var trackEpoch = 0
     var studyModel: LyricsStudyModel?
     var onToggleSingleLineLoop: ((UUID) -> Void)?
     var onSetABLoopAnchor: ((UUID) -> Void)?
@@ -235,7 +252,7 @@ struct SyncLyricsArea<MenuContent: View>: View {
                 typography: typography,
                 showTranslations: showTranslations,
                 showPronunciations: showPronunciations,
-                currentLineIds: Set(panel.syncDisplay.currentLineIds ?? []),
+                currentLineIds: Set(panel.effectiveCurrentLineIds),
                 request: panel.scrollRequest,
                 followsPlayback: panel.browseMode == .follow && !panel.isAutoScrollSuspended && !panel.isTransitioning,
                 reduceMotion: reduceMotion,
@@ -249,12 +266,18 @@ struct SyncLyricsArea<MenuContent: View>: View {
                 canSeek: canSeek,
                 interactionIdentity: interactionIdentity,
                 viewportAnchorFraction: viewportAnchorFraction,
-                waitingInterval: panel.syncDisplay.waitingInterval,
+                waitingInterval: panel.effectiveWaitingInterval,
                 waitingPosition: waitingPosition,
                 waitingIsPlaying: isPlaying,
                 focusesPlayback: isPlaying && contrast != .increased && !isStudyPopoverOpen && resolvedBlurRadius > 0,
                 focusBlurRadius: resolvedBlurRadius,
                 userDelayMs: panel.syncDisplay.userDelayMs,
+                trackEpoch: trackEpoch,
+                karaokeHighlightEnabled: karaokeHighlightEnabled,
+                karaokePosition: karaokePosition,
+                wordProgressesForLine: wordProgressesForLine,
+                karaokeIsPlaying: karaokeIsPlaying,
+                karaokeWakeCount: panel.karaokeWakeCount,
                 vocabularyOccurrences: panel.documentOccurrences,
                 isClozeMode: isClozeMode,
                 onWordSelection: { selection in studyModel?.updateSelection(selection) },
@@ -301,7 +324,13 @@ struct SyncLyricsArea<MenuContent: View>: View {
             .overlay(alignment: .topTrailing) {
                 menu().padding(.trailing, 10).padding(.top, 6)
             }
-            .onAppear { panel.lyricsAreaAppeared(areaId) }
+            .onAppear {
+                panel.setReduceMotion(reduceMotion)
+                panel.lyricsAreaAppeared(areaId)
+            }
+            .onChange(of: reduceMotion) { _, newValue in
+                panel.setReduceMotion(newValue)
+            }
             .onDisappear { panel.lyricsAreaDisappeared(areaId) }
         }
         .frame(minHeight: 100)

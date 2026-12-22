@@ -1,7 +1,7 @@
 import Foundation
 
 // domain/lyrics：歌词导入流水线。
-// 字节 → 编码校验 → 格式识别 → 逐行解析+诊断 → 归一化 → LyricDocument。
+// 字节 → 加密魔数拦截 → 编码校验 → 多格式嗅探分发 → 逐行解析+诊断 → 归一化 → LyricDocument。
 // 纯 Swift、无副作用：不访问网络、不依赖任何 SDK / UI / 数据库。
 //
 // offset 语义是本项目约定，不是 LRC 统一标准：
@@ -10,8 +10,11 @@ import Foundation
 // 多个 offset 的文档化规则：最后一个有效值生效，被覆盖值产出 warning。
 public enum LyricsParser {
 
+    /// 二进制加密 KRC 文件头魔数 `"krc1"`（ASCII）。
+    private static let encryptedKRCMagic: [UInt8] = [0x6B, 0x72, 0x63, 0x31]
+
     /// 解析字节数据并返回文档与诊断。
-    /// - Throws: `LyricParseError`（超限/空输入/无法解码时，不产出半成品文档）。
+    /// - Throws: `LyricParseError`（超限/加密二进制格式/空输入/无法解码时，不产出半成品文档）。
     public static func parse(
         _ data: Data,
         filename: String? = nil,
@@ -21,37 +24,55 @@ public enum LyricsParser {
             throw LyricParseError.inputTooLarge(limitBytes: options.maxBytes, actualBytes: data.count)
         }
         let bytes = [UInt8](data)
+        if bytes.starts(with: encryptedKRCMagic) {
+            throw LyricParseError.unsupportedEncryptedFormat(formatName: "KRC")
+        }
+
         let text = try LyricInputDecoding.decode(bytes)
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw LyricParseError.emptyInput
         }
+
+        // XML 富格式优先嗅探（TTML 解除 10,000 物理换行上限，改为限制产出歌词行数）。
+        if isTTMLDocument(text) {
+            return try TTMLParser.parse(text: text, filename: filename, options: options)
+        }
+        if QRCParser.containsQRCXMLWrapper(text) {
+            return try QRCParser.parse(text: text, filename: filename, options: options)
+        }
+
         let rawLines = LyricInputDecoding.splitLines(text)
         guard rawLines.count <= options.maxLines else {
             throw LyricParseError.tooManyLines(limit: options.maxLines, actual: rawLines.count)
         }
 
-        var context = ParseContext()
-        let format = detectFormat(in: rawLines)
-        if format == .lrc {
-            for (index, rawLine) in rawLines.enumerated() {
-                parseLRCLine(rawLine, lineNumber: index + 1, context: &context)
-            }
-        } else {
-            // 纯文本：所有行 startMs = nil；去掉首尾空白行，保留内部空行作段落分隔。
-            for lineText in normalizePlainText(rawLines) {
-                context.appendLine(LyricLine(startMs: nil, text: lineText))
-            }
+        // 明文 KRC、网易云 YRC 与裸 QRC 嗅探在 LRC 之前，防止头部 [ti:] 元信息被误判为 LRC。
+        if KRCParser.matchesPlaintextKRC(lines: rawLines, filename: filename) {
+            return try KRCParser.parse(rawLines: rawLines, originalText: text, filename: filename, options: options)
+        }
+        if YRCParser.matchesYRC(lines: rawLines, filename: filename) {
+            return try YRCParser.parse(rawLines: rawLines, originalText: text, filename: filename, options: options)
+        }
+        if QRCParser.matchesBareQRC(lines: rawLines, filename: filename) {
+            return try QRCParser.parse(text: text, filename: filename, options: options)
         }
 
+        let format = detectLRCOrPlainText(in: rawLines)
+        if format == .lrc {
+            return try parseLRC(rawLines: rawLines, originalText: text, filename: filename, options: options)
+        }
+
+        // 纯文本：所有行 startMs = nil；去掉首尾空白行，保留内部空行作段落分隔。
+        let plainLines = normalizePlainText(rawLines).map { LyricLine(startMs: nil, text: $0) }
         let document = LyricDocument(
-            sourceFormat: format,
-            sourceOffsetMs: context.offsetMs ?? 0,
+            sourceFormat: .text,
+            sourceOffsetMs: 0,
             originalText: text,
             originalFilename: filename,
-            metadata: context.metadata,
-            lines: normalize(context.entries)
+            metadata: [:],
+            lines: plainLines
         )
-        return LyricParseResult(document: document, diagnostics: context.diagnostics)
+        return LyricParseResult(document: document, diagnostics: [])
     }
 
     /// 按导入的时间戳语法解析方括号内的内容。用于需要精确配对的场景，小数秒需能完整表示为毫秒。
@@ -62,9 +83,36 @@ public enum LyricsParser {
         return value.ms
     }
 
+    /// 供 QRC XML 内 LRC 回退与主分发共享的 LRC/Enhanced LRC 解析入口。
+    static func parseLRC(
+        rawLines: [String],
+        originalText: String,
+        filename: String?,
+        options: LyricParseOptions
+    ) throws -> LyricParseResult {
+        var context = ParseContext()
+        for (index, rawLine) in rawLines.enumerated() {
+            try parseLRCLine(rawLine, lineNumber: index + 1, options: options, context: &context)
+        }
+        let document = LyricDocument(
+            sourceFormat: .lrc,
+            sourceOffsetMs: context.offsetMs ?? 0,
+            originalText: originalText,
+            originalFilename: filename,
+            metadata: context.metadata,
+            lines: normalize(context.entries)
+        )
+        return LyricParseResult(document: document, diagnostics: context.diagnostics)
+    }
+
+    /// 对收集完成的行按 `(startMs, 原顺序)` 稳定排序，未打轴行保持原顺序排在末尾。
+    static func sortLines(_ lines: [LyricLine]) -> [LyricLine] {
+        let entries = lines.enumerated().map { LineEntry(order: $0.offset, line: $0.element) }
+        return normalize(entries)
+    }
+
     // MARK: - 解析上下文
 
-    /// 单行收集结果（order 为收集顺序，供稳定排序使用）。
     private struct LineEntry {
         var order: Int
         var line: LyricLine
@@ -79,6 +127,7 @@ public enum LyricsParser {
     private struct LineScanState {
         var times: [Int64] = []
         var hasError = false
+        var consumedAnyTag = false
     }
 
     private struct ParseContext {
@@ -88,6 +137,7 @@ public enum LyricsParser {
         var offsetMs: Int64?
         var lastOffsetLine: Int?
         var maxTimedSoFar: Int64?
+        var totalWordSpans: Int = 0
 
         mutating func appendLine(_ line: LyricLine) {
             entries.append(LineEntry(order: entries.count, line: line))
@@ -107,8 +157,6 @@ public enum LyricsParser {
 
     // MARK: - 归一化
 
-    /// 稳定排序：同 startMs 保持原输入顺序；未打轴行不参与时间轴，排在末尾
-    /// 且保持输入顺序（可保存为 startMs = nil）。
     private static func normalize(_ entries: [LineEntry]) -> [LyricLine] {
         var timed: [TimedEntry] = []
         var untimed: [LyricLine] = []
@@ -123,19 +171,19 @@ public enum LyricsParser {
         return timed.map(\.line) + untimed
     }
 
-    // MARK: - LRC 行解析
+    // MARK: - LRC / Enhanced LRC 行解析
 
     private enum TagOutcome {
         case consumed
         case plainText
     }
 
-    /// 解析单行 LRC：行首可出现任意个标签，其后剩余文本为歌词内容。
-    /// - 同一行多个时间戳：每个时间点产出独立 LyricLine 实例（各自独立 UUID）。
-    /// - 带时间戳但文本为空：保留为清屏/间奏边界，不删除。
-    /// - 任一标签出错：整行不产出实例（诊断已定位），绝不按 0ms 继续。
-    /// - 未打轴空白行视为格式噪音丢弃（已文档化）；非空未打轴文本保留。
-    private static func parseLRCLine(_ line: String, lineNumber: Int, context: inout ParseContext) {
+    private static func parseLRCLine(
+        _ line: String,
+        lineNumber: Int,
+        options: LyricParseOptions,
+        context: inout ParseContext
+    ) throws {
         let chars = Array(line)
         let position = DiagnosticPosition(
             line: lineNumber,
@@ -155,25 +203,66 @@ public enum LyricsParser {
             let tagPosition = position.with(column: pos + 1)
             switch consumeTag(inner, position: tagPosition, state: &state, context: &context) {
             case .consumed:
+                state.consumedAnyTag = true
                 pos = close + 1
             case .plainText:
-                // 不是可识别标签（如纯文本分段标记 [Chorus]）：整行按普通文本处理。
                 break scanTags
             }
         }
 
-        let text = String(chars[pos...]).trimmed()
         guard !state.hasError else { return }
+        let rawBody = String(chars[pos...])
         if !state.times.isEmpty {
-            for ms in state.times {
-                context.appendLine(LyricLine(startMs: ms, text: text))
+            let lineInput = EnhancedLRCScanner.LineInput(
+                body: rawBody,
+                bodyStartColumn: pos + 1,
+                leadingTimes: state.times,
+                position: position
+            )
+            let built = try EnhancedLRCScanner.buildLines(
+                input: lineInput,
+                options: options,
+                totalWordSpans: &context.totalWordSpans,
+                diagnostics: &context.diagnostics
+            )
+            for builtLine in built {
+                context.appendLine(builtLine)
             }
-        } else if !text.isEmpty {
-            context.appendLine(LyricLine(startMs: nil, text: text))
+        } else {
+            appendUntimedOrJSONMetadataLine(
+                rawBody: rawBody,
+                bodyStartColumn: pos + 1,
+                consumedAnyTag: state.consumedAnyTag,
+                position: position,
+                context: &context
+            )
         }
     }
 
-    /// 处理行首的下一个标签；返回 .plainText 表示该括号不是标签，整行按正文处理。
+    private static func appendUntimedOrJSONMetadataLine(
+        rawBody: String,
+        bodyStartColumn: Int,
+        consumedAnyTag: Bool,
+        position: DiagnosticPosition,
+        context: inout ParseContext
+    ) {
+        let trimmedText = rawBody.trimmed()
+        guard !trimmedText.isEmpty else { return }
+        if !consumedAnyTag, YRCParser.isYRCJSONMetadataLine(trimmedText) {
+            let jsonPosition = position.with(column: bodyStartColumn)
+            if let entry = YRCParser.parseJSONMetadataEntry(
+                trimmedText,
+                position: jsonPosition,
+                diagnostics: &context.diagnostics
+            ) {
+                recordTimestampOrder(startMs: entry.startMs, position: jsonPosition, context: &context)
+                context.appendLine(LyricLine(startMs: entry.startMs, text: entry.text))
+            }
+            return
+        }
+        context.appendLine(LyricLine(startMs: nil, text: trimmedText))
+    }
+
     private static func consumeTag(
         _ inner: String,
         position: DiagnosticPosition,
@@ -228,16 +317,24 @@ public enum LyricsParser {
                     position: position
                 )
             }
-            if let maxSeen = context.maxTimedSoFar, value.ms < maxSeen {
-                context.addDiagnostic(
-                    .warning, .outOfOrderTimestamps,
-                    "时间戳乱序（早于此前最大时间），已按时间稳定排序，不丢行。",
-                    position: position
-                )
-            }
-            context.maxTimedSoFar = max(context.maxTimedSoFar ?? value.ms, value.ms)
+            recordTimestampOrder(startMs: value.ms, position: position, context: &context)
             state.times.append(value.ms)
         }
+    }
+
+    private static func recordTimestampOrder(
+        startMs: Int64,
+        position: DiagnosticPosition,
+        context: inout ParseContext
+    ) {
+        if let maxSeen = context.maxTimedSoFar, startMs < maxSeen {
+            context.addDiagnostic(
+                .warning, .outOfOrderTimestamps,
+                "时间戳乱序（早于此前最大时间），已按时间稳定排序，不丢行。",
+                position: position
+            )
+        }
+        context.maxTimedSoFar = max(context.maxTimedSoFar ?? startMs, startMs)
     }
 
     private static func applyMetadata(
@@ -267,15 +364,57 @@ public enum LyricsParser {
             }
             return
         }
-        // 未知元信息键原样保留；同键多值按出现顺序累积。
         context.metadata[key, default: []].append(value)
     }
+}
 
-    // MARK: - 格式识别与纯文本
+// MARK: - 格式嗅探与纯文本归一化
 
-    /// 格式识别（启发式）：任一行首出现时间戳或键值元信息标签即视为 LRC，
-    /// 否则视为纯文本。纯文本同样走完整流水线，仅 sourceFormat 不同。
-    private static func detectFormat(in lines: [String]) -> LyricSourceFormat {
+private extension LyricsParser {
+
+    /// 检测是否为 TTML XML 文档（兼容前置 `<?xml ...?>`、XML 注释与被禁止的 `<!DOCTYPE`）。
+    static func isTTMLDocument(_ text: String) -> Bool {
+        guard let rootStart = indexAfterXMLProlog(in: text) else { return false }
+        let rest = text[rootStart...]
+        let loweredPrefix = rest.prefix(10).lowercased()
+        if loweredPrefix.hasPrefix("<!doctype") || loweredPrefix.hasPrefix("<!entity") {
+            return !QRCParser.containsQRCXMLWrapper(text)
+        }
+        return startsWithTTElement(rest)
+    }
+
+    static func indexAfterXMLProlog(in text: String) -> String.Index? {
+        var cursor = text.startIndex
+        while cursor < text.endIndex {
+            while cursor < text.endIndex, text[cursor].isWhitespace {
+                cursor = text.index(after: cursor)
+            }
+            guard cursor < text.endIndex else { return nil }
+            let rest = text[cursor...]
+            if rest.hasPrefix("<?"), let endPI = rest.range(of: "?>") {
+                cursor = endPI.upperBound
+                continue
+            }
+            if rest.hasPrefix("<!--"), let endComment = rest.range(of: "-->") {
+                cursor = endComment.upperBound
+                continue
+            }
+            return cursor
+        }
+        return nil
+    }
+
+    static func startsWithTTElement(_ slice: Substring) -> Bool {
+        guard slice.hasPrefix("<tt"),
+              let after = slice.index(slice.startIndex, offsetBy: 3, limitedBy: slice.endIndex),
+              after < slice.endIndex else {
+            return false
+        }
+        let boundary = slice[after]
+        return boundary.isWhitespace || boundary == ">" || boundary == "/" || boundary == ":"
+    }
+
+    static func detectLRCOrPlainText(in lines: [String]) -> LyricSourceFormat {
         for line in lines {
             let trimmedLine = line.drop { LRCTagScanner.isInlineSpace($0) }
             guard trimmedLine.first == "[" else { continue }
@@ -292,8 +431,7 @@ public enum LyricsParser {
         return .text
     }
 
-    /// 纯文本归一化：去除首尾空白行，保留内部空行（作为段落分隔，均未打轴）。
-    private static func normalizePlainText(_ rawLines: [String]) -> [String] {
+    static func normalizePlainText(_ rawLines: [String]) -> [String] {
         let trimmedLines = rawLines.map { $0.trimmed() }
         var start = 0
         var end = trimmedLines.count

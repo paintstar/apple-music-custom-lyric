@@ -18,11 +18,13 @@ extension LyricsLibraryService {
         }
     }
 
-    /// 解析备份字节（不写库）。非法备份抛类型化拒绝原因，原库不变。
+    /// 解析备份字节（纯内存校验，不写库；所在服务为非 `@MainActor` `Sendable` 值类型，
+    /// 可安全置于 `Task.detached` 后台线程解析大备份，避免阻塞主线程）。
+    /// 非法备份抛类型化拒绝原因，原库不变。
     public func parseBackup(_ data: Data) throws -> BackupParseResult {
         do {
             return try store.parseBackup(data)
-        } catch let error as ShinAppleDataError {
+        } catch {
             throw LyricsLibraryError.mapStoreError(error)
         }
     }

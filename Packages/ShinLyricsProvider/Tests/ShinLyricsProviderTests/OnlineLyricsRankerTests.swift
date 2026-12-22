@@ -33,15 +33,22 @@ struct OnlineLyricsRankerTests {
 
     @Test("多源统一模型：来源展示名、外部引用与网易云便捷转换")
     func onlineModelsAndNeteaseConversions() throws {
-        #expect(LyricsProviderSource.allCases == [.netease, .lrclib])
+        #expect(LyricsProviderSource.allCases == [.netease, .lrclib, .amllTtmlDb])
         #expect(LyricsProviderSource.netease.id == "netease")
         #expect(LyricsProviderSource.netease.displayName == "网易云")
         #expect(LyricsProviderSource.lrclib.id == "lrclib")
         #expect(LyricsProviderSource.lrclib.displayName == "LRCLIB")
+        #expect(LyricsProviderSource.amllTtmlDb.id == "amll-ttml-db")
+        #expect(LyricsProviderSource.amllTtmlDb.displayName == "AMLL 逐字库")
+        #expect(
+            LyricsProviderSource.amllTtmlDb.externalRef(itemKey: "1700000001-1001-ab12.ttml")
+                == "amll-ttml-db:raw:1700000001-1001-ab12.ttml"
+        )
+        #expect(LyricsProviderSource.amllTtmlDb.externalRef(songId: 1001) == "amll-ttml-db:ncm:1001")
 
-        let encoded = try JSONEncoder().encode(LyricsProviderSource.lrclib)
+        let encoded = try JSONEncoder().encode(LyricsProviderSource.amllTtmlDb)
         let decoded = try JSONDecoder().decode(LyricsProviderSource.self, from: encoded)
-        #expect(decoded == .lrclib)
+        #expect(decoded == .amllTtmlDb)
 
         let netease = NeteaseSongCandidate(
             songId: 1001,
@@ -124,6 +131,33 @@ struct OnlineLyricsRankerTests {
     ])
     func containsTimedLineDetectsValidLRCTimestamps(text: String, expected: Bool) {
         #expect(OnlineLyricsPayload.containsTimedLine(in: text) == expected)
+    }
+
+    @Test("时间轴检测：支持按格式识别 LRC / YRC / TTML 时间标记")
+    func containsTimedLineDetectsYRCAndTTML() {
+        #expect(OnlineLyricsPayload.containsTimedLine(in: "[1200,3400](1200,500,0)星", format: .yrc))
+        #expect(OnlineLyricsPayload.containsTimedLine(in: "  \t[0,500]正文", format: .yrc))
+        #expect(!OnlineLyricsPayload.containsTimedLine(in: "[00:01.00]普通LRC行", format: .yrc))
+        #expect(!OnlineLyricsPayload.containsTimedLine(in: #"{"t":0,"c":[{"tx":"作词"}]}"#, format: .yrc))
+
+        #expect(
+            OnlineLyricsPayload.containsTimedLine(
+                in: #"<tt><body><div><p begin="0:01.000" end="0:04.000">虚构句</p></div></body></tt>"#,
+                format: .ttml
+            )
+        )
+        #expect(
+            !OnlineLyricsPayload.containsTimedLine(
+                in: #"<tt><body><div><p>无时间段落</p></div></body></tt>"#,
+                format: .ttml
+            )
+        )
+        #expect(
+            !OnlineLyricsPayload.containsTimedLine(
+                in: #"<tt><body><div><p begin="">空时间属性</p></div></body></tt>"#,
+                format: .ttml
+            )
+        )
     }
 
     @Test("无时间轴纯文本歌词（hasSyncedLyrics == false）禁止自动落位且置信度上限为 medium")
@@ -328,6 +362,34 @@ struct OnlineLyricsRankerQualityTests {
         let ranked = LyricsMatchRanker.rankOnline(candidates: [lrclibExactDuration, neteaseLargerDelta], query: query)
         #expect(ranked.allSatisfy { $0.score.totalScore == 100 })
         #expect(ranked.map(\.candidate.id) == ["netease:song:20", "lrclib:track:10"])
+    }
+
+    @Test("同分来源优先级：AMLL 逐字库 > 网易云 > LRCLIB，且 AMLL 仍禁止自动高置信落位")
+    func equalScorePrioritizesAMLLOverNeteaseOverLRCLibWhileBlockingAutoHigh() {
+        let query = LyricsMatchQuery(title: "星河纸船", artist: "虚拟歌手甲", durationMs: nil)
+        let lrclib = onlineCandidate(
+            source: .lrclib, id: 10, title: "星河纸船", artists: ["虚拟歌手甲"], durationMs: nil, hasSyncedLyrics: true
+        )
+        let netease = onlineCandidate(
+            source: .netease, id: 20, title: "星河纸船", artists: ["虚拟歌手甲"], durationMs: nil
+        )
+        let amll = OnlineLyricsCandidate(
+            source: .amllTtmlDb,
+            songId: 20,
+            title: "星河纸船",
+            artists: ["虚拟歌手甲"],
+            durationMs: nil,
+            hasSyncedLyrics: true,
+            providerItemKey: "1700000004-13-new1.ttml",
+            matchedNeteaseSongIds: [20],
+            hasWordSyncedLyrics: true
+        )
+
+        let ranked = LyricsMatchRanker.rankOnline(candidates: [lrclib, netease, amll], query: query)
+        #expect(ranked.allSatisfy { $0.score.totalScore == 80 })
+        #expect(ranked.map(\.candidate.source) == [.amllTtmlDb, .netease, .lrclib])
+        #expect(!ranked[0].score.isAutoHighEligible)
+        #expect(ranked[0].score.confidence == .medium)
     }
 
     @Test("疑似罗马音候选：总分扣 55（45 分）、置信度锁定 .low、禁止自动落位，纯文本+罗马音同样锁定 .low")

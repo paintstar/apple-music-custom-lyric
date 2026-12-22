@@ -372,19 +372,22 @@ extension AppleMusicLyricsSyncModel {
             return
         }
 
-        if !overwriteExisting,
-           !report.conflictTrackKeys.isEmpty,
-           let firstConflict = report.firstExistingConflict,
-           case let .skippedExistingLyrics(existingPreview, _) = firstConflict.outcome {
-            let conflictItems = report.existingConflicts
+        let conflictItems = report.confirmationConflicts
+        if !overwriteExisting, !conflictItems.isEmpty, let firstConflict = conflictItems.first {
+            let (conflictKind, existingPreview) = Self.resolveConflictMetadata(for: report)
             let priorNonConflictItems = report.items.filter { item in
-                if case .skippedExistingLyrics = item.outcome { return false }
-                return true
+                switch item.outcome {
+                case .skippedExistingLyrics, .skippedPotentialAppleLyrics:
+                    return false
+                default:
+                    return true
+                }
             }
             let request = AppleMusicOverwriteRequest(
                 documentId: report.documentId,
                 preferredTrackKey: preferredTrackKey,
                 format: report.format,
+                conflictKind: conflictKind,
                 trackLabel: AppleMusicSyncReportFormatter.trackLabel(for: firstConflict),
                 existingPreview: existingPreview,
                 conflictCount: conflictItems.count,
@@ -403,6 +406,29 @@ extension AppleMusicLyricsSyncModel {
 
         let summary = AppleMusicSyncReportFormatter.manualFeedback(for: report)
         showFeedback(tone: summary.tone, title: summary.title, detail: summary.detail)
+    }
+
+    private static func resolveConflictMetadata(
+        for report: AppleMusicDocumentSyncReport
+    ) -> (AppleMusicOverwriteRequest.ConflictKind, String?) {
+        let existingItems = report.existingConflicts
+        let potentialItems = report.potentialAppleLyricsConflicts
+        let preview: String?
+        if case let .skippedExistingLyrics(text, _) = existingItems.first?.outcome {
+            preview = text
+        } else {
+            preview = nil
+        }
+        if !existingItems.isEmpty && !potentialItems.isEmpty {
+            return (.mixed, preview)
+        }
+        if !existingItems.isEmpty {
+            return (.existingCustomLyrics, preview)
+        }
+        if case let .skippedPotentialAppleLyrics(cloudStatus) = potentialItems.first?.outcome {
+            return (.potentialAppleOfficialLyrics(cloudStatus: cloudStatus), nil)
+        }
+        return (.potentialAppleOfficialLyrics(cloudStatus: .unknown), nil)
     }
 
     private func handleOverwriteSecondRound(

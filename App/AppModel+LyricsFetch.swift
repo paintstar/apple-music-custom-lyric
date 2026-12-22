@@ -1,4 +1,5 @@
 import Foundation
+import ShinAppleData
 import ShinAppleKit
 import ShinAppServices
 import ShinLyricsProvider
@@ -10,11 +11,28 @@ import ShinLyricsProvider
 @MainActor
 extension AppModel {
 
+    /// 构建共享单例 AMLL 逐字库客户端：
+    /// 真实模式使用独立系统缓存目录（绝不放在歌词库目录）；Mock 模式传 nil 且零触网。
+    nonisolated static func makeAMLLClient(isMock: Bool) -> AMLLTTMLClient {
+        guard !isMock else {
+            return AMLLTTMLClient(cacheDirectory: nil)
+        }
+        let bundleId = Bundle.main.bundleIdentifier ?? "com.shinapple.app"
+        let cacheDirectory = FileManager.default.urls(
+            for: .cachesDirectory,
+            in: .userDomainMask
+        ).first?
+            .appendingPathComponent(bundleId, isDirectory: true)
+            .appendingPathComponent("amll-ttml-db", isDirectory: true)
+        return AMLLTTMLClient(cacheDirectory: cacheDirectory)
+    }
+
     /// 打开在线获取弹窗：目标与匹配基准在打开时固定（与 beginImport 同语义，
     /// 切歌不影响进行中的获取）。
     func beginOnlineFetch() {
         guard let trackKey = currentTrackKey else { return }
         let artistHint = onlineFetchArtistHint(for: trackKey)
+        let currentDoc = displayedDocument(forTrackKey: trackKey)
         presentFetchSheet(
             target: ImportSessionTarget(
                 trackKey: trackKey,
@@ -27,10 +45,17 @@ extension AppModel {
                 artist: artistHint,
                 durationMs: snapshot.durationMs ?? selectedSong?.durationMs
             ),
+            preferredNeteaseSongId: currentDoc?.neteaseFetchSongId,
+            albumHint: currentDoc?.metadata["al"]?.first,
             onDelivered: { [weak self] delivery, target in
                 self?.handleFetchedLyrics(delivery, target: target)
             }
         )
+    }
+
+    private func displayedDocument(forTrackKey trackKey: String) -> LyricDocument? {
+        guard let panel = lyricsPanel, panel.displayedTrackKey == trackKey else { return nil }
+        return panel.currentDocument
     }
 
     /// 以当前播放快照为准；回退目录信息时核实身份，避免把上一首歌的歌手带入搜索。
@@ -46,6 +71,7 @@ extension AppModel {
     /// 从待确认队列发起获取（低置信候选由用户亲自搜索确认；确认导入后该项
     /// 自动出队，且因 matchKind = userConfirmed 不再参与自动删除）。
     func beginOnlineFetch(for item: PendingAutoFetchItem) {
+        let currentDoc = displayedDocument(forTrackKey: item.trackKey)
         presentFetchSheet(
             target: ImportSessionTarget(
                 trackKey: item.trackKey,
@@ -54,6 +80,8 @@ extension AppModel {
                 durationHintMs: nil
             ),
             matchQuery: LyricsMatchQuery(title: item.title, artist: item.artist, durationMs: nil),
+            preferredNeteaseSongId: currentDoc?.neteaseFetchSongId,
+            albumHint: currentDoc?.metadata["al"]?.first,
             onDelivered: { [weak self] delivery, target in
                 self?.handleFetchedLyrics(delivery, target: target)
                 Task { await self?.autoFetch?.resolvePending(trackKey: item.trackKey) }
@@ -65,15 +93,33 @@ extension AppModel {
     func presentFetchSheet(
         target: ImportSessionTarget,
         matchQuery: LyricsMatchQuery,
+        preferredNeteaseSongId: Int64? = nil,
+        albumHint: String? = nil,
         onDelivered: @escaping (FetchedLyricsDelivery, ImportSessionTarget) -> Void
     ) {
         let service: any LyricsFetchServicing = isMock
-            ? MockLyricsFetchService() : LiveLyricsFetchService()
+            ? MockLyricsFetchService() : LiveLyricsFetchService(amllClient: amllClient)
+        let trackKey = target.trackKey
+        let songIdResolver: (@Sendable () async -> Int64?)?
+        if preferredNeteaseSongId == nil, let store = lyricsStore {
+            songIdResolver = {
+                guard let binding = try? await store.binding(forTrackKey: trackKey),
+                      let document = try? await store.document(id: binding.lyricDocumentId) else {
+                    return nil
+                }
+                return document.neteaseFetchSongId
+            }
+        } else {
+            songIdResolver = nil
+        }
         let fetchModel = NeteaseLyricsFetchModel(
             service: service,
             matchQuery: matchQuery,
             target: target,
-            isMock: isMock
+            isMock: isMock,
+            preferredNeteaseSongId: preferredNeteaseSongId,
+            albumHint: albumHint,
+            preferredNeteaseSongIdResolver: songIdResolver
         )
         fetchModel.onDelivered = { delivery in
             onDelivered(delivery, target)
@@ -82,29 +128,19 @@ extension AppModel {
         isLyricsFetchPresented = true
     }
 
-    /// 取词完成：合成双语 LRC（或纯文本直通），关获取弹窗、开导入预览（既有 ingest → 确认链路，
+    /// 取词完成：按载荷格式分发至导入预览（LRC 走双语合成，TTML/YRC 直通解析并支持 YRC 回退；
     /// 用户确认才写库；写库文档带来源注记）。
     func handleFetchedLyrics(
         _ delivery: FetchedLyricsDelivery,
         target: ImportSessionTarget
     ) {
         guard !isTerminating, let flow = importFlow else { return }
-        let merged = BilingualLRCSynthesizer.synthesizeWithStatus(
-            originalLRC: delivery.originalLRC,
-            translatedLRC: delivery.translatedLRC
-        )
         isLyricsFetchPresented = false
         isImportPresented = true
         importTask?.cancel()
         importTask = Task { [weak self] in
             guard self?.isTerminating == false, !Task.isCancelled else { return }
-            await flow.openSession(
-                target: target,
-                provenance: delivery.provenance,
-                fetchedLyrics: merged,
-                preferredBilingualMode: delivery.preferredBilingualMode,
-                warnings: delivery.warnings
-            )
+            await flow.openSession(target: target, delivery: delivery)
         }
     }
 
@@ -197,9 +233,12 @@ extension AppModel {
             artist: track.artist,
             durationMs: track.durationMs
         )
+        let currentDoc = displayedDocument(forTrackKey: track.trackRef)
         presentFetchSheet(
             target: target,
             matchQuery: matchQuery,
+            preferredNeteaseSongId: currentDoc?.neteaseFetchSongId,
+            albumHint: track.album ?? currentDoc?.metadata["al"]?.first,
             onDelivered: { [weak self] delivery, deliveredTarget in
                 self?.handleFetchedLyrics(delivery, target: deliveredTarget)
             }

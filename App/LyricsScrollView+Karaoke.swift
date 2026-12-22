@@ -1,0 +1,164 @@
+import AppKit
+import ShinAppServices
+import ShinLyricsEngine
+
+/// `LyricsScrollView` 的主歌词逐字扫词驱动、展示层平滑时钟（`KaraokeSmoothClock`）、
+/// 短暂陈旧冻结、局部重绘与选区保护扩展。
+@MainActor
+extension LyricsScrollView {
+    /// 复用 `CADisplayLink`（60/120Hz）与 `KaraokeSmoothClock` 刷新逐字扫词叠加层；
+    /// 仅对受影响行做局部 `setNeedsDisplay(dirtyRect)`，扫词、上浮、强调与整句回落全部静止后自动停帧省电。
+    func updateKaraokeHighlights() {
+        guard let value = configuration,
+              value.karaokeHighlightEnabled,
+              !textLayout.textView.hasTextSelection else {
+            karaokeCursorGuard.reset()
+            clearKaraokeOverlaysAndInvalidate()
+            karaokeNeedsFrames = false
+            stopDisplayLinkIfIdle()
+            return
+        }
+
+        let activeWordLineIds = textLayout.activeWordTimedLineIds
+        // 无活跃逐字行但仍有退场行在回落时继续驱动，保证句末清屏或接无逐字行时也平滑收回。
+        guard !activeWordLineIds.isEmpty || textLayout.hasPendingKaraokeReleases else {
+            karaokeCursorGuard.reset()
+            clearKaraokeOverlaysAndInvalidate()
+            karaokeNeedsFrames = false
+            stopDisplayLinkIfIdle()
+            return
+        }
+
+        let nowMs = AppModel.monotonicNowMs()
+        let rawPositionMs = value.karaokePosition?()
+        let isContinuousPlaying = value.karaokeIsPlaying && !value.reduceMotion
+        let isTransientStale = rawPositionMs == nil && value.karaokeIsPlaying
+        let smoothContext = KaraokeSmoothClock.Context(
+            isPlaying: isContinuousPlaying,
+            trackEpoch: value.trackEpoch,
+            trackKey: value.interactionIdentity,
+            documentId: value.document.id,
+            userDelayMs: value.userDelayMs
+        )
+
+        let estimate: PlaybackEstimate
+        if let rawPositionMs {
+            estimate = PlaybackEstimate(
+                positionMs: rawPositionMs,
+                isExtrapolated: isContinuousPlaying,
+                isStale: false
+            )
+        } else if isTransientStale {
+            estimate = PlaybackEstimate(positionMs: nil, isExtrapolated: false, isStale: true)
+        } else {
+            estimate = .none
+        }
+
+        // 播放期间短暂 estimate.isStale 时冻结在最后有效视觉位置，不清空闪白/闪暗。
+        let visualPositionMs = karaokeCursorGuard.step(
+            estimate: estimate,
+            nowMonotonicMs: nowMs,
+            context: smoothContext,
+            allowStaleFreeze: value.karaokeIsPlaying
+        )
+
+        guard let visualPositionMs else {
+            clearKaraokeOverlaysAndInvalidate()
+            karaokeNeedsFrames = false
+            stopDisplayLinkIfIdle()
+            return
+        }
+
+        if let dirtyRect = textLayout.updateKaraokeOverlays(
+            enabled: true,
+            visualPositionMs: visualPositionMs,
+            reduceMotion: value.reduceMotion,
+            nowMonotonicMs: nowMs,
+            wordProgressesForLine: value.wordProgressesForLine
+        ) {
+            textLayout.textView.setNeedsDisplay(dirtyRect)
+        }
+
+        let isWindowVisible = window?.isVisible == true && window?.occlusionState.contains(.visible) == true
+        let hasWaveWork = isContinuousPlaying
+            && !isTransientStale
+            && textLayout.hasKaraokeProgressData
+            && textLayout.hasActiveOrUpcomingKaraokeWave(atVisualMs: visualPositionMs)
+        // 整句回落按单调时钟推进，暂停或无逐字活跃行时也须把回落播完。
+        karaokeNeedsFrames = isWindowVisible && (hasWaveWork || textLayout.hasPendingKaraokeReleases)
+        if !karaokeNeedsFrames {
+            stopDisplayLinkIfIdle()
+        }
+    }
+
+    /// 拖选文字立刻恢复均匀全亮并暂停逐字扫词；取消选区立刻恢复逐字高亮与按需帧驱动。
+    func handleTextSelectionPresenceChanged() {
+        guard !isConfiguring, !needsTextLayout else { return }
+        updateKaraokeHighlights()
+        textLayout.refreshEmphasisForSelectionChange()
+        ensureDisplayLink()
+    }
+
+    func rebuildDocumentIfNeeded(_ value: NativeLyricsScrollView) -> Bool {
+        let key = "\(value.document.id):\(value.document.revision):\(value.showTranslations):\(value.showPronunciations)"
+            + ":\(value.typography.lineSize):\(value.typography.pronunciationSize)"
+            + ":\(value.typography.translationSize):\(value.userDelayMs)"
+        guard key != contentKey else { return false }
+        cancelAnimation()
+        karaokeCursorGuard.reset()
+        contentKey = key
+        textLayout.textView.clearInteraction()
+        clearActiveSelectionOnRebuild()
+        accessibilityRows.removeAll()
+        textLayout.rebuild(
+            document: value.document,
+            typography: value.typography,
+            showTranslations: value.showTranslations,
+            showPronunciations: value.showPronunciations,
+            userDelayMs: value.userDelayMs
+        )
+        needsTextLayout = true
+        targetLineId = nil
+        targetPrefersWaitingSlot = true
+        lastRequestId = nil
+        return true
+    }
+
+    func clearSelectionIfRequested(token: Int) -> Bool {
+        guard token != lastClearSelectionToken else { return false }
+        lastClearSelectionToken = token
+        let hadSelection = textLayout.textView.hasTextSelection
+        textLayout.textView.setSelectedRange(NSRange(location: 0, length: 0))
+        hasActiveWordSelection = false
+        return hadSelection
+    }
+
+    func applyFocusAndHighlight(
+        _ value: NativeLyricsScrollView,
+        didRebuild: Bool,
+        interactionChanged: Bool
+    ) -> Bool {
+        textLayout.karaokeHighlightEnabled = value.karaokeHighlightEnabled
+        textLayout.manager.blurRadius = value.focusBlurRadius
+        let focusesPlayback = value.focusesPlayback && textLayout.manager.blurRadius > 0
+            && value.followsPlayback && value.waitingInterval?.shouldShowIndicator != true
+        let animatesFocus = textLayout.focusesPlayback && focusesPlayback && !value.reduceMotion
+            && !didRebuild && !interactionChanged && jump?.positioned != false
+            && window?.occlusionState.contains(.visible) == true && !textLayout.textView.hasTextSelection
+        textLayout.focusesPlayback = focusesPlayback
+        let focusDistance = animatesFocus ? contentSize.height * LyricsMotionStyle.jumpViewportFraction : nil
+        return textLayout.highlight(lineIds: value.currentLineIds, focusDistance: focusDistance)
+    }
+
+    private func clearKaraokeOverlaysAndInvalidate() {
+        if let dirtyRect = textLayout.clearKaraokeOverlays() {
+            textLayout.textView.setNeedsDisplay(dirtyRect)
+        }
+    }
+
+    private func stopDisplayLinkIfIdle() {
+        if !isScrollAnimating, !textLayout.hasActiveEmphasis, !waitingNeedsFrames, !karaokeNeedsFrames {
+            stopDisplayLink()
+        }
+    }
+}

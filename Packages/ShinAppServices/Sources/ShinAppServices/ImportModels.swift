@@ -62,6 +62,35 @@ public struct BilingualPreviewInfo: Equatable, Sendable {
     public let pairRows: [BilingualPairRow]
 }
 
+/// 导入预览中的单句歌词展示行（基于当前生效文档的非空行投影）。
+public struct ImportPreviewLine: Equatable, Sendable, Identifiable {
+    public let id: UUID
+    public let startMs: Int64?
+    public let text: String
+    public let translationText: String?
+    public let pronunciationText: String?
+    public let hasWordSpans: Bool
+    public let isBackground: Bool
+
+    public init(
+        id: UUID,
+        startMs: Int64?,
+        text: String,
+        translationText: String? = nil,
+        pronunciationText: String? = nil,
+        hasWordSpans: Bool = false,
+        isBackground: Bool = false
+    ) {
+        self.id = id
+        self.startMs = startMs
+        self.text = text
+        self.translationText = translationText
+        self.pronunciationText = pronunciationText
+        self.hasWordSpans = hasWordSpans
+        self.isBackground = isBackground
+    }
+}
+
 /// 导入预览：解析成功后、用户确认前的全部展示信息。
 public struct ImportPreview: Equatable, Sendable {
     /// 预览对应的文档 id（确认提交时保存的就是该文档）。
@@ -81,10 +110,30 @@ public struct ImportPreview: Equatable, Sendable {
     public let pairedTimestampsAvailable: Bool
     /// 双语映射结果；未启用（.off）时为 nil。
     public let bilingual: BilingualPreviewInfo?
-    /// 预览文档中已包含注音的行数（含导入预览期合入的 AI 注音）。
+    /// 预览文档中已包含注音的行数（含已保留的内置注音与导入预览期合入的 AI 注音）。
     public let pronunciationLineCount: Int
     /// 导入预览期合入的 AI 译文行数。
     public let aiTranslationLineCount: Int
+    /// 源文档自带的内置译文行数（`Translation(source: .imported)`）。
+    public let embeddedTranslationLineCount: Int
+    /// 源文档自带的内置注音行数（`LinePronunciation(source: .imported())`）。
+    public let embeddedPronunciationLineCount: Int
+    /// 当前有效文档中有效非空正文行数。
+    public let nonBlankLineCount: Int
+    /// 当前有效文档中非空行含非空逐字时间轴（`wordSpans`）的行数（满足 `<= nonBlankLineCount`）。
+    public let wordTimedLineCount: Int
+    /// 当前来源格式或来源库是否标称提供逐字时间轴（`.ttml`/`.yrc`/`.qrc`/`.krc` 或 AMLL 逐字库）。
+    public let expectsWordTimings: Bool
+    /// 基于当前生效文档投影的全部非空歌词行（反映内置译注开关、双语映射与 AI 补全）。
+    public let previewLines: [ImportPreviewLine]
+    /// 当前是否保留源文档自带的内置译文（默认 `true`）。
+    public let includeEmbeddedTranslations: Bool
+    /// 当前是否保留源文档自带的内置注音（默认 `true`）。
+    public let includeEmbeddedPronunciations: Bool
+    /// 当目标曲目已有绑定文档且新导入文档含逐字时间轴时生成的无损合并预览；否则为 `nil`。
+    public let wordTimingMerge: WordTimingMergePreview?
+    /// 当前生效的确认提交模式（有可应用的无损合并预览时默认 `.mergeWordTimings`，否则 `.replaceBinding`）。
+    public let commitMode: ImportCommitMode
 
     public init(
         documentId: UUID,
@@ -99,7 +148,17 @@ public struct ImportPreview: Equatable, Sendable {
         pairedTimestampsAvailable: Bool,
         bilingual: BilingualPreviewInfo?,
         pronunciationLineCount: Int = 0,
-        aiTranslationLineCount: Int = 0
+        aiTranslationLineCount: Int = 0,
+        embeddedTranslationLineCount: Int = 0,
+        embeddedPronunciationLineCount: Int = 0,
+        wordTimedLineCount: Int = 0,
+        includeEmbeddedTranslations: Bool = true,
+        includeEmbeddedPronunciations: Bool = true,
+        wordTimingMerge: WordTimingMergePreview? = nil,
+        commitMode: ImportCommitMode = .replaceBinding,
+        nonBlankLineCount: Int = 0,
+        expectsWordTimings: Bool = false,
+        previewLines: [ImportPreviewLine] = []
     ) {
         self.documentId = documentId
         self.filename = filename
@@ -114,6 +173,21 @@ public struct ImportPreview: Equatable, Sendable {
         self.bilingual = bilingual
         self.pronunciationLineCount = pronunciationLineCount
         self.aiTranslationLineCount = aiTranslationLineCount
+        self.embeddedTranslationLineCount = embeddedTranslationLineCount
+        self.embeddedPronunciationLineCount = embeddedPronunciationLineCount
+        self.nonBlankLineCount = nonBlankLineCount
+        self.wordTimedLineCount = wordTimedLineCount
+        self.expectsWordTimings = expectsWordTimings
+        self.previewLines = previewLines
+        self.includeEmbeddedTranslations = includeEmbeddedTranslations
+        self.includeEmbeddedPronunciations = includeEmbeddedPronunciations
+        self.wordTimingMerge = wordTimingMerge
+        self.commitMode = commitMode
+    }
+
+    /// 有效非空正文中缺少逐字时间轴的句数。
+    public var missingWordTimingLineCount: Int {
+        max(0, nonBlankLineCount - wordTimedLineCount)
     }
 
     /// 诊断中存在 error 时不可确认保存。
@@ -146,15 +220,31 @@ public struct ExistingBindingInfo: Equatable, Sendable {
 public struct ImportConfirmation: Equatable, Sendable {
     public let document: LyricDocument
     public let binding: SongBinding
-    /// 被替换的旧绑定（nil = 全新关联，此前无绑定）。
+    /// 被替换的旧绑定（nil = 全新关联，此前无绑定；无损合并模式下亦为 nil）。
     public let replacedBinding: SongBinding?
     /// 替换后失去最后一个绑定的旧文档；保留在库中，不会被自动删除。
     public let documentsLosingLastBinding: [LyricDocument]
+    /// 本次确认是否以「无损补充逐字时间轴」模式更新既有文档。
+    public let didMergeWordTimings: Bool
+
+    public init(
+        document: LyricDocument,
+        binding: SongBinding,
+        replacedBinding: SongBinding?,
+        documentsLosingLastBinding: [LyricDocument],
+        didMergeWordTimings: Bool = false
+    ) {
+        self.document = document
+        self.binding = binding
+        self.replacedBinding = replacedBinding
+        self.documentsLosingLastBinding = documentsLosingLastBinding
+        self.didMergeWordTimings = didMergeWordTimings
+    }
 }
 
 /// 导入工作流的类型化错误。解析/校验类错误发生后会话保持打开，
 /// 用户可以直接重新选择文件重试。
-public enum ImportWorkflowError: Error, Equatable, Sendable {
+public enum ImportWorkflowError: Error, LocalizedError, Equatable, Sendable {
     /// 已有打开的会话（先 cancel 或 confirm 后才能开新会话）。
     case sessionAlreadyOpen
     /// 没有打开的会话。
@@ -190,7 +280,7 @@ public enum ImportWorkflowError: Error, Equatable, Sendable {
         case .alreadyConfirmed:
             return "这份歌词已经保存过，不会重复提交。"
         case .parseFailure(let error):
-            return error.message
+            return error.errorDescription ?? error.message
         case .schemaRejected(let issues):
             return "文件内容未通过数据校验（共 \(issues.count) 处），已拒绝导入。"
         case .nothingIngested:
@@ -204,6 +294,10 @@ public enum ImportWorkflowError: Error, Equatable, Sendable {
         case .storeRejection(let detail):
             return "保存被拒绝：\(detail)"
         }
+    }
+
+    public var errorDescription: String? {
+        message
     }
 
     /// 把存储层错误映射为本层类型化错误（内部使用，测试可直接断言）。

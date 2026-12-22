@@ -4,35 +4,38 @@ import ShinLyricsProvider
 
 // 多源在线歌词获取服务协议、实现与结果/错误归并工具。
 // - App 层不直接触碰网络原语，全部请求委托给 ShinLyricsProvider 内的客户端；
-// - 真实服务统一适配网易云与 LRCLIB 两个同步歌词源；
+// - 真实服务统一适配 AMLL 逐字库、网易云与 LRCLIB 三个在线歌词源；
 // - Mock 服务完全离线，提供原创虚构候选与歌词用于 --mock 演示。
 
-/// 在线歌词库搜索范围。
+/// 在线歌词库搜索范围（顺序即界面分段顺序）。
 enum LyricsSearchScope: String, CaseIterable, Identifiable, Equatable, Sendable {
+    case all
+    case amllTtmlDb
     case netease
     case lrclib
-    case all
 
     var id: String { rawValue }
 
     var displayName: String {
         switch self {
+        case .all: return "全部来源"
+        case .amllTtmlDb: return "AMLL 逐字库"
         case .netease: return "网易云"
         case .lrclib: return "LRCLIB"
-        case .all: return "全部来源"
         }
     }
 
     var sources: [LyricsProviderSource] {
         switch self {
+        case .all: return [.amllTtmlDb, .netease, .lrclib]
+        case .amllTtmlDb: return [.amllTtmlDb]
         case .netease: return [.netease]
         case .lrclib: return [.lrclib]
-        case .all: return [.netease, .lrclib]
         }
     }
 }
 
-/// 交付给导入预览的统一歌词载荷（网易云、LRCLIB、DeepSeek 网页搜索共用）。
+/// 交付给导入预览的统一歌词载荷（网易云、LRCLIB、AMLL 逐字库、DeepSeek 网页搜索共用）。
 struct FetchedLyricsDelivery: Equatable, Sendable {
     let originalLRC: String
     let translatedLRC: String?
@@ -41,19 +44,35 @@ struct FetchedLyricsDelivery: Equatable, Sendable {
     let preferredBilingualMode: BilingualMode?
     /// 来源处理阶段产生的非阻塞提示（如网页截断、自动剥离时间戳、译文未对齐等），交由导入预览展示。
     let warnings: [String]
+    /// 歌词文本格式（默认 `.lrc`；`.ttml` / `.yrc` 绕过 LRC 双语合成器直通解析）。
+    let format: OnlineLyricsPayload.Format
+    /// 可选罗马音/注音文本（如网易云 `yromalrc` / `romalrc`）。
+    let romanizedLRC: String?
+    /// 网易云走 `.yrc` 时的普通 LRC 兜底文本。
+    let fallbackLRC: String?
+    /// 网易云走 `.yrc` 时的普通 LRC 兜底译文。
+    let fallbackTranslatedLRC: String?
 
     init(
         originalLRC: String,
         translatedLRC: String? = nil,
         provenance: FetchProvenance,
         preferredBilingualMode: BilingualMode? = nil,
-        warnings: [String] = []
+        warnings: [String] = [],
+        format: OnlineLyricsPayload.Format = .lrc,
+        romanizedLRC: String? = nil,
+        fallbackLRC: String? = nil,
+        fallbackTranslatedLRC: String? = nil
     ) {
         self.originalLRC = originalLRC
         self.translatedLRC = translatedLRC
         self.provenance = provenance
         self.preferredBilingualMode = preferredBilingualMode
         self.warnings = warnings
+        self.format = format
+        self.romanizedLRC = romanizedLRC
+        self.fallbackLRC = fallbackLRC
+        self.fallbackTranslatedLRC = fallbackTranslatedLRC
     }
 }
 
@@ -74,12 +93,56 @@ protocol LyricsFetchServicing: Sendable {
     ) async throws -> [OnlineLyricsCandidate]
 
     func fetchOnlineLyrics(for candidate: OnlineLyricsCandidate) async throws -> OnlineLyricsPayload
+
+    func searchAMLLSongs(
+        title: String,
+        artist: String?,
+        album: String?,
+        preferredNeteaseSongId: Int64?,
+        forceRefreshIndex: Bool
+    ) async throws -> AMLLSearchResponse
+
+    func refreshAMLLIndex() async throws -> AMLLIndexStatus
+
+    func currentAMLLIndexStatus() async -> AMLLIndexStatus?
+
+    /// 纯本地查表：检查已缓存的 AMLL 索引中是否精确收录指定网易云曲目 ID（绝不触发网络请求）。
+    func findCachedAMLLMatch(neteaseSongId: Int64) async -> OnlineLyricsCandidate?
 }
 
-/// 真实多源服务：分别持有网易云与 LRCLIB 客户端（限速由各客户端内部维护）。
+extension LyricsFetchServicing {
+    func searchAMLLSongs(
+        title: String,
+        artist: String?,
+        album: String?,
+        preferredNeteaseSongId: Int64?,
+        forceRefreshIndex: Bool
+    ) async throws -> AMLLSearchResponse {
+        throw OnlineLyricsError.noResults
+    }
+
+    func refreshAMLLIndex() async throws -> AMLLIndexStatus {
+        throw OnlineLyricsError.apiChanged("当前服务不支持 AMLL 逐字库索引刷新")
+    }
+
+    func currentAMLLIndexStatus() async -> AMLLIndexStatus? {
+        nil
+    }
+
+    func findCachedAMLLMatch(neteaseSongId: Int64) async -> OnlineLyricsCandidate? {
+        nil
+    }
+}
+
+/// 真实多源服务：分别持有网易云、LRCLIB 与共享 AMLL 逐字库客户端（限速由各客户端内部维护）。
 struct LiveLyricsFetchService: LyricsFetchServicing {
     private let neteaseClient = NeteaseLyricsClient()
     private let lrclibClient = LRCLibLyricsClient()
+    private let amllClient: AMLLTTMLClient
+
+    init(amllClient: AMLLTTMLClient = AMLLTTMLClient(cacheDirectory: nil)) {
+        self.amllClient = amllClient
+    }
 
     func searchOnlineSongs(
         query: String,
@@ -97,6 +160,12 @@ struct LiveLyricsFetchService: LyricsFetchServicing {
             }
         case .lrclib:
             return try await searchLRCLib(query: query, title: title, artist: artist)
+        case .amllTtmlDb:
+            let response = try await amllClient.searchCandidates(
+                title: title.isEmpty ? query : title,
+                artist: artist
+            )
+            return response.candidates
         }
     }
 
@@ -111,7 +180,37 @@ struct LiveLyricsFetchService: LyricsFetchServicing {
             }
         case .lrclib:
             return try await lrclibClient.fetchLyrics(for: candidate)
+        case .amllTtmlDb:
+            return try await amllClient.fetchTTML(for: candidate)
         }
+    }
+
+    func searchAMLLSongs(
+        title: String,
+        artist: String?,
+        album: String?,
+        preferredNeteaseSongId: Int64?,
+        forceRefreshIndex: Bool
+    ) async throws -> AMLLSearchResponse {
+        try await amllClient.searchCandidates(
+            title: title,
+            artist: artist,
+            album: album,
+            preferredNeteaseSongId: preferredNeteaseSongId,
+            forceRefreshIndex: forceRefreshIndex
+        )
+    }
+
+    func refreshAMLLIndex() async throws -> AMLLIndexStatus {
+        try await amllClient.refreshIndex()
+    }
+
+    func currentAMLLIndexStatus() async -> AMLLIndexStatus? {
+        await amllClient.currentIndexStatus()
+    }
+
+    func findCachedAMLLMatch(neteaseSongId: Int64) async -> OnlineLyricsCandidate? {
+        await amllClient.findCachedMatch(neteaseSongId: neteaseSongId)
     }
 
     /// LRCLIB 搜索：歌名与歌手均非空时先走结构化查询；仅在无结果且自由词非空时回退一次 `q` 查询。
@@ -150,157 +249,6 @@ struct LiveLyricsFetchService: LyricsFetchServicing {
             artistName: nil
         )
     }
-}
-
-/// Mock 多源服务：`--mock` 演示专用，纯内存返回原创虚构候选与歌词，零网络访问。
-struct MockLyricsFetchService: LyricsFetchServicing {
-    func searchOnlineSongs(
-        query: String,
-        title: String,
-        artist: String?,
-        source: LyricsProviderSource
-    ) async throws -> [OnlineLyricsCandidate] {
-        let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedQuery.isEmpty || !trimmedTitle.isEmpty else {
-            throw OnlineLyricsError.emptyQuery
-        }
-        try await Task.sleep(for: .milliseconds(200))
-        switch source {
-        case .netease: return Self.mockNeteaseCandidates()
-        case .lrclib: return Self.mockLRCLibCandidates()
-        }
-    }
-
-    func fetchOnlineLyrics(for candidate: OnlineLyricsCandidate) async throws -> OnlineLyricsPayload {
-        try await Task.sleep(for: .milliseconds(200))
-        switch candidate.source {
-        case .netease:
-            return OnlineLyricsPayload(
-                source: .netease,
-                externalRef: candidate.externalRef,
-                originalLRC: Self.mockSyncedLRC,
-                translatedLRC: Self.mockTranslatedLRC,
-                isSynced: true
-            )
-        case .lrclib:
-            if let synced = candidate.prefetchedSyncedLyrics, !synced.isEmpty {
-                return OnlineLyricsPayload(
-                    source: .lrclib,
-                    externalRef: candidate.externalRef,
-                    originalLRC: synced,
-                    translatedLRC: nil,
-                    isSynced: true
-                )
-            }
-            if let plain = candidate.prefetchedPlainLyrics, !plain.isEmpty {
-                return OnlineLyricsPayload(
-                    source: .lrclib,
-                    externalRef: candidate.externalRef,
-                    originalLRC: plain,
-                    translatedLRC: nil,
-                    isSynced: false
-                )
-            }
-            return OnlineLyricsPayload(
-                source: .lrclib,
-                externalRef: candidate.externalRef,
-                originalLRC: Self.mockLRCLibSyncedLRC,
-                translatedLRC: nil,
-                isSynced: true
-            )
-        }
-    }
-
-    private static func mockNeteaseCandidates() -> [OnlineLyricsCandidate] {
-        [
-            OnlineLyricsCandidate(
-                source: .netease,
-                songId: 9_100_101,
-                title: "模拟歌曲",
-                artists: ["演示歌手一"],
-                album: "虚构演示专辑",
-                durationMs: 201_000
-            ),
-            OnlineLyricsCandidate(
-                source: .netease,
-                songId: 9_100_102,
-                title: "模拟歌曲 (Live版)",
-                artists: ["演示歌手一", "客串歌手二"],
-                durationMs: 233_000
-            )
-        ]
-    }
-
-    private static func mockLRCLibCandidates() -> [OnlineLyricsCandidate] {
-        [
-            OnlineLyricsCandidate(
-                source: .lrclib,
-                songId: 8_200_101,
-                title: "模拟歌曲",
-                artists: ["演示歌手一"],
-                album: "虚构开源演示集",
-                durationMs: 201_000,
-                hasSyncedLyrics: true,
-                prefetchedSyncedLyrics: mockLRCLibSyncedLRC,
-                prefetchedPlainLyrics: mockLRCLibPlainLyrics
-            ),
-            OnlineLyricsCandidate(
-                source: .lrclib,
-                songId: 8_200_102,
-                title: "模拟歌曲 (清唱版)",
-                artists: ["演示歌手一"],
-                album: "虚构清唱录",
-                durationMs: 198_000,
-                hasSyncedLyrics: false,
-                prefetchedSyncedLyrics: nil,
-                prefetchedPlainLyrics: mockLRCLibPlainLyrics
-            ),
-            OnlineLyricsCandidate(
-                source: .lrclib,
-                songId: 8_200_103,
-                title: "模拟歌曲 (Romaji)",
-                artists: ["演示歌手一"],
-                album: "虚构罗马音演示集",
-                durationMs: 201_000,
-                hasSyncedLyrics: true,
-                prefetchedSyncedLyrics: mockLRCLibRomajiLRC,
-                prefetchedPlainLyrics: nil
-            )
-        ]
-    }
-
-    private static let mockSyncedLRC = """
-    [ti:模拟歌曲]
-    [ar:演示歌手一]
-    [00:01.000]模拟歌词第一行
-    [00:04.500]模拟歌词第二行
-    [00:09.000]模拟歌词第三行
-    """
-
-    private static let mockTranslatedLRC = """
-    [00:01.000]模拟译文第一行
-    [00:04.500]模拟译文第二行
-    [00:09.000]模拟译文第三行
-    """
-
-    private static let mockLRCLibSyncedLRC = """
-    [00:01.200]星光照亮虚构的海岸线
-    [00:05.000]夜风吹过未曾命名的街
-    [00:09.400]旋律在演示回声里盘旋
-    """
-
-    private static let mockLRCLibPlainLyrics = """
-    星光照亮虚构的海岸线
-    夜风吹过未曾命名的街
-    旋律在演示回声里盘旋
-    """
-
-    private static let mockLRCLibRomajiLRC = """
-    [00:01.000]Yoru no kaze ga kokoro ni fukeba
-    [00:05.200]Shizuka na yume wo zutto miteiru
-    [00:09.600]Ashita no sora wa kitto hareru yo
-    """
 }
 
 /// 多源并发查询与错误/轻提示归并工具（纯值逻辑，便于状态机与自动获取复用）。

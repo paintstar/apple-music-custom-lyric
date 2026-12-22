@@ -283,6 +283,12 @@ extension MockPlaybackController: MusicLibraryBrowsing {
                     status: .rejectedByMusic(cloudStatus: rejection.cloudStatus, detail: rejection.detail)
                 )
             }
+            if !overwriteExisting, cloudStatus.mayHaveAppleOfficialLyrics {
+                return MusicLyricsWriteOutcome(
+                    persistentID: persistentID,
+                    status: .skippedPotentialAppleLyrics(cloudStatus: cloudStatus)
+                )
+            }
             state.customLyricsByPersistentID[normalizedID] = lyricsText
             return MusicLyricsWriteOutcome(
                 persistentID: persistentID,

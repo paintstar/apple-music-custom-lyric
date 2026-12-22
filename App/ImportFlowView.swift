@@ -25,6 +25,13 @@ struct ImportFlowView: View {
     @State private var isPreparingAIStudy = false
     @FocusState private var isPastedTextFocused: Bool
 
+    private var isMergingWordTimings: Bool {
+        if case let .ready(preview, _) = flow.phase {
+            return preview.wordTimingMerge != nil && flow.commitMode == .mergeWordTimings
+        }
+        return false
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("导入歌词")
@@ -64,6 +71,11 @@ struct ImportFlowView: View {
             }
             isAIStudyPresented = false
         }
+        .onChange(of: flow.commitMode) { _, mode in
+            if mode == .mergeWordTimings {
+                isAIStudyPresented = false
+            }
+        }
     }
 
     // MARK: - 目标歌曲确认卡
@@ -86,7 +98,7 @@ struct ImportFlowView: View {
             Text("目标在打开本窗口时已固定；导入过程中切换播放不会改变关联对象。确认前不会改动任何已有数据。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
-            if let existing = flow.existingForTarget {
+            if !isMergingWordTimings, let existing = flow.existingForTarget {
                 existingBindingNote(existing)
             }
         }
@@ -117,8 +129,9 @@ struct ImportFlowView: View {
     /// idle 阶段输入区：粘贴优先，文件选择保留为次要入口。
     private var idleInputSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("粘贴歌词文本（LRC 或纯文本），或从文件选择。内容只在本机解析与保存。")
+            Text("支持 .lrc（含增强型 LRC）、.ttml、.yrc、明文 .qrc、明文 .krc 与纯文本，可粘贴或从文件选择；加密二进制 .krc / .qrc 暂不支持。内容只在本机解析与保存。")
                 .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             ZStack(alignment: .topLeading) {
                 TextEditor(text: $flow.pastedText)
                     .font(.system(.body, design: .monospaced))
@@ -126,7 +139,7 @@ struct ImportFlowView: View {
                     .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
                     .focused($isPastedTextFocused)
                 if flow.pastedText.isEmpty {
-                    Text("在此粘贴歌词（⌘V）：支持带时间戳的 LRC 与纯文本")
+                    Text("在此粘贴歌词（⌘V）：支持 .lrc（含增强型）、.ttml、.yrc、明文 .qrc / .krc 与纯文本")
                         .foregroundStyle(Color.secondary.opacity(0.7))
                         .padding(.top, 8)
                         .padding(.leading, 6)
@@ -180,16 +193,32 @@ struct ImportFlowView: View {
     ) -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 10) {
+                if let merge = preview.wordTimingMerge {
+                    ImportWordTimingMergeCard(
+                        merge: merge,
+                        commitMode: flow.commitMode,
+                        isBusy: flow.isRecomputingBilingual,
+                        onSelectMode: { mode in
+                            Task { await flow.setCommitMode(mode) }
+                        }
+                    )
+                }
                 ImportStatusPillBar(preview: preview)
+                ImportWordTimingCoverageNotice(preview: preview)
                 ImportFetchedWarningsSection(warnings: flow.fetchedWarnings)
-                ImportQuickEnhanceCard(
-                    preview: preview,
-                    isBusy: flow.isRecomputingBilingual || isPreparingAIStudy,
-                    onOpenAIStudy: { task in
-                        Task { await openAIStudyPreview(initialTask: task) }
-                    }
-                )
-                ImportBilingualSection(flow: flow, preview: preview)
+                if !isMergingWordTimings {
+                    ImportQuickEnhanceCard(
+                        preview: preview,
+                        isBusy: flow.isRecomputingBilingual || isPreparingAIStudy,
+                        onOpenAIStudy: { task in
+                            Task { await openAIStudyPreview(initialTask: task) }
+                        }
+                    )
+                }
+                ImportLyricsPreviewCard(preview: preview)
+                if !isMergingWordTimings {
+                    ImportBilingualSection(flow: flow, preview: preview)
+                }
                 metadataRow(preview)
                 if preview.sourceOffsetMs != 0 {
                     offsetNote(preview)
@@ -197,7 +226,7 @@ struct ImportFlowView: View {
                 if !preview.diagnostics.isEmpty {
                     diagnosticsList(preview)
                 }
-                if let existing, existing != flow.existingForTarget {
+                if !isMergingWordTimings, let existing, existing != flow.existingForTarget {
                     existingBindingNote(existing)
                 }
                 if !preview.isImportable {
@@ -258,9 +287,12 @@ struct ImportFlowView: View {
 
     private func successSection(_ confirmation: ImportConfirmation) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Label("已保存并关联到当前目标歌曲。", systemImage: "checkmark.circle.fill")
-                .foregroundStyle(.green)
-                .font(.headline)
+            Label(
+                confirmation.didMergeWordTimings ? "已无损补充逐字时间轴。" : "已保存并关联到当前目标歌曲。",
+                systemImage: "checkmark.circle.fill"
+            )
+            .foregroundStyle(.green)
+            .font(.headline)
             Text(summaryText(confirmation))
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -285,12 +317,19 @@ struct ImportFlowView: View {
             }
             .keyboardShortcut(.cancelAction)
             switch flow.phase {
-            case let .ready(preview, _):
+            case let .ready(preview, existing):
                 let confirmDisabled = !preview.isImportable || flow.isRecomputingBilingual
                 Button("重新输入") {
                     flow.resetToIdle()
                 }
-                if preview.untimedLineCount > 0 {
+                if let merge = preview.wordTimingMerge, flow.commitMode == .mergeWordTimings {
+                    Button("补充逐字时间轴") {
+                        Task { await flow.confirm(openTapSyncAfterSave: false) }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(confirmDisabled || !merge.canApply)
+                } else if preview.untimedLineCount > 0 {
                     Button("仅保存") {
                         Task { await flow.confirm(openTapSyncAfterSave: false) }
                     }
@@ -302,7 +341,7 @@ struct ImportFlowView: View {
                     .keyboardShortcut(.defaultAction)
                     .disabled(confirmDisabled)
                 } else {
-                    Button("确认导入") {
+                    Button(existing != nil ? "替换歌词" : "确认导入") {
                         Task { await flow.confirm(openTapSyncAfterSave: false) }
                     }
                     .buttonStyle(.borderedProminent)
@@ -316,10 +355,12 @@ struct ImportFlowView: View {
             }
         }
     }
+}
 
+private extension ImportFlowView {
     // MARK: - 文件选择与文案
 
-    private func handleFilePick(_ result: Result<[URL], Error>) {
+    func handleFilePick(_ result: Result<[URL], Error>) {
         switch result {
         case let .success(urls):
             guard let url = urls.first else { return }
@@ -329,11 +370,11 @@ struct ImportFlowView: View {
         }
     }
 
-    private func displayTitle(_ target: ImportSessionTarget) -> String {
+    func displayTitle(_ target: ImportSessionTarget) -> String {
         target.titleHint ?? "（未获得歌名提示）"
     }
 
-    private func targetSubtitle(_ target: ImportSessionTarget) -> String {
+    func targetSubtitle(_ target: ImportSessionTarget) -> String {
         var parts: [String] = []
         if let artist = target.artistHint?.trimmingCharacters(in: .whitespacesAndNewlines),
            !artist.isEmpty {
@@ -345,7 +386,7 @@ struct ImportFlowView: View {
         return parts.isEmpty ? "当前歌曲" : parts.joined(separator: " · ")
     }
 
-    private func existingDescription(_ existing: ExistingBindingInfo) -> String {
+    func existingDescription(_ existing: ExistingBindingInfo) -> String {
         var parts: [String] = []
         if let filename = existing.document?.originalFilename {
             parts.append("文件「\(filename)」")
@@ -360,7 +401,10 @@ struct ImportFlowView: View {
         return parts.joined(separator: "；")
     }
 
-    private func summaryText(_ confirmation: ImportConfirmation) -> String {
+    func summaryText(_ confirmation: ImportConfirmation) -> String {
+        if confirmation.didMergeWordTimings {
+            return "已将逐字时间轴补充到原有歌词文档，译文、注音、笔记、生词与用户时间偏移均已保留。"
+        }
         var parts = [
             "共 \(confirmation.document.lines.count) 行歌词已保存到本机。"
         ]
@@ -370,7 +414,7 @@ struct ImportFlowView: View {
         return parts.joined(separator: " ")
     }
 
-    private func positionDescription(_ diagnostic: LyricDiagnostic) -> String {
+    func positionDescription(_ diagnostic: LyricDiagnostic) -> String {
         var parts: [String] = []
         if let line = diagnostic.line {
             parts.append("第 \(line) 行")
@@ -384,13 +428,11 @@ struct ImportFlowView: View {
         return parts.isEmpty ? "位置未知" : parts.joined(separator: "　")
     }
 
-    private static func formatDuration(_ ms: Int64) -> String {
+    static func formatDuration(_ ms: Int64) -> String {
         let totalSeconds = ms / 1_000
         return String(format: "%d:%02d", totalSeconds / 60, totalSeconds % 60)
     }
-}
 
-private extension ImportFlowView {
     func openAIStudyPreview(initialTask: AIStudyPreviewModel.TaskOption = .pronunciation) async {
         guard !isPreparingAIStudy else { return }
         isPreparingAIStudy = true

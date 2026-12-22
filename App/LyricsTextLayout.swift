@@ -11,6 +11,9 @@ final class LyricsTextLayout {
         let timed: Bool
         let isBlank: Bool
         let hasStudyNote: Bool
+        let hasWordSpans: Bool
+        let isBackground: Bool
+        let alignment: NSTextAlignment
         let originalRange: NSRange
         let pronunciationRange: NSRange?
         let translationRange: NSRange?
@@ -26,14 +29,28 @@ final class LyricsTextLayout {
     private(set) var rowIndices: [UUID: Int] = [:]
     private var timeGroupIndices: [UUID: Int] = [:]
     private var blankTimeGroups: Set<Int> = []
-    private(set) var preludeFrame: NSRect?
-    private var preludeRange: NSRange?
+    private(set) var syntheticWaitingSlotFrames: [UUID: NSRect] = [:]
+    private var syntheticWaitingSlotRanges: [UUID: NSRange] = [:]
+    private var preludeNextLineId: UUID?
     private var waitingSlotLineIds: Set<UUID> = []
+
+    /// 兼容读取曲首无锚点前奏等待槽位置（由 `syntheticWaitingSlotFrames` 派生）。
+    var preludeFrame: NSRect? {
+        preludeNextLineId.flatMap { syntheticWaitingSlotFrames[$0] }
+    }
     var emphasizedIndices: Set<Int> = []
     var activeIds: Set<UUID> = []
     var hoveredId: UUID?
     var clozeEnabled = false
     var clozeRangesByLine: [UUID: [NSRange]] = [:]
+    var karaokeHighlightEnabled = FloatingLyricsSettings.defaultKaraokeHighlightEnabled {
+        didSet {
+            if oldValue != karaokeHighlightEnabled { refreshEmphasis() }
+        }
+    }
+    var hasKaraokeProgressData = false
+    /// 离开活跃集合后仍在平滑回落的逐字行（按原文范围索引）。
+    var karaokeReleases: [NSRange: KaraokeRelease] = [:]
     /// 是否为亮度渐变（由宿主随 reduceMotion 配置；false 时直接应用终值）。
     var animatesEmphasis = true
     var focusesPlayback = false {
@@ -76,72 +93,66 @@ final class LyricsTextLayout {
         userDelayMs: Int64 = 0
     ) {
         let text = NSMutableAttributedString(string: "")
-        resetEmphasis()
-        clearStudyMarks()
-        rows = []
-        rowIndices = [:]
+        resetStateForRebuild()
         let times = Array(Set(document.lines.compactMap(\.startMs))).sorted()
         let groups = Dictionary(uniqueKeysWithValues: times.enumerated().map { ($0.element, $0.offset) })
-        timeGroupIndices = [:]
         blankTimeGroups = Set(groups.values)
-        activeIds = []
-        hoveredId = nil
-        manager.focusedRanges = nil
-        preludeRange = nil
-        preludeFrame = nil
         // 整文档一次预计算紧凑槽；资格采用有效时间，进入/退出等待不重新排版。
         let intervals = LyricsTimelineIndex(document: document, userDelayMs: userDelayMs).indicatorIntervals
         waitingSlotLineIds = Set(intervals.compactMap(\.anchorLineId))
-        let preludeLineId = intervals.first { $0.anchorLineId == nil }?.nextLineId
-        for line in document.lines {
+        let syntheticSlotNextLineIds = Set(intervals.filter { $0.anchorLineId == nil }.map(\.nextLineId))
+        preludeNextLineId = intervals.first { $0.anchorLineId == nil && $0.kind == .prelude }?.nextLineId
+        let alignments = Self.resolveLineAlignments(for: document)
+        for (index, line) in document.lines.enumerated() {
             let isBlank = line.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             if let start = line.startMs, let group = groups[start] {
                 timeGroupIndices[line.id] = group
                 if !isBlank { blankTimeGroups.remove(group) }
             }
-            if line.id == preludeLineId {
-                preludeRange = appendWaitingSlot(to: text)
+            if syntheticSlotNextLineIds.contains(line.id), syntheticWaitingSlotRanges[line.id] == nil {
+                syntheticWaitingSlotRanges[line.id] = appendWaitingSlot(to: text)
             }
+            let isBackground = line.isBackground == true
+            let alignment = alignments[line.id] ?? .left
+            let indents = Self.vocalParagraphIndents(isBackground: isBackground, alignment: alignment)
+            let trailingSpacing = Self.trailingGroupSpacing(
+                at: index, in: document.lines, waitingSlotLineIds: waitingSlotLineIds,
+                syntheticSlotNextLineIds: syntheticSlotNextLineIds, showTranslations: showTranslations
+            )
             let pronunciation: LinePronunciation? = (!isBlank && showPronunciations)
                 ? line.pronunciation.flatMap {
                     $0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0
                 }
                 : nil
             let translation = showTranslations ? line.translations[LyricsSyncConstants.translationLanguage] : nil
-            let originalRange: NSRange
-            if isBlank, waitingSlotLineIds.contains(line.id) {
-                originalRange = appendWaitingSlot(to: text)
-            } else if isBlank, line.startMs != nil, translation == nil {
-                // 只压缩展示；文档中空行的文本、稳定身份、时间及人工翻译均不改。
-                originalRange = NSRange(location: text.length, length: 0)
-            } else {
-                let compactBlank = isBlank && line.startMs != nil
-                let afterOriginalSpacing = pronunciation != nil
-                    ? LyricsTypography.pronunciationSpacing
-                    : (translation != nil ? LyricsTypography.translationSpacing : LyricsTypography.groupSpacing)
-                originalRange = append(
-                    isBlank ? "\u{00a0}" : line.text, to: text,
-                    style: (.systemFont(ofSize: compactBlank ? 1 : typography.lineSize, weight: .bold),
-                            line.startMs == nil ? 0.3 : 0.35),
-                    spacing: afterOriginalSpacing,
-                    lineSpacing: compactBlank ? 0 : typography.lineSize * LyricsTypography.lineSpacingFactor
+            let vocalLayout = VocalRowLayout(
+                alignment: alignment, headIndent: indents.head, tailIndent: indents.tail,
+                trailingSpacing: trailingSpacing, hasPronunciation: pronunciation != nil,
+                hasTranslation: translation != nil
+            )
+            let originalRange = appendOriginal(
+                line: line, isBlank: isBlank, typography: typography, vocalLayout: vocalLayout, to: text
+            )
+            let pronunciationRange = pronunciation.map {
+                append(
+                    $0.text + ($0.needsReview ? "  · 待复核" : ""), to: text,
+                    style: (.systemFont(
+                        ofSize: isBackground ? typography.backgroundPronunciationSize : typography.pronunciationSize,
+                        weight: isBackground ? .regular : .medium
+                    ), 0.60),
+                    spacing: translation == nil ? trailingSpacing : LyricsTypography.translationSpacing,
+                    lineSpacing: 2, alignment: alignment, headIndent: indents.head, tailIndent: indents.tail
                 )
             }
-            var pronunciationRange: NSRange?
-            if let pronunciation {
-                pronunciationRange = append(
-                    pronunciation.text + (pronunciation.needsReview ? "  · 待复核" : ""), to: text,
-                    style: (.systemFont(ofSize: typography.pronunciationSize, weight: .medium), 0.60),
-                    spacing: translation == nil ? LyricsTypography.groupSpacing : LyricsTypography.translationSpacing,
-                    lineSpacing: 2
-                )
-            }
-            var translationRange: NSRange?
-            if let translation {
-                translationRange = append(
-                    translation.text + (translation.needsReview ? "  · 待复核" : ""), to: text,
-                    style: (.systemFont(ofSize: typography.translationSize, weight: .medium), 0.45),
-                    spacing: LyricsTypography.groupSpacing, lineSpacing: 2
+            let translationRange = translation.map {
+                append(
+                    $0.text + ($0.needsReview ? "  · 待复核" : ""), to: text,
+                    style: (.systemFont(
+                        ofSize: isBackground ? typography.backgroundTranslationSize : typography.translationSize,
+                        weight: isBackground ? .regular : .medium
+                    ), 0.45),
+                    spacing: trailingSpacing, lineSpacing: 2,
+                    alignment: alignment, headIndent: indents.head, tailIndent: indents.tail
                 )
             }
             rowIndices[line.id] = rows.count
@@ -149,12 +160,64 @@ final class LyricsTextLayout {
                 id: line.id, timed: line.startMs != nil,
                 isBlank: isBlank,
                 hasStudyNote: !isBlank && line.studyNote != nil,
+                hasWordSpans: !isBlank && line.wordSpans?.isEmpty == false,
+                isBackground: isBackground, alignment: alignment,
                 originalRange: originalRange,
                 pronunciationRange: pronunciationRange,
                 translationRange: translationRange
             ))
         }
         storage.setAttributedString(text)
+    }
+
+    private func resetStateForRebuild() {
+        resetEmphasis()
+        clearStudyMarks()
+        rows = []
+        rowIndices = [:]
+        timeGroupIndices = [:]
+        activeIds = []
+        hoveredId = nil
+        manager.focusedRanges = nil
+        manager.karaokeOverlays = []
+        karaokeReleases = [:]
+        hasKaraokeProgressData = false
+        syntheticWaitingSlotRanges = [:]
+        syntheticWaitingSlotFrames = [:]
+        preludeNextLineId = nil
+    }
+
+    private func appendOriginal(
+        line: LyricLine,
+        isBlank: Bool,
+        typography: LyricsTypography,
+        vocalLayout: VocalRowLayout,
+        to text: NSMutableAttributedString
+    ) -> NSRange {
+        if isBlank, waitingSlotLineIds.contains(line.id) {
+            return appendWaitingSlot(to: text)
+        }
+        if isBlank, line.startMs != nil, !vocalLayout.hasTranslation {
+            // 只压缩展示；文档中空行的文本、稳定身份、时间及人工翻译均不改。
+            return NSRange(location: text.length, length: 0)
+        }
+        let compactBlank = isBlank && line.startMs != nil
+        let isBackground = line.isBackground == true
+        let originalSize = isBackground ? typography.backgroundLineSize : typography.lineSize
+        let originalWeight: NSFont.Weight = isBackground ? .semibold : .bold
+        let afterOriginalSpacing = vocalLayout.hasPronunciation
+            ? LyricsTypography.pronunciationSpacing
+            : (vocalLayout.hasTranslation ? LyricsTypography.translationSpacing : vocalLayout.trailingSpacing)
+        return append(
+            isBlank ? "\u{00a0}" : line.text, to: text,
+            style: (.systemFont(ofSize: compactBlank ? 1 : originalSize, weight: compactBlank ? .bold : originalWeight),
+                    line.startMs == nil ? 0.3 : 0.35),
+            spacing: afterOriginalSpacing,
+            lineSpacing: compactBlank ? 0 : originalSize * LyricsTypography.lineSpacingFactor,
+            alignment: vocalLayout.alignment,
+            headIndent: compactBlank ? 0 : vocalLayout.headIndent,
+            tailIndent: compactBlank ? 0 : vocalLayout.tailIndent
+        )
     }
 
     private func appendWaitingSlot(to text: NSMutableAttributedString) -> NSRange {
@@ -170,9 +233,14 @@ final class LyricsTextLayout {
 
     private func append(
         _ value: String, to text: NSMutableAttributedString, style: (font: NSFont, opacity: CGFloat),
-        spacing: CGFloat, lineSpacing: CGFloat
+        spacing: CGFloat, lineSpacing: CGFloat,
+        alignment: NSTextAlignment = .left, headIndent: CGFloat = 0, tailIndent: CGFloat = 0
     ) -> NSRange {
         let paragraph = NSMutableParagraphStyle()
+        paragraph.alignment = alignment
+        paragraph.firstLineHeadIndent = headIndent
+        paragraph.headIndent = headIndent
+        paragraph.tailIndent = tailIndent
         paragraph.paragraphSpacing = spacing
         paragraph.lineSpacing = lineSpacing
         paragraph.lineBreakMode = .byWordWrapping
@@ -189,9 +257,10 @@ final class LyricsTextLayout {
     func layout(width: CGFloat) -> CGFloat {
         container.containerSize = NSSize(width: max(1, width), height: .greatestFiniteMagnitude)
         manager.ensureLayout(for: container)
-        if let preludeRange {
-            let glyphs = manager.glyphRange(forCharacterRange: preludeRange, actualCharacterRange: nil)
-            preludeFrame = manager.lineFragmentRect(forGlyphAt: glyphs.location, effectiveRange: nil)
+        syntheticWaitingSlotFrames = [:]
+        for (nextLineId, slotRange) in syntheticWaitingSlotRanges {
+            let glyphs = manager.glyphRange(forCharacterRange: slotRange, actualCharacterRange: nil)
+            syntheticWaitingSlotFrames[nextLineId] = manager.lineFragmentRect(forGlyphAt: glyphs.location, effectiveRange: nil)
         }
         for index in rows.indices {
             guard rows[index].originalRange.length > 0 else { continue }
@@ -221,6 +290,14 @@ final class LyricsTextLayout {
         return height
     }
 
+    /// 统一查询等待区间对应的紧凑槽框：有锚定空白行查行框，无锚定（前奏/显式终点间奏）查合成槽框。
+    func waitingSlotFrame(for interval: LyricsWaitingInterval) -> NSRect? {
+        if let id = interval.anchorLineId, let index = rowIndices[id] {
+            return rows[index].frame
+        }
+        return syntheticWaitingSlotFrames[interval.nextLineId]
+    }
+
     /// 同时间组和相邻时间组是普通推进，长句的高度不能把换句误判成远距离 seek。
     /// 合并等待段内的连续打轴空白可跨过；含实词的时间组不能跳过。
     func areNeighboringAnchors(_ previous: UUID?, _ next: UUID) -> Bool {
@@ -229,12 +306,19 @@ final class LyricsTextLayout {
     }
 
     func advancesToNearbyGroup(from previous: Set<UUID>, to next: Set<UUID>, within distance: CGFloat) -> Bool {
-        guard let first = previous.compactMap({ rowIndices[$0] }).min(),
-              let last = next.compactMap({ rowIndices[$0] }).min(),
-              let from = timeGroupIndices[rows[first].id], let to = timeGroupIndices[rows[last].id], from < to else { return false }
-        if areNeighboringGroups(from, to) { return true }
+        guard previous != next else { return false }
+        let previousRows = Set(previous.compactMap { rowIndices[$0] })
+        let nextRows = Set(next.compactMap { rowIndices[$0] })
+        guard !previousRows.isEmpty, !nextRows.isEmpty else { return false }
+        // 主唱与背景和声重叠进出（如 {主唱} → {主唱, 和声}、{主唱, 和声} → {和声}/{主唱}）平滑过渡焦点清晰度。
+        if !previousRows.isDisjoint(with: nextRows) { return true }
+        guard let previousMaxGroup = previousRows.compactMap({ timeGroupIndices[rows[$0].id] }).max(),
+              let nextMinGroup = nextRows.compactMap({ timeGroupIndices[rows[$0].id] }).min(),
+              previousMaxGroup <= nextMinGroup else { return false }
+        if areNeighboringGroups(previousMaxGroup, nextMinGroup) { return true }
         // 一个采样间隔可能跨过很短的句子。近距连续移动时直接交接给实际的新句。
-        let advance = rows[last].frame.minY - rows[first].frame.minY
+        guard let previousAnchor = previousRows.max(), let nextAnchor = nextRows.min() else { return false }
+        let advance = rows[nextAnchor].frame.minY - rows[previousAnchor].frame.minY
         return advance > 0 && advance <= distance
     }
 
@@ -270,6 +354,7 @@ final class LyricsInteractiveTextView: NSTextView {
     var onHoverLine: ((UUID?) -> Void)?
     var replayCursorRects: (() -> [NSRect])?
     var onSelectionChanged: ((NSRange) -> Void)?
+    var onHasTextSelectionChanged: ((Bool) -> Void)?
     var resolveContextMenuWord: (() -> LyricsWordSelection?)?
     var resolveContextMenuLine: ((NSPoint) -> (lineId: UUID, anchorRect: CGRect)?)?
     var resolveLineLoopMenuState: ((UUID) -> LyricsLineLoopMenuState?)?
@@ -320,7 +405,10 @@ final class LyricsInteractiveTextView: NSTextView {
     override func setSelectedRanges(_ ranges: [NSValue], affinity: NSSelectionAffinity, stillSelecting: Bool) {
         let hadSelection = hasTextSelection
         super.setSelectedRanges(ranges, affinity: affinity, stillSelecting: stillSelecting)
-        if hadSelection != hasTextSelection { needsDisplay = true }
+        if hadSelection != hasTextSelection {
+            onHasTextSelectionChanged?(hasTextSelection)
+            needsDisplay = true
+        }
     }
 
     var hasTextSelection: Bool { selectedRanges.contains { $0.rangeValue.length > 0 } }

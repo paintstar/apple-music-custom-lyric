@@ -10,6 +10,12 @@ import ShinLyricsProvider
 extension AutoFetchModel {
     static let maxEligibleAttemptsPerPass = 3
 
+    enum AutoIngestOutcome {
+        case ready
+        case unsynced
+        case romaji
+    }
+
     enum RejectionReason: Equatable {
         case unsynced
         case romaji
@@ -169,6 +175,22 @@ extension AutoFetchModel {
         return .pending
     }
 
+    /// 构造高置信自动落位审计详情；若由网易云 ID 匹配本机 AMLL 索引升级则明确记录。
+    static func importedAuditDetail(
+        item: RankedOnlineCandidate,
+        upgradedAMLLCandidate: OnlineLyricsCandidate?
+    ) -> String {
+        if let upgradedAMLLCandidate {
+            let sourceName = FetchProvenance.displayName(for: upgradedAMLLCandidate.source.rawValue)
+            return "高置信匹配《\(item.candidate.title)》\(item.candidate.artistLine)"
+                + "（来源：\(sourceName)，由已确认网易云 ID 匹配并优先升级 AMLL 逐字库，ID \(item.candidate.songId)），"
+                + "已落位（自动获取，未核对）"
+        }
+        let sourceName = FetchProvenance.displayName(for: item.candidate.source.rawValue)
+        return "高置信匹配《\(item.candidate.title)》\(item.candidate.artistLine)（来源：\(sourceName)），"
+            + "已落位（自动获取，未核对）"
+    }
+
     /// 识别单条候选取词/导入内容不可用类错误（可继续尝试下一候选，不中断整轮）。
     static func unavailableReason(for error: any Error) -> String? {
         if let onlineError = error as? OnlineLyricsError {
@@ -279,5 +301,120 @@ extension AutoFetchModel {
         case .romaji: return "疑似为日语罗马音"
         case .unavailable(let detail): return detail
         }
+    }
+
+    /// 按载荷格式导入自动获取歌词：`.yrc`/`.ttml` 绕过 LRC 双语合成器直通解析，
+    /// `.yrc` 解析失败或不可导入且带 `fallbackLRC` 时平滑回退常规 LRC 合成链路。
+    func ingestAutoPayload(
+        _ payload: OnlineLyricsPayload,
+        into importService: ImportWorkflowService,
+        run: AutoFetchRun
+    ) async throws -> AutoIngestOutcome {
+        if payload.format == .lrc {
+            return try await ingestAutoLRCPayload(
+                originalLRC: payload.originalLRC,
+                translatedLRC: payload.translatedLRC,
+                into: importService,
+                run: run
+            )
+        }
+
+        let fallbackLRC = payload.fallbackLRC?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            ? payload.fallbackLRC : nil
+        do {
+            let preview = try await importService.ingest(
+                fileData: Data(payload.originalLRC.utf8),
+                filename: nil,
+                alignedTranslatedLRC: payload.translatedLRC,
+                alignedRomanizedLRC: payload.romanizedLRC
+            )
+            try run.check()
+            let formatMatches = (payload.format != .yrc || preview.sourceFormat == .yrc)
+                && (payload.format != .ttml || preview.sourceFormat == .ttml)
+            if preview.isImportable && formatMatches && preview.timedLineCount > 0 {
+                return .ready
+            }
+            if payload.format == .yrc, let fallbackLRC {
+                return try await ingestAutoFallbackLRC(
+                    fallbackLRC,
+                    translatedLRC: payload.fallbackTranslatedLRC,
+                    into: importService,
+                    run: run
+                )
+            }
+            if !preview.isImportable {
+                throw ImportWorkflowError.previewHasErrors
+            }
+            return .unsynced
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            if payload.format == .yrc, let fallbackLRC, Self.isRecoverableRichParseError(error) {
+                return try await ingestAutoFallbackLRC(
+                    fallbackLRC,
+                    translatedLRC: payload.fallbackTranslatedLRC,
+                    into: importService,
+                    run: run
+                )
+            }
+            throw error
+        }
+    }
+
+    private func ingestAutoFallbackLRC(
+        _ fallbackLRC: String,
+        translatedLRC: String?,
+        into importService: ImportWorkflowService,
+        run: AutoFetchRun
+    ) async throws -> AutoIngestOutcome {
+        guard OnlineLyricsPayload.containsTimedLine(in: fallbackLRC, format: .lrc) else {
+            return .unsynced
+        }
+        guard !LyricsTextQualityInspector.isSuspectedJapaneseRomajiLyrics(fallbackLRC, format: .lrc) else {
+            return .romaji
+        }
+        return try await ingestAutoLRCPayload(
+            originalLRC: fallbackLRC,
+            translatedLRC: translatedLRC,
+            into: importService,
+            run: run
+        )
+    }
+
+    private func ingestAutoLRCPayload(
+        originalLRC: String,
+        translatedLRC: String?,
+        into importService: ImportWorkflowService,
+        run: AutoFetchRun
+    ) async throws -> AutoIngestOutcome {
+        let synthesis = BilingualLRCSynthesizer.synthesizeWithStatus(
+            originalLRC: originalLRC,
+            translatedLRC: translatedLRC
+        )
+        let preview = try await importService.ingest(
+            fileData: Data(synthesis.text.utf8),
+            filename: nil
+        )
+        try run.check()
+        guard preview.timedLineCount > 0 else {
+            return .unsynced
+        }
+        if case .matched = synthesis.translationStatus, preview.pairedTimestampsAvailable {
+            _ = await importService.setBilingualMode(.pairedTimestamps)
+        }
+        return .ready
+    }
+
+    private static func isRecoverableRichParseError(_ error: any Error) -> Bool {
+        if error is LyricParseError { return true }
+        if let importError = error as? ImportWorkflowError {
+            switch importError {
+            case .parseFailure, .schemaRejected, .previewHasErrors:
+                return true
+            default:
+                return false
+            }
+        }
+        return false
     }
 }

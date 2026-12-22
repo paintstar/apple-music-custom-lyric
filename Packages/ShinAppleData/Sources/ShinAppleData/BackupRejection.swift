@@ -1,12 +1,12 @@
 import Foundation
 import ShinAppleKit
 
-/// 备份导入的拒绝原因。所有拒绝都发生在任何写入之前；
+/// 备份导出/导入的拒绝原因。所有导入拒绝都发生在任何写入之前；
 /// 拒绝时原库一个字节都不会被改动（提交是独立的最后一步）。
 public enum BackupRejection: Error, Equatable, Sendable {
     /// 字节不是严格 UTF-8（或 UTF-16/32 BOM）。
     case notUTF8(reason: String)
-    /// 字节数超限。
+    /// 字节数超限（导入与导出采用一致的 `BackupLimits.maxBytes` 上限）。
     case tooLarge(bytes: Int, limit: Int)
     /// 不是合法 JSON。
     case invalidJSON(String)
@@ -16,7 +16,7 @@ public enum BackupRejection: Error, Equatable, Sendable {
     case unsupportedSchemaVersion(found: Int)
     /// 嵌套深度超限（含未知键下的内容）。
     case tooDeep(path: String, depth: Int, limit: Int)
-    /// 数组条数超限。
+    /// 数组条数超限（含单行 `wordSpans` 上限与全库累计 `wordSpans` 总量上限）。
     case oversizedArray(path: String, count: Int, limit: Int)
     /// 设置值不是字符串（settings 表只存文本）。
     case settingsValueNotString(key: String)

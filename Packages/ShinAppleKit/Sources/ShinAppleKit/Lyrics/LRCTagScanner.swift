@@ -93,7 +93,7 @@ enum LRCTagScanner {
     }
 
     /// 十进制小数秒 → 毫秒（.5=500、.05=50、.005=5；超 3 位截断到毫秒精度）。
-    private static func fractionMilliseconds(_ digits: String?) -> (ms: Int64, truncated: Bool) {
+    static func fractionMilliseconds(_ digits: String?) -> (ms: Int64, truncated: Bool) {
         guard var fractionDigits = digits else { return (0, false) }
         var truncated = false
         if fractionDigits.count > 3 {

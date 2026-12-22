@@ -1,7 +1,8 @@
 import Accelerate
 import AppKit
+import ShinLyricsEngine
 
-/// 只柔化视口内的字形，保留 TextKit 原生排版、选区和文字交互。
+/// 只柔化视口内的字形并叠加活跃行逐字高亮，保留 TextKit 原生排版、选区和文字交互。
 @MainActor
 final class LyricsFocusLayoutManager: NSLayoutManager {
     private static let colorSpace = CGColorSpaceCreateDeviceRGB()
@@ -25,6 +26,52 @@ final class LyricsFocusLayoutManager: NSLayoutManager {
         let sharpness: Double
     }
 
+    /// 活跃行逐字高亮绘制配置；更新时由调用方只做局部 `setNeedsDisplay(dirtyRect)`，不在此触发整视图重绘。
+    struct KaraokeOverlay: Equatable {
+        let originalRange: NSRange
+        let wordProgresses: [LyricsWordProgress]
+        let playedColor: NSColor
+        let clozeHiddenRanges: [NSRange]
+        let reduceMotion: Bool
+        let visualPositionMs: Double?
+        let isBackground: Bool
+        /// 整句回落系数：`1` 为活跃行完全附着；离开活跃集合后由宿主按单调时钟递减至 `0`。
+        let releaseFactor: CGFloat
+
+        init(
+            originalRange: NSRange,
+            wordProgresses: [LyricsWordProgress],
+            playedColor: NSColor,
+            clozeHiddenRanges: [NSRange] = [],
+            reduceMotion: Bool = false,
+            visualPositionMs: Double? = nil,
+            isBackground: Bool = false,
+            releaseFactor: CGFloat = 1
+        ) {
+            self.originalRange = originalRange
+            self.wordProgresses = wordProgresses
+            self.playedColor = playedColor
+            self.clozeHiddenRanges = clozeHiddenRanges
+            self.reduceMotion = reduceMotion
+            self.visualPositionMs = visualPositionMs
+            self.isBackground = isBackground
+            self.releaseFactor = releaseFactor
+        }
+
+        func with(clozeHiddenRanges: [NSRange]? = nil, releaseFactor: CGFloat? = nil) -> KaraokeOverlay {
+            KaraokeOverlay(
+                originalRange: originalRange,
+                wordProgresses: wordProgresses,
+                playedColor: playedColor,
+                clozeHiddenRanges: clozeHiddenRanges ?? self.clozeHiddenRanges,
+                reduceMotion: reduceMotion,
+                visualPositionMs: visualPositionMs,
+                isBackground: isBackground,
+                releaseFactor: releaseFactor ?? self.releaseFactor
+            )
+        }
+    }
+
     /// nil 表示全部清晰。其余情况只列出当前、悬停和仍在过渡的行。
     var focusedRanges: [FocusedRange]? {
         didSet {
@@ -32,18 +79,67 @@ final class LyricsFocusLayoutManager: NSLayoutManager {
         }
     }
 
+    /// 活跃行逐字扫词叠加层（默认空数组）；无论是否开启非当前行模糊均可独立生效。
+    var karaokeOverlays: [KaraokeOverlay] = []
+
+    /// 标记正在绘制已唱色叠加层（前沿带或回落淡出），防止重复绘制生词下划线。
+    var isDrawingKaraokeHighlightPass = false
+
+    var hasActiveTextSelection: Bool {
+        firstTextView?.selectedRanges.contains(where: { $0.rangeValue.length > 0 }) == true
+    }
+
     override func drawGlyphs(forGlyphRange glyphs: NSRange, at origin: NSPoint) {
         if Thread.isMainThread {
-            // TextKit 允许后台绘制；焦点需要访问主线程上的 NSTextView 状态。
+            // TextKit 允许后台绘制；焦点与逐字高亮需要访问主线程上的 NSTextView 状态。
             nonisolated(unsafe) let layout = self
-            if MainActor.assumeIsolated({ layout.drawFocusedGlyphs(glyphs, at: origin) }) { return }
+            if MainActor.assumeIsolated({ layout.drawManagedGlyphs(glyphs, at: origin) }) { return }
         }
         super.drawGlyphs(forGlyphRange: glyphs, at: origin)
     }
 
+    override func drawUnderline(
+        forGlyphRange glyphRange: NSRange,
+        underlineType underlineVal: NSUnderlineStyle,
+        baselineOffset: CGFloat,
+        lineFragmentRect lineRect: NSRect,
+        lineFragmentGlyphRange lineGlyphRange: NSRange,
+        containerOrigin: NSPoint
+    ) {
+        if Thread.isMainThread {
+            nonisolated(unsafe) let layout = self
+            if MainActor.assumeIsolated({ layout.isDrawingKaraokeHighlightPass }) { return }
+        }
+        super.drawUnderline(
+            forGlyphRange: glyphRange,
+            underlineType: underlineVal,
+            baselineOffset: baselineOffset,
+            lineFragmentRect: lineRect,
+            lineFragmentGlyphRange: lineGlyphRange,
+            containerOrigin: containerOrigin
+        )
+    }
+
+    func drawBaseGlyphs(forGlyphRange glyphs: NSRange, at origin: NSPoint) {
+        super.drawGlyphs(forGlyphRange: glyphs, at: origin)
+    }
+
+    private func drawManagedGlyphs(_ glyphs: NSRange, at origin: NSPoint) -> Bool {
+        if blurRadius > 0, focusedRanges != nil, drawFocusedGlyphs(glyphs, at: origin) {
+            return true
+        }
+        guard !karaokeOverlays.isEmpty,
+              !hasActiveTextSelection,
+              let context = NSGraphicsContext.current?.cgContext else {
+            return false
+        }
+        drawGlyphsWithKaraoke(glyphs, at: origin, context: context)
+        return true
+    }
+
     private func drawFocusedGlyphs(_ glyphs: NSRange, at origin: NSPoint) -> Bool {
         guard blurRadius > 0, let focusedRanges, let textView = firstTextView,
-              !textView.selectedRanges.contains(where: { $0.rangeValue.length > 0 }),
+              !hasActiveTextSelection,
               let container = textView.textContainer, let context = NSGraphicsContext.current?.cgContext else {
             return false
         }
@@ -72,18 +168,20 @@ final class LyricsFocusLayoutManager: NSLayoutManager {
         }
         for focus in focusedGlyphs {
             if focus.sharpness < 1 {
-                let rowClip = glyphClip([focus.range], at: origin, visible: visibleClip)
+                let wavePad: CGFloat = karaokeOverlays.isEmpty ? 0 : 16
+                let rowClip = glyphClip([focus.range], at: origin, visible: visibleClip, extraPad: wavePad)
                 if rowClip.isEmpty || drawSoftenedGlyphs(
-                    [focus.range], at: origin, clip: rowClip, sharpness: focus.sharpness, context: context
+                    [focus.range], at: origin, clip: rowClip, sharpness: focus.sharpness,
+                    context: context, extraPad: wavePad
                 ) { continue }
             }
             let sharp = NSIntersectionRange(focus.range, glyphs)
-            if sharp.length > 0 { super.drawGlyphs(forGlyphRange: sharp, at: origin) }
+            if sharp.length > 0 { drawGlyphsWithKaraoke(sharp, at: origin, context: context) }
         }
         return true
     }
 
-    private func glyphClip(_ ranges: [NSRange], at origin: NSPoint, visible: CGRect) -> CGRect {
+    private func glyphClip(_ ranges: [NSRange], at origin: NSPoint, visible: CGRect, extraPad: CGFloat = 0) -> CGRect {
         // 为实际字形和柔化边缘分配位图，短句和未填满视口时省掉留白。
         var bounds = CGRect.null
         for range in ranges {
@@ -91,7 +189,7 @@ final class LyricsFocusLayoutManager: NSLayoutManager {
                 bounds = bounds.union(used)
             }
         }
-        let pad = ceil(blurRadius)
+        let pad = ceil(blurRadius) + extraPad
         return bounds.offsetBy(dx: origin.x, dy: origin.y)
             .insetBy(dx: -pad, dy: -pad).intersection(visible)
     }
@@ -110,10 +208,11 @@ final class LyricsFocusLayoutManager: NSLayoutManager {
     }
 
     private func drawSoftenedGlyphs(
-        _ ranges: [NSRange], at origin: NSPoint, clip: CGRect, sharpness: Double, context: CGContext
+        _ ranges: [NSRange], at origin: NSPoint, clip: CGRect, sharpness: Double,
+        context: CGContext, extraPad: CGFloat = 0
     ) -> Bool {
         // 裁切边缘对齐到设备像素，过渡中的位图与最终原生字形使用相同的像素相位。
-        let pad = ceil(blurRadius)
+        let pad = ceil(blurRadius) + extraPad
         let deviceRect = context.convertToDeviceSpace(clip.insetBy(dx: -pad, dy: -pad)).integral
         guard !deviceRect.isEmpty, !deviceRect.isInfinite,
               let bitmap = makeBitmap(in: deviceRect), let softened = makeBitmap(in: deviceRect),
@@ -126,7 +225,7 @@ final class LyricsFocusLayoutManager: NSLayoutManager {
         bitmap.scaleBy(x: scale, y: -scale)
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = NSGraphicsContext(cgContext: bitmap, flipped: true)
-        for range in ranges { super.drawGlyphs(forGlyphRange: range, at: origin) }
+        for range in ranges { drawGlyphsWithKaraoke(range, at: origin, context: bitmap) }
         NSGraphicsContext.restoreGraphicsState()
 
         var source = vImage_Buffer(data: sourceData, height: vImagePixelCount(bitmap.height),

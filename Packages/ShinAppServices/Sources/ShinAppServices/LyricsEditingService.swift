@@ -135,6 +135,8 @@ public actor LyricsEditingService {
             }
             guard document.lines[index].text != text else { return }
             document.lines[index].text = text
+            // 原文变化：旧 UTF-16 逐字时间片锚点失效，强制清零（保留行级 startMs/endMs，撤销自动恢复）。
+            document.lines[index].wordSpans = nil
             // 原文变化：该行已有译文、注音与学习笔记全部标待复核。
             let translationKeys = Array(document.lines[index].translations.keys)
             for key in translationKeys {
@@ -190,7 +192,7 @@ public actor LyricsEditingService {
             guard let index = Self.lineIndex(of: lineId, in: document) else {
                 throw LyricsEditingError.lineNotFound(lineId: lineId)
             }
-            document.lines[index].startMs = parsedMs
+            Self.applyStartMs(parsedMs, to: &document.lines[index])
         }
     }
 
@@ -218,7 +220,7 @@ public actor LyricsEditingService {
         }
     }
 
-    /// 删除一行。译文挂在行上，随行一起删除。
+    /// 删除一行。译文挂在行上，随行一起删除；剩余行指向该行的背景和声弱引用 `parentLineId` 同步置空（撤销自动恢复）。
     @discardableResult
     public func deleteLine(lineId: UUID) async throws -> LyricsEditingSnapshot {
         try await mutate(coalesceKey: nil) { document in
@@ -226,6 +228,9 @@ public actor LyricsEditingService {
                 throw LyricsEditingError.lineNotFound(lineId: lineId)
             }
             document.lines.remove(at: index)
+            for idx in document.lines.indices where document.lines[idx].parentLineId == lineId {
+                document.lines[idx].parentLineId = nil
+            }
         }
     }
 

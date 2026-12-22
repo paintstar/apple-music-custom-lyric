@@ -4,8 +4,14 @@ import QuartzCore
 // 歌词的显示帧、有限运动与等待提示；文本坐标/浏览交互保留在 LyricsScrollView。
 @MainActor
 extension LyricsScrollView {
-    func scroll(to lineId: UUID, animated: Bool, previousLineId: UUID?, transfersFocus: Bool) {
-        guard let destination = offset(for: lineId) else { return }
+    func scroll(
+        to lineId: UUID,
+        animated: Bool,
+        previousLineId: UUID?,
+        transfersFocus: Bool,
+        prefersWaitingSlot: Bool = true
+    ) {
+        guard let destination = offset(for: lineId, prefersWaitingSlot: prefersWaitingSlot) else { return }
         let current = contentView.bounds.minY
         let distance = abs(destination - current)
         guard animated, window != nil else {
@@ -49,7 +55,7 @@ extension LyricsScrollView {
 
     func ensureDisplayLink() {
         guard frameLink == nil, window?.isVisible == true, window?.occlusionState.contains(.visible) == true,
-              isScrollAnimating || textLayout.hasActiveEmphasis || waitingNeedsFrames else { return }
+              isScrollAnimating || textLayout.hasActiveEmphasis || waitingNeedsFrames || karaokeNeedsFrames else { return }
         let link = displayLink(target: displayLinkTarget, selector: #selector(LyricsDisplayLinkTarget.tick(_:)))
         lastFrameTime = CACurrentMediaTime()
         link.add(to: .main, forMode: .common)
@@ -93,15 +99,16 @@ extension LyricsScrollView {
         }
         textLayout.advanceEmphasis(by: delta, focusStep: focusStep)
         updateWaitingIndicator()
-        if !isScrollAnimating, !textLayout.hasActiveEmphasis, !waitingNeedsFrames { stopDisplayLink() }
+        updateKaraokeHighlights()
+        if !isScrollAnimating, !textLayout.hasActiveEmphasis, !waitingNeedsFrames, !karaokeNeedsFrames { stopDisplayLink() }
     }
 
-    /// 用户阅读只取消自动位移；文字提亮与等待提示仍可更新，绝不抢回阅读位置。
+    /// 用户阅读只取消自动位移；文字提亮、等待提示与逐字扫词仍可更新，绝不抢回阅读位置。
     func cancelAnimation() {
         scrollMotion = nil
         jump = nil
         canvas.alphaValue = 1
-        if !textLayout.hasActiveEmphasis, !waitingNeedsFrames { stopDisplayLink() }
+        if !textLayout.hasActiveEmphasis, !waitingNeedsFrames, !karaokeNeedsFrames { stopDisplayLink() }
     }
 
     func stopDisplayLink() {
@@ -113,6 +120,8 @@ extension LyricsScrollView {
     func stopAllFrames() {
         cancelAnimation()
         textLayout.finishEmphasis()
+        karaokeNeedsFrames = false
+        karaokeCursorGuard.reset()
         stopDisplayLink()
     }
 
@@ -122,13 +131,11 @@ extension LyricsScrollView {
             waitingNeedsFrames = false
             return
         }
-        let rowFrame: NSRect?
-        if let id = interval.anchorLineId, let index = textLayout.rowIndices[id] {
-            rowFrame = textLayout.rows[index].frame
-        } else {
-            rowFrame = textLayout.preludeFrame
+        guard let rowFrame = textLayout.waitingSlotFrame(for: interval) else {
+            waitingIndicator.isHidden = true
+            waitingNeedsFrames = false
+            return
         }
-        guard let rowFrame else { waitingIndicator.isHidden = true; waitingNeedsFrames = false; return }
         // 独立绘制在已有文字槽，既不改变 document height，也不拦截文本选择事件。
         waitingIndicator.frame = NSRect(
             x: rowFrame.minX, y: rowFrame.minY + textTopInset,

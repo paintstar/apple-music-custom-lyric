@@ -106,7 +106,8 @@ enum Fixtures {
         title: String? = "测试曲目甲",
         artist: String? = "测试歌手乙",
         album: String? = "测试专辑丙",
-        duration: Double? = 123.871002197266
+        duration: Double? = 123.871002197266,
+        positionSampledAtMonotonicMs: Int64? = nil
     ) -> MusicSnapshotOutcome {
         .snapshot(
             MusicScriptRawSnapshot(
@@ -116,7 +117,8 @@ enum Fixtures {
                 title: title,
                 artist: artist,
                 album: album,
-                durationSeconds: duration
+                durationSeconds: duration,
+                positionSampledAtMonotonicMs: positionSampledAtMonotonicMs
             )
         )
     }

@@ -14,6 +14,9 @@ enum FloatingLyricsSettings {
     static let defaultCharacterSpacing = 0.0
     static let characterSpacingRange: ClosedRange<Double> = 0...8
     static let characterSpacingStep = 0.5
+    /// 逐字高亮总开关偏好键（仅存于本机 UserDefaults，不写入本地库与备份）。
+    static let karaokeHighlightEnabledKey = "lyrics.karaokeHighlightEnabled"
+    static let defaultKaraokeHighlightEnabled = true
 
     static func normalizedFontSize(_ value: Double) -> Double {
         value.isFinite ? min(max(value, fontSizeRange.lowerBound), fontSizeRange.upperBound) : defaultFontSize
@@ -64,6 +67,8 @@ struct FloatingLyricsSettingsPopover: View {
     private var characterSpacing = FloatingLyricsSettings.defaultCharacterSpacing
     @AppStorage(LyricsPanelView.pronunciationsSettingKey)
     private var showsPronunciations = true
+    @AppStorage(FloatingLyricsSettings.karaokeHighlightEnabledKey)
+    private var karaokeHighlightEnabled = FloatingLyricsSettings.defaultKaraokeHighlightEnabled
 
     private var characterSpacingBinding: Binding<Double> {
         Binding(get: { FloatingLyricsSettings.normalizedCharacterSpacing(characterSpacing) },
@@ -161,6 +166,10 @@ struct FloatingLyricsSettingsPopover: View {
                 .accessibilityIdentifier("floating-lyrics-show-pronunciations")
             Text("开启后，在悬浮歌词原文与译文之间显示注音。")
                 .font(.caption).foregroundStyle(.secondary)
+            Toggle("逐字高亮", isOn: $karaokeHighlightEnabled)
+                .accessibilityIdentifier("floating-lyrics-karaoke-highlight")
+            Text("同时作用于主歌词面板与悬浮歌词；含逐字时间轴时随播放平滑高亮当前字词，关闭后整行常亮显示。")
+                .font(.caption).foregroundStyle(.secondary)
         }
     }
 }
@@ -176,7 +185,7 @@ private struct FloatingLyricsActionsSection: View {
     var body: some View {
         let hasSheet = FloatingLyricsActions.hasPresentedSheet(model)
         VStack(alignment: .leading, spacing: 10) {
-            Button("在线获取当前歌词", action: onFetch)
+            Button("在线获取歌词…", action: onFetch)
                 .disabled(!model.canBeginOnlineFetch || hasSheet)
                 .accessibilityIdentifier("floating-lyrics-fetch")
             Button("手动导入歌词…", action: onImport)

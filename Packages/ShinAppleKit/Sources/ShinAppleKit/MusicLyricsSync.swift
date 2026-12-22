@@ -50,6 +50,17 @@ public enum MusicTrackCloudStatus: String, Codable, Sendable, Equatable {
             return "未知来源"
         }
     }
+    /// 曲目是否可能自带 Apple Music 官方曲库歌词（公开脚本无法检测官方歌词是否存在）。
+    /// 仅纯本地或用户自传音频（`uploaded` / `notUploaded` / `ineligible`）确定无官方曲库歌词，
+    /// `subscription` / `matched` / `purchased` / `unknown` 在写入前均须显式确认。
+    public var mayHaveAppleOfficialLyrics: Bool {
+        switch self {
+        case .uploaded, .notUploaded, .ineligible:
+            return false
+        case .subscription, .matched, .purchased, .unknown:
+            return true
+        }
+    }
 }
 
 /// 向「音乐」资料库写入自定义歌词并完成回读校验后的结构化结果。
@@ -61,6 +72,8 @@ public struct MusicLyricsWriteOutcome: Sendable, Equatable {
         case alreadyUpToDate(cloudStatus: MusicTrackCloudStatus)
         /// 曲目已存在不同歌词且未勾选覆盖，附带预览供用户确认。
         case skippedExistingLyrics(existingPreview: String, cloudStatus: MusicTrackCloudStatus)
+        /// 曲目属于 Apple Music 曲库或未知云状态且未显式确认覆盖：可能自带 Apple 官方歌词，已跳过写入等待确认。
+        case skippedPotentialAppleLyrics(cloudStatus: MusicTrackCloudStatus)
         /// 未在「音乐」资料库中找到对应 persistent ID 的曲目。
         case trackNotInLibrary
         /// 「音乐」拒绝写入或写后回读未保留预期内容。

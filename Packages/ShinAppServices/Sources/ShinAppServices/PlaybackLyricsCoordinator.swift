@@ -333,35 +333,109 @@ public final class PlaybackLyricsCoordinator: @unchecked Sendable {
         }
     }
 
+    /// 按传入插值播放位置只读查询应展示的行与等待区间（供悬浮歌词窗等展示层复用）。
+    /// 直接复用锁内已装载的 `load.index`（零新建索引、零读库），不改变协调器通知状态；
+    /// 无已装载索引时返回 `.empty`。
+    public func display(
+        atPlaybackMs playbackMs: Int64?,
+        durationMs: Int64?
+    ) -> PlaybackLyricsDisplay {
+        state.withLock { s in
+            guard let load = s.load else { return .empty }
+            return Self.makeDisplay(
+                index: load.index,
+                userDelayMs: s.userDelayMs,
+                playbackMs: playbackMs,
+                durationMs: durationMs
+            )
+        }
+    }
+
+    /// 按传入播放位置只读查询主歌词面板的前瞻呈现状态（直接复用已装载索引，零新建索引/零读库）。
+    /// 不改变协调器通知状态；无已装载索引时返回 nil。
+    public func scrollPresentation(
+        atPlaybackMs playbackMs: Int64?,
+        durationMs: Int64?,
+        scrollLookaheadMs: Int64 = LyricsTimelineIndex.defaultScrollLookaheadMs,
+        advanceShortGapToNext: Bool = true
+    ) -> LyricsScrollPresentation? {
+        state.withLock { s in
+            s.load?.index.scrollPresentation(
+                playbackMs: playbackMs,
+                durationMs: durationMs,
+                scrollLookaheadMs: scrollLookaheadMs,
+                advanceShortGapToNext: advanceShortGapToNext
+            )
+        }
+    }
+
+    /// 按传入播放位置只读查询指定行的逐字进度（直接复用已装载索引，零新建索引/零读库）。
+    /// 无已装载索引、行不存在、无逐字时间片、`playbackMs` 为 nil 或负数时返回 nil。
+    public func wordProgresses(
+        forLineId id: UUID,
+        atPlaybackMs playbackMs: Int64?
+    ) -> [LyricsWordProgress]? {
+        state.withLock { s in
+            s.load?.index.wordProgresses(forLineId: id, playbackMs: playbackMs)
+        }
+    }
+
+    /// 当前已装载歌词是否包含任意逐字时间片；无已装载索引返回 false。
+    public func hasAnyWordSpans() -> Bool {
+        state.withLock { $0.load?.index.hasAnyWordSpans ?? false }
+    }
+
+    /// 指定行是否包含逐字时间片；无已装载索引或行不存在返回 false。
+    public func hasWordSpans(forLineId id: UUID) -> Bool {
+        state.withLock { $0.load?.index.hasWordSpans(forLineId: id) ?? false }
+    }
+
     // MARK: - 内部（recompute 为静态纯函数：要求调用方持有锁）
 
     /// 整查索引并与上次通知比较；只有显示状态变化才标记 changed（组变化去抖）。
     private static func recompute(_ s: inout State) -> MutationOutcome {
-        let content: PlaybackLyricsDisplay.Content
-        let waitingInterval = s.load?.index.waitingInterval(
-            playbackMs: s.lastSnapshot?.positionMs, durationMs: s.lastSnapshot?.durationMs
-        )
+        let display: PlaybackLyricsDisplay
         if let load = s.load {
-            switch load.index.query(
+            display = makeDisplay(
+                index: load.index,
+                userDelayMs: s.userDelayMs,
                 playbackMs: s.lastSnapshot?.positionMs,
                 durationMs: s.lastSnapshot?.durationMs
-            ) {
-            case .noCurrentLine:
-                content = .noCurrentLine
-            case let .cleared(boundary):
-                content = .cleared(startMs: boundary.startMs)
-            case let .current(lines):
-                content = .current(lineIds: lines.map(\.id))
-            }
+            )
         } else {
-            content = .idle
+            display = PlaybackLyricsDisplay(
+                content: .idle, userDelayMs: s.userDelayMs, waitingInterval: nil
+            )
         }
-        let display = PlaybackLyricsDisplay(
-            content: content, userDelayMs: s.userDelayMs, waitingInterval: waitingInterval
-        )
         guard display != s.lastNotified else { return .unchanged }
         s.lastNotified = display
         return MutationOutcome(display: display, changed: true)
+    }
+
+    private static func makeDisplay(
+        index: LyricsTimelineIndex,
+        userDelayMs: Int64,
+        playbackMs: Int64?,
+        durationMs: Int64?
+    ) -> PlaybackLyricsDisplay {
+        let waitingInterval = index.waitingInterval(
+            playbackMs: playbackMs,
+            durationMs: durationMs
+        )
+        let content: PlaybackLyricsDisplay.Content
+        switch index.query(playbackMs: playbackMs, durationMs: durationMs) {
+        case .noCurrentLine:
+            content = .noCurrentLine
+        case let .cleared(boundary):
+            content = .cleared(startMs: boundary.startMs)
+        case let .current(lines):
+            content = .current(lineIds: lines.map(\.id))
+        }
+        return PlaybackLyricsDisplay(
+            content: content,
+            userDelayMs: userDelayMs,
+            waitingInterval: waitingInterval
+        )
     }
 
     private func notify(_ outcome: MutationOutcome) {

@@ -77,8 +77,11 @@ struct LyricsMatchRankerTests {
         "星河纸船(伴奏)", "星河纸船（伴奏）", "星河纸船【伴奏】", "星河纸船[伴奏]",
         "星河纸船 （ 伴奏 ）", "星河纸船 伴奏", "星河纸船 - 伴奏", "星河纸船—伴奏",
         "伴奏 - 星河纸船", "星河纸船伴奏版", "星河纸船 - 伴奏 版",
-        "星河纸船 (Instrument)", "星河纸船 - INSTRUMENTAL", "星河纸船【Ｉｎｓｔｒｕｍｅｎｔａｌ】",
-        "星河纸船（Instrumental版）", "星河纸船 Instrument版", "星河纸船 (Instrumental 版)"
+        "星河纸船 (和声伴奏)", "星河纸船（和聲伴奏）", "星河纸船（纯伴奏）",
+        "星河纸船 - 消音伴奏", "星河纸船【钢琴伴奏】", "星河纸船 (KTV伴奏)",
+        "星河纸船 (卡拉OK 伴奏)", "星河纸船 (Instrument)", "星河纸船 - INSTRUMENTAL",
+        "星河纸船【Ｉｎｓｔｒｕｍｅｎｔａｌ】", "星河纸船（Instrumental版）",
+        "星河纸船 Instrument版", "星河纸船 (Instrumental 版)"
     ])
     func instrumentalVersionsAreExcluded(title: String) {
         let ranked = LyricsMatchRanker.rank(

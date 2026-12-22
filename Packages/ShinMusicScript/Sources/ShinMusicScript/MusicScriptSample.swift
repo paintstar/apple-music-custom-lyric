@@ -8,6 +8,24 @@ struct MusicScriptSample: Sendable {
     let sampledAtMs: Int64
     let requestDurationMs: Int64
 
+    /// 生产环境使用默认单调时钟时，若原始快照携带读取 `playerPosition` 的单调中点时刻且不晚于采样结束时刻，
+    /// 优先采用该精确中点时刻以消除后续字段 Apple Events 带来的系统相位滞后；
+    /// 注入自定义 `sampleTime` 时保持原有结束时刻行为不变。
+    static func resolvedSampledAtMs(
+        outcome: MusicSnapshotOutcome,
+        afterSampleMs: Int64,
+        usesCustomSampleTime: Bool
+    ) -> Int64 {
+        guard !usesCustomSampleTime,
+              case .snapshot(let raw) = outcome,
+              let positionSampledAtMs = raw.positionSampledAtMonotonicMs,
+              positionSampledAtMs > 0,
+              positionSampledAtMs <= afterSampleMs else {
+            return afterSampleMs
+        }
+        return positionSampledAtMs
+    }
+
     func snapshot(after previous: PlaybackSnapshot) -> PlaybackSnapshot? {
         var snapshot = PlaybackSnapshot(
             trackEpoch: previous.trackEpoch, seq: previous.seq + 1,

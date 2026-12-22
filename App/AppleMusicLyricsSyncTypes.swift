@@ -26,14 +26,22 @@ struct AppleMusicSyncFeedback: Identifiable, Equatable, Sendable {
     }
 }
 
-/// 当「音乐」中目标曲目已存在自定义歌词时，向用户发起覆盖确认的请求快照。
+/// 当「音乐」中目标曲目已有自定义歌词，或属于可能自带 Apple 官方歌词的曲库曲目时，
+/// 向用户发起覆盖或写入确认的请求快照。
 struct AppleMusicOverwriteRequest: Identifiable, Equatable, Sendable {
+    enum ConflictKind: Equatable, Sendable {
+        case existingCustomLyrics
+        case potentialAppleOfficialLyrics(cloudStatus: MusicTrackCloudStatus)
+        case mixed
+    }
+
     let id: UUID
     let documentId: UUID
     let preferredTrackKey: String?
     let format: AppleMusicLyricsFormat
+    let conflictKind: ConflictKind
     let trackLabel: String
-    let existingPreview: String
+    let existingPreview: String?
     let conflictCount: Int
     let generation: Int
     let expectedRevision: Int?
@@ -48,8 +56,9 @@ struct AppleMusicOverwriteRequest: Identifiable, Equatable, Sendable {
         documentId: UUID,
         preferredTrackKey: String?,
         format: AppleMusicLyricsFormat,
+        conflictKind: ConflictKind,
         trackLabel: String,
-        existingPreview: String,
+        existingPreview: String?,
         conflictCount: Int,
         generation: Int,
         expectedRevision: Int?,
@@ -63,6 +72,7 @@ struct AppleMusicOverwriteRequest: Identifiable, Equatable, Sendable {
         self.documentId = documentId
         self.preferredTrackKey = preferredTrackKey
         self.format = format
+        self.conflictKind = conflictKind
         self.trackLabel = trackLabel
         self.existingPreview = existingPreview
         self.conflictCount = conflictCount

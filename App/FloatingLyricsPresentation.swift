@@ -12,6 +12,10 @@ enum FloatingLyricsPresentation: Equatable {
         let pronunciationNeedsReview: Bool
         let translation: String?
         let translationNeedsReview: Bool
+        let wordProgresses: [LyricsWordProgress]?
+        let visualPositionMs: Double?
+        let hasWordSpans: Bool
+        let isBackground: Bool
 
         init(
             id: UUID,
@@ -19,7 +23,11 @@ enum FloatingLyricsPresentation: Equatable {
             pronunciation: String? = nil,
             pronunciationNeedsReview: Bool = false,
             translation: String? = nil,
-            translationNeedsReview: Bool = false
+            translationNeedsReview: Bool = false,
+            wordProgresses: [LyricsWordProgress]? = nil,
+            visualPositionMs: Double? = nil,
+            hasWordSpans: Bool = false,
+            isBackground: Bool = false
         ) {
             self.id = id
             self.text = text
@@ -27,18 +35,73 @@ enum FloatingLyricsPresentation: Equatable {
             self.pronunciationNeedsReview = pronunciationNeedsReview
             self.translation = translation
             self.translationNeedsReview = translationNeedsReview
+            self.wordProgresses = wordProgresses
+            self.visualPositionMs = visualPositionMs
+            self.hasWordSpans = hasWordSpans
+            self.isBackground = isBackground
         }
+    }
+
+    struct ContentLineKey: Equatable {
+        let id: UUID
+        let text: String
+        let pronunciation: String?
+        let pronunciationNeedsReview: Bool
+        let translation: String?
+        let translationNeedsReview: Bool
+        let hasWordSpans: Bool
+        let isBackground: Bool
+    }
+
+    /// 忽略 `wordProgresses` 与 `visualPositionMs` 的内容标识，避免 60/120Hz 逐字刷新反复触发外层 ScrollView 回顶。
+    enum ContentKey: Equatable {
+        case current([ContentLineKey])
+        case waiting(LyricsWaitingInterval)
+        case message(String)
     }
 
     case current(lines: [Line])
     case waiting(interval: LyricsWaitingInterval)
     case message(String)
 
+    var contentKey: ContentKey {
+        switch self {
+        case let .current(lines):
+            return .current(lines.map {
+                ContentLineKey(
+                    id: $0.id,
+                    text: $0.text,
+                    pronunciation: $0.pronunciation,
+                    pronunciationNeedsReview: $0.pronunciationNeedsReview,
+                    translation: $0.translation,
+                    translationNeedsReview: $0.translationNeedsReview,
+                    hasWordSpans: $0.hasWordSpans,
+                    isBackground: $0.isBackground
+                )
+            })
+        case let .waiting(interval):
+            return .waiting(interval)
+        case let .message(text):
+            return .message(text)
+        }
+    }
+
+    private struct ReadyOptions {
+        let showsTranslations: Bool
+        let showsPronunciations: Bool
+        let playbackPositionMs: Int64?
+        let wordProgressesByLine: [UUID: [LyricsWordProgress]]
+        let visualPositionMs: Double?
+    }
+
     @MainActor
     static func resolve(
         snapshot: PlaybackSnapshot, panel: LyricsPanelModel?,
         display: PlaybackLyricsDisplay, showsTranslations: Bool,
-        showsPronunciations: Bool = true
+        showsPronunciations: Bool = true,
+        playbackPositionMs: Int64? = nil,
+        wordProgressesByLine: [UUID: [LyricsWordProgress]] = [:],
+        visualPositionMs: Double? = nil
     ) -> FloatingLyricsPresentation {
         if let environment = environmentMessage(snapshot) { return .message(environment) }
         guard let panel else { return .message("歌词服务初始化中……") }
@@ -48,9 +111,14 @@ enum FloatingLyricsPresentation: Equatable {
                   panel.displayedTrackEpoch == snapshot.trackEpoch else {
                 return .message("正在载入当前歌词……")
             }
-            return resolveReady(document: document, snapshot: snapshot, display: display,
-                                showsTranslations: showsTranslations,
-                                showsPronunciations: showsPronunciations)
+            let options = ReadyOptions(
+                showsTranslations: showsTranslations,
+                showsPronunciations: showsPronunciations,
+                playbackPositionMs: playbackPositionMs,
+                wordProgressesByLine: wordProgressesByLine,
+                visualPositionMs: visualPositionMs
+            )
+            return resolveReady(document: document, snapshot: snapshot, display: display, options: options)
         case .loading, .transitioning:
             return .message("正在载入当前歌词……")
         case .noTrack:
@@ -77,9 +145,9 @@ enum FloatingLyricsPresentation: Equatable {
 
     private static func resolveReady(
         document: LyricDocument, snapshot: PlaybackSnapshot, display: PlaybackLyricsDisplay,
-        showsTranslations: Bool, showsPronunciations: Bool
+        options: ReadyOptions
     ) -> FloatingLyricsPresentation {
-        guard let position = snapshot.positionMs, position >= 0 else {
+        guard let position = options.playbackPositionMs ?? snapshot.positionMs, position >= 0 else {
             return .message("暂时无法读取播放位置")
         }
         switch display.content {
@@ -91,19 +159,25 @@ enum FloatingLyricsPresentation: Equatable {
                       line.startMs != nil, !line.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                     return .message("暂无当前歌词")
                 }
-                let pronunciation = showsPronunciations ? line.pronunciation : nil
+                let pronunciation = options.showsPronunciations ? line.pronunciation : nil
                 let pronunciationText = pronunciation?.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
                     ? pronunciation?.text : nil
-                let translation = showsTranslations ? line.translations[LyricsSyncConstants.translationLanguage] : nil
+                let translation = options.showsTranslations ? line.translations[LyricsSyncConstants.translationLanguage] : nil
                 let translationText = translation?.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
                     ? translation?.text : nil
+                let hasWordSpans = line.wordSpans?.isEmpty == false
+                let progresses = hasWordSpans ? options.wordProgressesByLine[id] : nil
                 lines.append(Line(
                     id: id,
                     text: line.text,
                     pronunciation: pronunciationText,
                     pronunciationNeedsReview: pronunciationText != nil && pronunciation?.needsReview == true,
                     translation: translationText,
-                    translationNeedsReview: translationText != nil && translation?.needsReview == true
+                    translationNeedsReview: translationText != nil && translation?.needsReview == true,
+                    wordProgresses: progresses,
+                    visualPositionMs: progresses != nil ? options.visualPositionMs : nil,
+                    hasWordSpans: hasWordSpans,
+                    isBackground: line.isBackground == true
                 ))
             }
             return .current(lines: lines)
@@ -123,5 +197,138 @@ enum FloatingLyricsPresentation: Equatable {
         case .idle:
             return .message("正在载入当前歌词……")
         }
+    }
+}
+
+/// 主面板与桌面悬浮歌词共享的展示层平滑时钟宿主（底层接入 `ShinAppServices.KaraokeSmoothClock`）：
+/// - 连续播放中以小偏差 ±6%、中等偏差至多 ±25% 的锁相速度追平 400ms 采样相位抖动，输出单调连续的 `Double` 视觉位置；
+/// - 播放中遇短暂 `estimate.isStale` 且曲目/文档/偏移上下文未变时，冻结在最后有效视觉位置不闪白/闪暗；
+/// - 暂停、切歌、换文档、调偏移或无有效样本时立即复位/归正。
+@MainActor
+final class FloatingKaraokeCursorGuard {
+    /// 悬浮窗切句前瞻窗口（毫秒）：大于 400ms 采样周期，确保扫词静止停帧后不错过即将切入的下一句。
+    static let nextLineLookaheadMs: Int64 = 500
+
+    private var smoothClock = KaraokeSmoothClock()
+    private var lastContext: KaraokeSmoothClock.Context?
+    private(set) var lastValidVisualPositionMs: Double?
+    private var wasFrozenByStale = false
+
+    func reset() {
+        smoothClock.reset()
+        lastContext = nil
+        lastValidVisualPositionMs = nil
+        wasFrozenByStale = false
+    }
+
+    func step(
+        estimate: PlaybackEstimate,
+        nowMonotonicMs: Int64,
+        context: KaraokeSmoothClock.Context,
+        allowStaleFreeze: Bool = true
+    ) -> Double? {
+        if allowStaleFreeze, estimate.isStale, matchesTrackIdentity(context), let frozen = lastValidVisualPositionMs {
+            if !wasFrozenByStale {
+                _ = smoothClock.step(
+                    estimate: PlaybackEstimate(
+                        positionMs: Int64(frozen.rounded()),
+                        isExtrapolated: false,
+                        isStale: true
+                    ),
+                    nowMonotonicMs: nowMonotonicMs,
+                    context: context
+                )
+                wasFrozenByStale = true
+            }
+            return frozen
+        }
+
+        wasFrozenByStale = false
+        let next = smoothClock.step(estimate: estimate, nowMonotonicMs: nowMonotonicMs, context: context)
+        if let next {
+            lastContext = context
+            lastValidVisualPositionMs = next
+        } else {
+            lastContext = nil
+            lastValidVisualPositionMs = nil
+        }
+        return next
+    }
+
+    /// 无副作用预览视觉位置（供 `shouldAnimate` 帧驱动判定）：
+    /// 仅在曲目/文档/偏移身份一致且与当前估计偏差 `<= KaraokeSmoothClock.snapThresholdMs` 时沿用平滑位置，
+    /// 切歌、换文档、调偏移或大跳变（seek / AB 回跳）立即回退 `Double(estimateMs)`，避免误判停帧。
+    func previewVisualPositionMs(
+        forEstimateMs estimateMs: Int64,
+        context: KaraokeSmoothClock.Context
+    ) -> Double {
+        let candidate = Double(estimateMs)
+        guard let lastValid = lastValidVisualPositionMs,
+              matchesTrackIdentity(context),
+              abs(candidate - lastValid) <= KaraokeSmoothClock.snapThresholdMs else {
+            return candidate
+        }
+        return lastValid
+    }
+
+    private func matchesTrackIdentity(_ context: KaraokeSmoothClock.Context) -> Bool {
+        guard let lastContext else { return false }
+        return lastContext.trackEpoch == context.trackEpoch
+            && lastContext.trackKey == context.trackKey
+            && lastContext.documentId == context.documentId
+            && lastContext.userDelayMs == context.userDelayMs
+    }
+
+    /// 查询当前悬浮窗是否仍需保持高刷帧驱动（存在活跃/即将起扫词，或 500ms 前瞻内即将切句）。
+    static func needsWaveFrames(
+        coordinator: PlaybackLyricsCoordinator,
+        playbackMs: Int64,
+        visualPositionMs: Double,
+        durationMs: Int64?
+    ) -> Bool {
+        let display = coordinator.display(atPlaybackMs: playbackMs, durationMs: durationMs)
+        let progressesByLine = wordProgresses(
+            coordinator: coordinator,
+            lineIds: display.currentLineIds,
+            playbackMs: playbackMs
+        )
+        return needsWaveFrames(
+            coordinator: coordinator,
+            display: display,
+            progressesByLine: progressesByLine,
+            visualPositionMs: visualPositionMs,
+            durationMs: durationMs
+        )
+    }
+
+    static func needsWaveFrames(
+        coordinator: PlaybackLyricsCoordinator,
+        display: PlaybackLyricsDisplay,
+        progressesByLine: [UUID: [LyricsWordProgress]],
+        visualPositionMs: Double,
+        durationMs: Int64?
+    ) -> Bool {
+        let hasActiveOrUpcomingWord = progressesByLine.values.contains { progresses in
+            KaraokeWaveEnvelope.needsFrameDriver(wordProgresses: progresses, atVisualMs: visualPositionMs)
+        }
+        if hasActiveOrUpcomingWord { return true }
+        let queryMs = Int64(visualPositionMs.rounded())
+        let lookahead = coordinator.display(atPlaybackMs: queryMs + nextLineLookaheadMs, durationMs: durationMs)
+        return lookahead.currentLineIds != display.currentLineIds
+    }
+
+    static func wordProgresses(
+        coordinator: PlaybackLyricsCoordinator,
+        lineIds: [UUID]?,
+        playbackMs: Int64?
+    ) -> [UUID: [LyricsWordProgress]] {
+        guard let lineIds, let playbackMs else { return [:] }
+        var result: [UUID: [LyricsWordProgress]] = [:]
+        for lineId in lineIds where coordinator.hasWordSpans(forLineId: lineId) {
+            if let progresses = coordinator.wordProgresses(forLineId: lineId, atPlaybackMs: playbackMs) {
+                result[lineId] = progresses
+            }
+        }
+        return result
     }
 }

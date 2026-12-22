@@ -41,7 +41,7 @@ struct TimelineWaitingTests {
         let index = LyricsTimelineIndex(document: doc, userDelayMs: 0)
         let interval = try #require(index.waitingInterval(playbackMs: 0, durationMs: 10_000))
         #expect(interval == LyricsWaitingInterval(
-            startMs: 0, endMs: 5_000, nextLineId: doc.lines[2].id, anchorLineId: doc.lines[0].id
+            startMs: 0, endMs: 5_000, nextLineId: doc.lines[2].id, anchorLineId: doc.lines[0].id, kind: .prelude
         ))
         for position: Int64 in [1_999, 2_000, 3_000, 4_999] {
             #expect(index.waitingInterval(playbackMs: position, durationMs: 10_000) == interval)

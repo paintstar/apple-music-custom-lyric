@@ -76,6 +76,8 @@ private struct ObservedLyricsPanelView: View {
     private var showPronunciations = true
     @AppStorage(LyricsPanelView.clozeModeSettingKey)
     private var isClozeMode = false
+    @AppStorage(FloatingLyricsSettings.karaokeHighlightEnabledKey)
+    private var karaokeHighlightEnabled = FloatingLyricsSettings.defaultKaraokeHighlightEnabled
     @AppStorage(LyricsFocusBlurSettings.radiusPreferenceKey)
     private var inactiveBlurRadius = LyricsFocusBlurSettings.defaultRadius
 
@@ -95,9 +97,7 @@ private struct ObservedLyricsPanelView: View {
         .modifier(LyricsUnlinkConfirmation(request: $unlinkRequest))
         .onChange(of: scenePhase) { _, phase in
             // 前台恢复：立即按最近权威快照重算（协调器从不用计时器累加）。
-            if phase == .active {
-                panel.refreshSyncFromForeground()
-            }
+            if phase == .active { panel.refreshSyncFromForeground() }
         }
         .onChange(of: panel.currentDocumentId) { _, newDocumentId in
             model.lyricsStudy?.reconcileDocument(id: newDocumentId)
@@ -113,10 +113,8 @@ private struct ObservedLyricsPanelView: View {
                 Text(message)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                Button("重试") {
-                    model.refreshLyricsPanel()
-                }
-                .help("重新查询当前曲目的本地歌词")
+                Button("重试") { model.refreshLyricsPanel() }
+                    .help("重新查询当前曲目的本地歌词")
             }
         case .loading:
             HStack(spacing: 8) {
@@ -144,29 +142,42 @@ private struct ObservedLyricsPanelView: View {
 
     private var unboundContent: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Label("当前曲目还没有本地歌词。", systemImage: "doc.text")
-            Text("可在线搜索（网易云 / LRCLIB / DeepSeek 网页搜索），或手动导入 LRC / 粘贴文本；歌词仅保存在本机。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            HStack(spacing: 12) {
-                Button("在线获取…") {
-                    model.beginOnlineFetch()
-                }
-                .disabled(!model.canBeginOnlineFetch)
-                .help("按歌名/歌手在网易云 / LRCLIB 或通过 DeepSeek 网页搜索获取歌词，预览确认后保存")
-                Button("手动导入") {
-                    model.beginImport()
-                }
-                .disabled(!model.canBeginImport)
-                .help("选择 LRC/文本文件或直接粘贴歌词")
+            Label("当前曲目还没有本地歌词", systemImage: "doc.text")
+                .font(.headline)
+            VStack(alignment: .leading, spacing: 6) {
+                unboundBullet("在线获取歌词：支持从 AMLL（逐字歌词库）、网易云、LRCLIB、DeepSeek 网页搜索等来源获取。")
+                unboundBullet("手动导入歌词：支持 .lrc、.yrc、.ttml、明文 .qrc / .krc 等格式歌词与纯文本。")
+                Text("所有歌词仅保存在本机。")
+                    .font(.caption2).foregroundStyle(.tertiary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            Button("重新检查本地歌词") {
-                model.refreshLyricsPanel()
+            VStack(alignment: .leading, spacing: 8) {
+                Button { model.beginOnlineFetch() } label: {
+                    Label("在线获取歌词…", systemImage: "magnifyingglass").frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .buttonStyle(.bordered).disabled(!model.canBeginOnlineFetch)
+                .help("按歌名/歌手在 AMLL 逐字库、网易云 / LRCLIB 或通过 DeepSeek 网页搜索获取歌词，预览确认后保存")
+                Button { model.beginImport() } label: {
+                    Label("手动导入歌词…", systemImage: "square.and.arrow.down").frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .buttonStyle(.bordered).disabled(!model.canBeginImport)
+                .help("选择 .lrc / .yrc / .ttml / 明文 .qrc / .krc / 文本文件或直接粘贴歌词")
+                Button { model.refreshLyricsPanel() } label: {
+                    Label("重新检查本地歌词", systemImage: "arrow.clockwise").frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .buttonStyle(.bordered)
+                .help("只重新读取本地关联，不会联网获取或覆盖歌词")
             }
-            .font(.caption)
-            .help("只重新读取本地关联，不会联网获取或覆盖歌词")
+            .frame(maxWidth: 220, alignment: .leading)
         }
+    }
+
+    private func unboundBullet(_ text: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Text("•")
+            Text(text).fixedSize(horizontal: false, vertical: true)
+        }
+        .font(.caption).foregroundStyle(.secondary)
     }
 
     private func untimedContent(_ document: LyricDocument) -> some View {
@@ -294,20 +305,13 @@ private struct ObservedLyricsPanelView: View {
                 canSeek: AppModel.canSeek(model.snapshot, isMock: model.isMock) && !isTransitioning
                     && !panel.isAutoScrollSuspended,
                 interactionIdentity: "\(model.snapshot.sessionEpoch):\(model.snapshot.trackEpoch):\(model.snapshot.trackKey ?? "")",
-                waitingPosition: {
-                    guard !panel.isTransitioning, !panel.isAutoScrollSuspended,
-                          model.pendingSeek == nil, let position = model.snapshot.positionMs else { return nil }
-                    switch model.snapshot.status {
-                    case .playing:
-                        let estimate = model.estimatedPositionMs(nowMonotonicMs: AppModel.monotonicNowMs())
-                        // 陈旧样本冻结圆点，等待权威位置恢复。
-                        return estimate.isStale ? nil : estimate.positionMs
-                    case .paused: return position
-                    default: return nil
-                    }
-                },
-                isPlaying: model.snapshot.status == .playing && model.pendingSeek == nil
-                    && !panel.isTransitioning && !panel.isAutoScrollSuspended,
+                waitingPosition: { playbackPosition(allowWhenAutoScrollSuspended: false) },
+                isPlaying: isCurrentTrackPlaying && !panel.isAutoScrollSuspended,
+                karaokeHighlightEnabled: karaokeHighlightEnabled,
+                karaokePosition: { playbackPosition(allowWhenAutoScrollSuspended: true) },
+                wordProgressesForLine: { lineId, pos in model.lyricsCoordinator?.wordProgresses(forLineId: lineId, atPlaybackMs: pos) },
+                karaokeIsPlaying: isCurrentTrackPlaying,
+                trackEpoch: model.snapshot.trackEpoch,
                 studyModel: isTransitioning ? nil : model.lyricsStudy,
                 onToggleSingleLineLoop: isTransitioning ? nil : { lineId in model.toggleSingleLineLoop(lineId: lineId) },
                 onSetABLoopAnchor: isTransitioning ? nil : { lineId in model.setABLoopAnchor(lineId: lineId) },
@@ -320,11 +324,31 @@ private struct ObservedLyricsPanelView: View {
         }
     }
 
+    private var isCurrentTrackPlaying: Bool {
+        model.snapshot.status == .playing && model.pendingSeek == nil && !panel.isTransitioning
+            && panel.displayedTrackKey == model.snapshot.trackKey
+            && panel.displayedTrackEpoch == model.snapshot.trackEpoch
+    }
+
+    private func playbackPosition(allowWhenAutoScrollSuspended: Bool) -> Int64? {
+        guard !panel.isTransitioning, allowWhenAutoScrollSuspended || !panel.isAutoScrollSuspended,
+              panel.displayedTrackKey == model.snapshot.trackKey, panel.displayedTrackEpoch == model.snapshot.trackEpoch,
+              model.pendingSeek == nil, let position = model.snapshot.positionMs else { return nil }
+        switch model.snapshot.status {
+        case .playing:
+            let estimate = model.estimatedPositionMs(nowMonotonicMs: AppModel.monotonicNowMs())
+            return estimate.isStale ? nil : estimate.positionMs
+        case .paused: return position
+        default: return nil
+        }
+    }
+
     private var lyricsMenu: some View {
         SyncLyricsMenu(
             panel: panel,
             showTranslations: $showTranslations,
             showPronunciations: $showPronunciations,
+            karaokeHighlightEnabled: $karaokeHighlightEnabled,
             isClozeMode: $isClozeMode,
             inactiveBlurRadius: $inactiveBlurRadius,
             onToggleCurrentLineLoop: { model.toggleCurrentLineLoop() },
@@ -332,6 +356,10 @@ private struct ObservedLyricsPanelView: View {
             onAIKeyPoints: { model.beginAIKeyPoints() },
             canSyncToAppleMusic: model.canSyncCurrentLyricsToAppleMusic,
             onSyncToAppleMusic: { model.syncCurrentLyricsToAppleMusic() },
+            canOnlineFetch: model.canBeginOnlineFetch,
+            onOnlineFetch: { model.beginOnlineFetch() },
+            canImportLyrics: model.canBeginImport,
+            onImportLyrics: { model.beginImport() },
             onUnlink: { unlinkRequest = LyricsUnlinkRequest(model: model) },
             onEdit: { model.beginLyricsEditing() }
         )
@@ -346,30 +374,18 @@ private struct ObservedLyricsPanelView: View {
         return "歌词来源：\(provider)"
     }
 
-
     private func untimedSyncHelp(canSync: Bool) -> String {
-        if syncModel.isBatchRunning {
-            return "批量同步进行中，请稍候"
-        }
-        if syncModel.isSyncingSingle {
-            return "正在写入「音乐」自定义歌词，请稍候"
-        }
-        if canSync {
-            return "将当前歌词以纯文本写入「音乐」自定义歌词"
-        }
+        if syncModel.isBatchRunning { return "批量同步进行中，请稍候" }
+        if syncModel.isSyncingSingle { return "正在写入「音乐」自定义歌词，请稍候" }
+        if canSync { return "将当前歌词以纯文本写入「音乐」自定义歌词" }
         return "当前曲目缺少本机「音乐」曲目标识、正在切歌或「音乐」连接未就绪"
     }
 
     /// 静态行文本（默认预览前 8 行；过渡视图传 `.max` 展示全部行）。
     private func staticLines(_ document: LyricDocument, limit: Int = 8) -> String {
-        let texts = document.lines.map { line in
-            line.text.isEmpty ? "（空行）" : line.text
-        }
+        let texts = document.lines.map { $0.text.isEmpty ? "（空行）" : $0.text }
         let prefix = texts.prefix(limit).joined(separator: "\n")
-        if texts.count > limit {
-            return prefix + "\n……其余 \(texts.count - limit) 行略"
-        }
-        return prefix
+        return texts.count > limit ? prefix + "\n……其余 \(texts.count - limit) 行略" : prefix
     }
 }
 

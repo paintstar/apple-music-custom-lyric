@@ -112,8 +112,86 @@ enum LyricsDatabase {
         }
 
         let store = try GRDBLyricsStore(path: databasePath)
+        if isMock {
+            await seedMockKaraokeDemoIfNeeded(in: store)
+        }
         return Database(store: store, locationDescription: description, directory: directory)
     }
+
+    /// `--mock` 模式离线预置一首原创虚构逐字歌词（带 `wordSpans`、`endMs`、背景和声、间奏、注音与译文），
+    /// 打开悬浮歌词即可直观验证逐字高亮与折行柔边效果；严禁真实歌词，零触网。
+    private static func seedMockKaraokeDemoIfNeeded(in store: GRDBLyricsStore) async {
+        guard let track = MockMusicLibrary.tracks.first(where: { $0.persistentID == "A000000000000004" }),
+              let parsed = try? LyricsParser.parse(Data(mockKaraokeDemoTTML.utf8), filename: "aoi-mado-demo.ttml"),
+              parsed.isImportable,
+              LyricSchemaValidator.issues(in: parsed.document).isEmpty else {
+            return
+        }
+        let binding = SongBinding(
+            persistentID: track.persistentID,
+            lyricDocumentId: parsed.document.id,
+            userDelayMs: 0,
+            titleHint: track.title,
+            artistHint: track.artist,
+            durationHintMs: track.durationMs
+        )
+        try? await store.save(document: parsed.document, binding: binding)
+    }
+
+    private static let mockKaraokeDemoTTML = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <tt xmlns="http://www.w3.org/ns/ttml"
+        xmlns:ttm="http://www.w3.org/ns/ttml#metadata"
+        xml:lang="ja">
+      <head>
+        <metadata>
+          <ttm:agent xml:id="v1" type="person"/>
+          <ttm:agent xml:id="v2" type="person"/>
+        </metadata>
+      </head>
+      <body>
+        <div>
+          <p begin="0:00.200" end="0:04.400" ttm:agent="v1">
+            <span begin="0:00.200" end="0:01.100">青い</span><span
+              begin="0:01.100" end="0:01.900">窓に</span><span
+              begin="0:01.900" end="0:02.900">そっと</span><span
+              begin="0:02.900" end="0:04.400">朝が来る</span>
+            <span ttm:role="x-roman" xml:lang="ja-Latn">aoi mado ni sotto asa ga kuru</span>
+            <span ttm:role="x-translation" xml:lang="zh-Hans">清晨轻轻来到蓝色窗边</span>
+          </p>
+          <p begin="0:04.900" end="0:09.600" ttm:agent="v1">
+            <span begin="0:04.900" end="0:05.800">白い</span><span
+              begin="0:05.800" end="0:06.800">ノートに</span><span
+              begin="0:06.800" end="0:07.800">書いた</span><span
+              begin="0:07.800" end="0:09.600">小さな約束</span>
+            <span ttm:role="x-roman" xml:lang="ja-Latn">shiroi nooto ni kaita chiisana yakusoku</span>
+            <span ttm:role="x-translation" xml:lang="zh-Hans">写在白色笔记本上的小小约定</span>
+            <span ttm:role="x-bg" begin="0:07.800" end="0:09.500">（<span
+              begin="0:07.800" end="0:08.600">ずっと</span><span
+              begin="0:08.600" end="0:09.500">覚えてる</span>）<span
+              ttm:role="x-roman" xml:lang="ja-Latn">zutto oboeteru</span><span
+              ttm:role="x-translation" xml:lang="zh-Hans">一直牢记着</span></span>
+          </p>
+          <p begin="0:14.000" end="0:19.200" ttm:agent="v1">
+            <span begin="0:14.000" end="0:15.100">海風と</span> <span
+              begin="0:15.100" end="0:16.200">Morning</span> <span
+              begin="0:16.200" end="0:17.400">Light</span> <span
+              begin="0:17.400" end="0:19.200">遠くまで響くメロディ</span>
+            <span ttm:role="x-roman" xml:lang="ja-Latn">umikaze to Morning Light tooku made hibiku merodi</span>
+            <span ttm:role="x-translation" xml:lang="zh-Hans">伴随海风与晨光，旋律向远方回荡</span>
+          </p>
+          <p begin="0:19.800" end="0:24.800" ttm:agent="v2">
+            <span begin="0:19.800" end="0:21.000">また明日</span><span
+              begin="0:21.000" end="0:22.200">ここで</span><span
+              begin="0:22.200" end="0:23.500">笑顔で</span><span
+              begin="0:23.500" end="0:24.800">会おうね</span>
+            <span ttm:role="x-roman" xml:lang="ja-Latn">mata ashita koko de egao de aou ne</span>
+            <span ttm:role="x-translation" xml:lang="zh-Hans">明天也带着笑容在这里再见吧</span>
+          </p>
+        </div>
+      </body>
+    </tt>
+    """
 }
 
 // MARK: - 错误信息的中文呈现（UI 层统一出口）
@@ -130,11 +208,11 @@ enum ErrorText {
     static func describe(_ error: Error) -> String {
         switch error {
         case let workflowError as ImportWorkflowError:
-            return workflowError.message
+            return workflowError.errorDescription ?? workflowError.message
         case let editingError as LyricsEditingError:
             return editingError.message
         case let parseError as LyricParseError:
-            return parseError.message
+            return parseError.errorDescription ?? parseError.message
         case let dataError as ShinAppleDataError:
             return describe(dataError)
         default:

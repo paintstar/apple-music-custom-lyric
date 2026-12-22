@@ -34,7 +34,7 @@ final class InterludeDotsView: NSView {
             playbackPositionMs = nil
             progress = nil
             fillAmounts = nil
-            setAccessibilityLabel(interval?.anchorLineId == nil ? "前奏中，等待下一句歌词" : "间奏中，等待下一句歌词")
+            setAccessibilityLabel(interval?.kind == .prelude ? "前奏中，等待下一句歌词" : "间奏中，等待下一句歌词")
         }
         self.reduceMotion = reduceMotion
         isHidden = interval == nil

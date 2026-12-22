@@ -134,8 +134,35 @@ extension AppModel {
         return AppModel(
             isMock: true,
             controller: controller,
-            searchService: MockCatalogSearchService()
+            searchService: MockCatalogSearchService(),
+            drivesMockClock: true
         )
+    }
+
+    /// 仅 `--mock` 演示模式按默认采样周期驱动 MockPlaybackController；单测默认不启用。
+    func startMockClockIfNeeded() {
+        guard drivesMockClock, !isTerminating, mockClockTask == nil,
+              let mockController = controller as? MockPlaybackController else { return }
+        let intervalNanos = UInt64(max(MusicScriptPlaybackController.defaultSamplingIntervalMs, 1)) * 1_000_000
+        mockClockTask = Task { [weak self, weak mockController] in
+            var lastTickMs = Self.monotonicNowMs()
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(nanoseconds: intervalNanos)
+                } catch {
+                    break
+                }
+                guard let self, let mockController, !Task.isCancelled, !self.isTerminating else { break }
+                let now = Self.monotonicNowMs()
+                if mockController.snapshot().status == .playing {
+                    let delta = min(max(now - lastTickMs, 1), 1_000)
+                    lastTickMs = now
+                    mockController.advanceTime(byMs: delta)
+                } else {
+                    lastTickMs = now
+                }
+            }
+        }
     }
 
     /// 宿主进程单调时钟毫秒（与 MusicScriptPlaybackController.monotonicNowMs

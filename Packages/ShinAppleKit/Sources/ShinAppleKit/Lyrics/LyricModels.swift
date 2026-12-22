@@ -6,12 +6,36 @@ import Foundation
 
 /// 歌词来源格式。
 public enum LyricSourceFormat: String, Codable, Equatable, Sendable {
-    /// 标准 LRC（元信息 + 时间戳）。
+    /// 标准 LRC（元信息 + 时间戳，亦包含增强型逐字 LRC）。
     case lrc
     /// 纯文本（无时间戳），所有行 startMs = nil。
     case text
     /// 本项目 JSON 完整备份，导入前须进行 schema 校验。
     case nativeJSON = "native-json"
+    /// TTML / AMLL XML 歌词格式。
+    case ttml
+    /// 明文 QRC（QQ 音乐逐字歌词）格式。
+    case qrc
+    /// 明文 KRC（酷狗逐字歌词）格式。
+    case krc
+    /// 网易云 YRC 逐字歌词格式。
+    case yrc
+}
+
+/// 逐字/逐音节时间片，以 UTF-16 偏移锚定所属 `LyricLine.text`（唯一权威文本）。
+public struct LyricWordSpan: Codable, Equatable, Sendable {
+    public var utf16Location: Int
+    public var utf16Length: Int
+    /// 词起止时间（文档原始整数毫秒，未应用 offset/delay）。
+    public var startMs: Int64
+    public var endMs: Int64
+
+    public init(utf16Location: Int, utf16Length: Int, startMs: Int64, endMs: Int64) {
+        self.utf16Location = utf16Location
+        self.utf16Length = utf16Length
+        self.startMs = startMs
+        self.endMs = endMs
+    }
 }
 
 /// 一句译文。绑定到 LyricLine 的稳定 id，而不是数组下标。
@@ -149,6 +173,16 @@ public struct LyricLine: Codable, Equatable, Sendable {
     public var pronunciation: LinePronunciation?
     /// 逐行文法与演唱讲解；未配置时为 nil。
     public var studyNote: LineStudyNote?
+    /// 显式行结束时间（整数毫秒，未应用 offset/delay）；未声明时为 nil。
+    public var endMs: Int64?
+    /// 逐字时间轴；无逐字时间或编辑失效时为 nil。
+    public var wordSpans: [LyricWordSpan]?
+    /// 原始声部标识（如 TTML `ttm:agent` 的 `"v1"` / `"v2"` / `"v1000"`）；单人普通行为 nil。
+    public var agentId: String?
+    /// 是否为背景和声行；普通主唱行为 nil（编码/解码时 `false` 规范为 `nil`）。
+    public var isBackground: Bool?
+    /// 背景和声归属主句的可选弱引用（非强外键）；主句或独立行为 nil。
+    public var parentLineId: UUID?
 
     public init(
         id: UUID = UUID(),
@@ -156,7 +190,12 @@ public struct LyricLine: Codable, Equatable, Sendable {
         text: String,
         translations: [String: Translation] = [:],
         pronunciation: LinePronunciation? = nil,
-        studyNote: LineStudyNote? = nil
+        studyNote: LineStudyNote? = nil,
+        endMs: Int64? = nil,
+        wordSpans: [LyricWordSpan]? = nil,
+        agentId: String? = nil,
+        isBackground: Bool? = nil,
+        parentLineId: UUID? = nil
     ) {
         self.id = id
         self.startMs = startMs
@@ -164,6 +203,11 @@ public struct LyricLine: Codable, Equatable, Sendable {
         self.translations = translations
         self.pronunciation = pronunciation
         self.studyNote = studyNote
+        self.endMs = endMs
+        self.wordSpans = wordSpans
+        self.agentId = agentId
+        self.isBackground = isBackground
+        self.parentLineId = parentLineId
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -173,6 +217,11 @@ public struct LyricLine: Codable, Equatable, Sendable {
         case translations
         case pronunciation
         case studyNote
+        case endMs
+        case wordSpans
+        case agentId
+        case isBackground
+        case parentLineId
     }
 
     public init(from decoder: Decoder) throws {
@@ -183,6 +232,13 @@ public struct LyricLine: Codable, Equatable, Sendable {
         self.translations = try container.decodeIfPresent([String: Translation].self, forKey: .translations) ?? [:]
         self.pronunciation = try container.decodeIfPresent(LinePronunciation.self, forKey: .pronunciation)
         self.studyNote = try container.decodeIfPresent(LineStudyNote.self, forKey: .studyNote)
+        self.endMs = try container.decodeIfPresent(Int64.self, forKey: .endMs)
+        let decodedSpans = try container.decodeIfPresent([LyricWordSpan].self, forKey: .wordSpans)
+        self.wordSpans = decodedSpans?.isEmpty == false ? decodedSpans : nil
+        self.agentId = try container.decodeIfPresent(String.self, forKey: .agentId)
+        let decodedBackground = try container.decodeIfPresent(Bool.self, forKey: .isBackground)
+        self.isBackground = decodedBackground == true ? true : nil
+        self.parentLineId = try container.decodeIfPresent(UUID.self, forKey: .parentLineId)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -193,6 +249,15 @@ public struct LyricLine: Codable, Equatable, Sendable {
         try container.encode(translations, forKey: .translations)
         try container.encodeIfPresent(pronunciation, forKey: .pronunciation)
         try container.encodeIfPresent(studyNote, forKey: .studyNote)
+        try container.encodeIfPresent(endMs, forKey: .endMs)
+        if let spans = wordSpans, !spans.isEmpty {
+            try container.encode(spans, forKey: .wordSpans)
+        }
+        try container.encodeIfPresent(agentId, forKey: .agentId)
+        if isBackground == true {
+            try container.encode(true, forKey: .isBackground)
+        }
+        try container.encodeIfPresent(parentLineId, forKey: .parentLineId)
     }
 }
 

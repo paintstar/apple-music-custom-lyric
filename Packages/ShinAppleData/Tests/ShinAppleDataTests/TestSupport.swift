@@ -212,20 +212,26 @@ func firstBackupRejection(
 
 /// 覆盖单个限制、其余取默认值的配置。
 func limitsWith(
-    maxBytes: Int = 2 * 1024 * 1024,
-    maxDocuments: Int = 10_000,
-    maxTotalLines: Int = 10_000,
-    maxSettingsEntries: Int = 256
+    maxBytes: Int = BackupLimits.standard.maxBytes,
+    maxDocuments: Int = BackupLimits.standard.maxDocuments,
+    maxTotalLines: Int = BackupLimits.standard.maxTotalLines,
+    maxSettingsEntries: Int = BackupLimits.standard.maxSettingsEntries,
+    maxWordSpansPerLine: Int = BackupLimits.standard.maxWordSpansPerLine,
+    maxTotalWordSpans: Int = BackupLimits.standard.maxTotalWordSpans
 ) -> BackupConfiguration {
     BackupConfiguration(
         limits: BackupLimits(
             maxBytes: maxBytes,
             maxDocuments: maxDocuments,
-            maxBindings: 10_000,
+            maxBindings: BackupLimits.standard.maxBindings,
             maxTotalLines: maxTotalLines,
             maxSettingsEntries: maxSettingsEntries,
-            maxDepth: 32,
-            maxUnknownArrayLength: 10_000
+            maxDepth: BackupLimits.standard.maxDepth,
+            maxUnknownArrayLength: BackupLimits.standard.maxUnknownArrayLength,
+            maxVocabularyEntries: BackupLimits.standard.maxVocabularyEntries,
+            maxVocabularyOccurrences: BackupLimits.standard.maxVocabularyOccurrences,
+            maxWordSpansPerLine: maxWordSpansPerLine,
+            maxTotalWordSpans: maxTotalWordSpans
         )
     )
 }

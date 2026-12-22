@@ -265,6 +265,8 @@ public enum BilingualImportMapper {
             }
             var mapped = line
             mapped.text = head
+            // 正文已按分隔符裁切，原 UTF-16 逐字时间片不再对齐，同步清零降级为行级。
+            mapped.wordSpans = nil
             if tail.isEmpty {
                 let message = "分隔符「\(separator.rawValue)」后没有译文，该行仅保留原文：「\(head)」"
                 warnings.append(BilingualWarning(message: message, relatedText: head))

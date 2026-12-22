@@ -1,0 +1,209 @@
+import Foundation
+import ShinAppleKit
+
+// MARK: - 导入工作流：预览构建与来源注记
+
+extension ImportWorkflowService {
+
+    private struct PreviewAnnotationSummary {
+        let pronunciationLineCount: Int
+        let aiTranslationLineCount: Int
+        let embeddedTranslationLineCount: Int
+        let embeddedPronunciationLineCount: Int
+        let nonBlankLineCount: Int
+        let wordTimedLineCount: Int
+        let expectsWordTimings: Bool
+        let previewLines: [ImportPreviewLine]
+        let includeEmbeddedTranslations: Bool
+        let includeEmbeddedPronunciations: Bool
+        let wordTimingMerge: WordTimingMergePreview?
+        let commitMode: ImportCommitMode
+    }
+
+    /// 把来源注记写入待保存文档（在线获取路径）；手动导入原样返回。
+    /// revisionAtFetch 记录注记时刻的文档 revision，是「落位后是否经人工编辑」
+    /// 的判定基准（自动删除管线对照用）。
+    static func annotatedDocument(
+        provenance: FetchProvenance?,
+        for document: LyricDocument
+    ) -> LyricDocument {
+        guard let provenance else { return document }
+        var annotated = document
+        let fields = provenance.metadataFields(
+            fetchedAt: LyricTimestamp.now(),
+            revisionAtFetch: document.revision
+        )
+        for (key, values) in fields {
+            annotated.metadata[key] = values
+        }
+        return annotated
+    }
+
+    func makeCurrentPreview(for file: IngestedFile) -> ImportPreview {
+        let baseDocument = projectedBaseDocument(for: file)
+        let studiedDocument = mergingStudyAnnotations(into: baseDocument)
+        let aiTranslatedLineIDs = Set(studyTranslationsByLanguage.values.flatMap(\.keys))
+        let aiTranslationCount = baseDocument.lines.filter { aiTranslatedLineIDs.contains($0.id) }.count
+        let pronunciationCount = studiedDocument.lines.filter { $0.pronunciation != nil }.count
+        let embeddedTranslationCount = file.document.lines.filter { line in
+            line.translations.values.contains { $0.source == .imported }
+        }.count
+        let embeddedPronunciationCount = file.document.lines.filter { line in
+            line.pronunciation?.source.kind == .imported
+        }.count
+        let previewLines = Self.buildPreviewLines(from: studiedDocument)
+        let nonBlankLineCount = previewLines.count
+        let wordTimedCount = previewLines.filter(\.hasWordSpans).count
+        let expectsWordTimings = Self.expectsWordTimings(
+            sourceFormat: studiedDocument.sourceFormat,
+            provenance: sessionProvenance()
+        )
+        return Self.makePreview(
+            for: file,
+            bilingualOutcome: bilingualOutcome,
+            summary: PreviewAnnotationSummary(
+                pronunciationLineCount: pronunciationCount,
+                aiTranslationLineCount: aiTranslationCount,
+                embeddedTranslationLineCount: embeddedTranslationCount,
+                embeddedPronunciationLineCount: embeddedPronunciationCount,
+                nonBlankLineCount: nonBlankLineCount,
+                wordTimedLineCount: wordTimedCount,
+                expectsWordTimings: expectsWordTimings,
+                previewLines: previewLines,
+                includeEmbeddedTranslations: includeEmbeddedTranslations,
+                includeEmbeddedPronunciations: includeEmbeddedPronunciations,
+                wordTimingMerge: wordTimingMergePreview,
+                commitMode: commitMode
+            )
+        )
+    }
+
+    func makeStandalonePreview(for file: IngestedFile) -> ImportPreview {
+        let embeddedTranslationCount = file.document.lines.filter { line in
+            line.translations.values.contains { $0.source == .imported }
+        }.count
+        let embeddedPronunciationCount = file.document.lines.filter { line in
+            line.pronunciation?.source.kind == .imported
+        }.count
+        let previewLines = Self.buildPreviewLines(from: file.document)
+        let nonBlankLineCount = previewLines.count
+        let wordTimedCount = previewLines.filter(\.hasWordSpans).count
+        let expectsWordTimings = Self.expectsWordTimings(
+            sourceFormat: file.document.sourceFormat,
+            provenance: nil
+        )
+        return Self.makePreview(
+            for: file,
+            bilingualOutcome: nil,
+            summary: PreviewAnnotationSummary(
+                pronunciationLineCount: embeddedPronunciationCount,
+                aiTranslationLineCount: 0,
+                embeddedTranslationLineCount: embeddedTranslationCount,
+                embeddedPronunciationLineCount: embeddedPronunciationCount,
+                nonBlankLineCount: nonBlankLineCount,
+                wordTimedLineCount: wordTimedCount,
+                expectsWordTimings: expectsWordTimings,
+                previewLines: previewLines,
+                includeEmbeddedTranslations: true,
+                includeEmbeddedPronunciations: true,
+                wordTimingMerge: nil,
+                commitMode: .replaceBinding
+            )
+        )
+    }
+
+    /// 由 ingest 结果构建预览模型（统计、元信息、offset、诊断直传；
+    /// 双语映射结果存在时附双语统计与对照区数据）。
+    private static func makePreview(
+        for file: IngestedFile,
+        bilingualOutcome: BilingualMappingOutcome?,
+        summary: PreviewAnnotationSummary
+    ) -> ImportPreview {
+        let document = file.document
+        let timed = document.lines.filter { $0.startMs != nil }.count
+        let bilingual = bilingualOutcome.map { outcome in
+            BilingualPreviewInfo(
+                mode: outcome.mode,
+                originalLineCount: outcome.originalLineCount,
+                translatedLineCount: outcome.translatedLineCount,
+                warnings: outcome.warnings,
+                pairRows: outcome.pairRows
+            )
+        }
+        return ImportPreview(
+            documentId: document.id,
+            filename: document.originalFilename,
+            sourceFormat: document.sourceFormat,
+            diagnostics: file.diagnostics,
+            totalLineCount: document.lines.count,
+            timedLineCount: timed,
+            untimedLineCount: document.lines.count - timed,
+            metadata: document.metadata,
+            sourceOffsetMs: document.sourceOffsetMs,
+            pairedTimestampsAvailable: BilingualImportMapper.hasPairableGroups(document),
+            bilingual: bilingual,
+            pronunciationLineCount: summary.pronunciationLineCount,
+            aiTranslationLineCount: summary.aiTranslationLineCount,
+            embeddedTranslationLineCount: summary.embeddedTranslationLineCount,
+            embeddedPronunciationLineCount: summary.embeddedPronunciationLineCount,
+            wordTimedLineCount: summary.wordTimedLineCount,
+            includeEmbeddedTranslations: summary.includeEmbeddedTranslations,
+            includeEmbeddedPronunciations: summary.includeEmbeddedPronunciations,
+            wordTimingMerge: summary.wordTimingMerge,
+            commitMode: summary.commitMode,
+            nonBlankLineCount: summary.nonBlankLineCount,
+            expectsWordTimings: summary.expectsWordTimings,
+            previewLines: summary.previewLines
+        )
+    }
+
+    private static func buildPreviewLines(from document: LyricDocument) -> [ImportPreviewLine] {
+        document.lines.compactMap { line in
+            guard let cleanText = nonEmptyTrimmed(line.text) else { return nil }
+            return ImportPreviewLine(
+                id: line.id,
+                startMs: line.startMs,
+                text: cleanText,
+                translationText: preferredTranslationText(in: line),
+                pronunciationText: nonEmptyTrimmed(line.pronunciation?.text),
+                hasWordSpans: line.wordSpans?.isEmpty == false,
+                isBackground: line.isBackground == true
+            )
+        }
+    }
+
+    private static func expectsWordTimings(
+        sourceFormat: LyricSourceFormat,
+        provenance: FetchProvenance?
+    ) -> Bool {
+        if provenance?.provider == FetchProvenance.amllTtmlDbProvider {
+            return true
+        }
+        switch sourceFormat {
+        case .ttml, .yrc, .qrc, .krc:
+            return true
+        case .lrc, .text, .nativeJSON:
+            return false
+        }
+    }
+
+    private static func preferredTranslationText(in line: LyricLine) -> String? {
+        if let preferred = nonEmptyTrimmed(line.translations[BilingualImportMapper.translationLanguageKey]?.text) {
+            return preferred
+        }
+        for key in line.translations.keys.sorted() {
+            if let fallback = nonEmptyTrimmed(line.translations[key]?.text) {
+                return fallback
+            }
+        }
+        return nil
+    }
+
+    private static func nonEmptyTrimmed(_ text: String?) -> String? {
+        guard let trimmed = text?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+}

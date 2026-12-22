@@ -57,7 +57,11 @@ public final class MusicScriptPlaybackController: PlaybackController, @unchecked
     /// 异步单次刷新队列：避免在 Swift 协作线程池同步阻塞等待 OSA 采样锁。
     let samplingQueue = DispatchQueue(label: "ShinMusicScript.sampling", qos: .utility)
     private var sampleReadOrder = 0
-    var sampleTime: @Sendable () -> Int64 = MusicScriptPlaybackController.monotonicNowMs
+    private var sampleTimeProvider: (@Sendable () -> Int64)?
+    var sampleTime: @Sendable () -> Int64 {
+        get { sampleTimeProvider ?? MusicScriptPlaybackController.monotonicNowMs }
+        set { sampleTimeProvider = newValue }
+    }
     var executionGate: MusicScriptExecutionGate = MusicAppleScriptExecution.gate
     var playbackCommandQueue = MusicPlaybackCommandQueue()
     private let artworkAccess: MusicCurrentArtworkAccess
@@ -134,10 +138,13 @@ public final class MusicScriptPlaybackController: PlaybackController, @unchecked
     func readSampleLocked() -> MusicScriptSample {
         let startedAt = sampleTime()
         let outcome = executor.readSnapshot()
-        let sampledAt = sampleTime()
+        let afterSampleMs = sampleTime()
+        let sampledAt = MusicScriptSample.resolvedSampledAtMs(
+            outcome: outcome, afterSampleMs: afterSampleMs, usesCustomSampleTime: sampleTimeProvider != nil
+        )
         sampleReadOrder += 1
         return MusicScriptSample(
-            order: sampleReadOrder, outcome: outcome, sampledAtMs: sampledAt, requestDurationMs: sampledAt - startedAt
+            order: sampleReadOrder, outcome: outcome, sampledAtMs: sampledAt, requestDurationMs: afterSampleMs - startedAt
         )
     }
 

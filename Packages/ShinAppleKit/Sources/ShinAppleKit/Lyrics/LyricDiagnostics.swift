@@ -1,3 +1,5 @@
+import Foundation
+
 // domain/lyrics：解析诊断、解析错误与解析选项/结果。
 // 诊断分两级：error = 不可保存（必须修正输入后重试）；
 // warning = 可保存，但需要向用户提示。
@@ -52,6 +54,24 @@ public struct LyricDiagnostic: Equatable, Sendable {
         case offsetSuperseded
         /// offset 值非法（非整数毫秒），已忽略。
         case offsetInvalid
+        /// XML/TTML 语法错误或包含被禁止的 DTD/实体声明（如 DOCTYPE/ENTITY）。
+        case xmlParseError
+        /// 负持续时长或负词偏移已按 0 毫秒裁剪。
+        case negativeDurationClamped
+        /// 末词结束时间晚于行结束时间，已扩展行 endMs。
+        case lineEndAdjustedToWordSpan
+        /// 词级时间戳非法或数值溢出。
+        case wordTimestampOutOfRange
+        /// 内嵌翻译/注音数据损坏或格式异常，已安全跳过，不阻断原文导入。
+        case embeddedLanguageInvalid
+        /// 内嵌翻译/注音行数与歌词行数不匹配，已按较短长度安全对齐。
+        case embeddedLanguageLineCountMismatch
+        /// 未知自定义元信息值超过长度上限（1 KiB），已截断。
+        case metadataValueTruncated
+        /// 增强型 LRC 单行多行首时间戳展开存在时间冲突，对应实例已降级为行级时间。
+        case wordSpansDroppedOnMultiTimestamp
+        /// YRC JSON 元数据行格式非法或拼接文本为空，已安全跳过，不阻断整曲解析。
+        case metadataLineInvalid
     }
 
     public var severity: Severity
@@ -82,17 +102,21 @@ public struct LyricDiagnostic: Equatable, Sendable {
 
 /// 解析流水线的可恢复错误：类型化、可定位；用户可据此换编码或修正后重试。
 /// 抛出这些错误时不会产出任何半成品文档。
-public enum LyricParseError: Error, Equatable, Sendable {
+public enum LyricParseError: Error, LocalizedError, Equatable, Sendable {
     /// 字节数超过上限。
     case inputTooLarge(limitBytes: Int, actualBytes: Int)
     /// 输入行数超过上限。
     case tooManyLines(limit: Int, actual: Int)
+    /// 逐字时间片数量超过上限（单行或整文档）。
+    case tooManyWordSpans(limit: Int, actual: Int)
     /// 空文件或全空白：无可导入内容。
     case emptyInput
     /// 字节流不是合法 UTF-8，byteOffset 为首个非法序列的字节位置。
     case undecodableUTF8(byteOffset: Int)
     /// 字节流不是合法 UTF-16（含未配对代理项/奇数字节），byteOffset 为出错字节位置。
     case undecodableUTF16(byteOffset: Int)
+    /// 不支持的加密二进制格式（如加密 `.krc`）。
+    case unsupportedEncryptedFormat(formatName: String)
 
     /// 面向用户的中文说明。
     public var message: String {
@@ -101,13 +125,22 @@ public enum LyricParseError: Error, Equatable, Sendable {
             return "文件大小 \(actual) 字节超过上限 \(limit) 字节。"
         case .tooManyLines(let limit, let actual):
             return "文件行数 \(actual) 超过上限 \(limit) 行。"
+        case .tooManyWordSpans(let limit, let actual):
+            return "逐字时间片数量 \(actual) 超过上限 \(limit)。"
         case .emptyInput:
             return "文件为空或全是空白，没有可导入的内容。"
         case .undecodableUTF8(let offset):
             return "字节流不是合法 UTF-8（字节位置 \(offset)）。请转换编码后重试；不会静默替换乱码。"
         case .undecodableUTF16(let offset):
             return "字节流不是合法 UTF-16（字节位置 \(offset)）。请转换编码后重试；不会静默替换乱码。"
+        case .unsupportedEncryptedFormat(let formatName):
+            let extHint = formatName.uppercased() == "KRC" ? "（.krc）" : ""
+            return "暂不支持加密二进制 \(formatName)\(extHint) 文件，请先转换为明文 KRC、TTML 或增强型 LRC 后导入。"
         }
+    }
+
+    public var errorDescription: String? {
+        message
     }
 }
 
@@ -115,12 +148,27 @@ public enum LyricParseError: Error, Equatable, Sendable {
 public struct LyricParseOptions: Equatable, Sendable {
     /// 输入字节上限。
     public var maxBytes: Int
-    /// 输入行数上限。
+    /// 输入行数上限（TTML 为产出歌词行数上限）。
     public var maxLines: Int
+    /// 单行逐字时间片上限。
+    public var maxWordSpansPerLine: Int
+    /// 整份文档逐字时间片总数上限。
+    public var maxTotalWordSpans: Int
+    /// 富格式（TTML/QRC/KRC/YRC）保留 `originalText` 的 UTF-8 字节上限；超出时置 nil。
+    public var richFormatOriginalTextMaxBytes: Int
 
-    public init(maxBytes: Int = 2 * 1024 * 1024, maxLines: Int = 10_000) {
+    public init(
+        maxBytes: Int = 2 * 1024 * 1024,
+        maxLines: Int = 10_000,
+        maxWordSpansPerLine: Int = 1_000,
+        maxTotalWordSpans: Int = 50_000,
+        richFormatOriginalTextMaxBytes: Int = 65_536
+    ) {
         self.maxBytes = maxBytes
         self.maxLines = maxLines
+        self.maxWordSpansPerLine = maxWordSpansPerLine
+        self.maxTotalWordSpans = maxTotalWordSpans
+        self.richFormatOriginalTextMaxBytes = richFormatOriginalTextMaxBytes
     }
 }
 

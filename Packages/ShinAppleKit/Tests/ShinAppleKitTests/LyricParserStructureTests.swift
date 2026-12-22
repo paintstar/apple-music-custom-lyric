@@ -160,4 +160,67 @@ struct LyricParserStructureTests {
         #expect(LyricTimestamp.date(from: document.createdAt) != nil)
         #expect(LyricTimestamp.date(from: document.updatedAt) != nil)
     }
+
+    @Test("LRC 内嵌网易云 JSON 制作人行 → 解析为带时间戳文本、按时间排序且无未打轴行")
+    func lrcParsesEmbeddedNeteaseJSONMetadataLines() throws {
+        let lrc = """
+        [ti:港湾纸灯]
+        {"t":0,"c":[{"tx":"作词: "},{"tx":"演示词人"}]}
+          {"t":1000,"c":[{"tx":"作曲: "},{"tx":"演示曲人","li":"meta-ignored"}]}
+        [00:12.00]星光落在纸船上
+        [00:18.50]晚风吹过安静港湾
+        {"t":25000,"c":[{"tx":"混音: "},{"tx":"演示工程"}]}
+        {"t":500,"c":[{"tx":"编曲: "},{"tx":"演示编曲"}]}
+        """
+        let result = try LyricFixture.parse(lrc, filename: "harbor-lantern.lrc")
+        #expect(result.isImportable)
+        #expect(result.document.sourceFormat == .lrc)
+        #expect(LyricSchemaValidator.issues(in: result.document).isEmpty)
+
+        let untimedLineCount = result.document.lines.filter { $0.startMs == nil }.count
+        #expect(untimedLineCount == 0)
+        #expect(result.document.lines.map(\.startMs) == [0, 500, 1_000, 12_000, 18_500, 25_000])
+        #expect(result.document.lines.map(\.text) == [
+            "作词: 演示词人",
+            "编曲: 演示编曲",
+            "作曲: 演示曲人",
+            "星光落在纸船上",
+            "晚风吹过安静港湾",
+            "混音: 演示工程"
+        ])
+        let outOfOrderWarnings = result.diagnostics.filter { $0.code == .outOfOrderTimestamps }
+        #expect(outOfOrderWarnings.count == 1)
+        #expect(outOfOrderWarnings.first?.severity == .warning)
+    }
+
+    @Test("LRC 内嵌非法 JSON 制作人行安全忽略并告警，普通未打轴行保持 startMs=nil")
+    func lrcIgnoresInvalidJSONMetadataLinesAndKeepsPlainUntimedLines() throws {
+        let lrc = """
+        [00:01.00]第一句虚构正文
+        {"t":0,"c":[{"tx":"   "}]}
+        {"t":-50,"c":[{"tx":"负时间制作人"}]}
+        {"t":"bad","c":[{"tx":"非法时间制作人"}]}
+        {"t":99999999999999999999,"c":[{"tx":"溢出时间制作人"}]}
+        普通未打轴虚构文本
+        {间奏提示}
+        {"note":"普通花括号文本"}
+        [00:05.00]第二句虚构正文
+        """
+        let result = try LyricFixture.parse(lrc, filename: "mixed-credits.lrc")
+        #expect(result.isImportable)
+        #expect(result.document.sourceFormat == .lrc)
+        #expect(LyricSchemaValidator.issues(in: result.document).isEmpty)
+
+        #expect(result.document.lines.map(\.startMs) == [1_000, 5_000, nil, nil, nil])
+        #expect(result.document.lines.map(\.text) == [
+            "第一句虚构正文",
+            "第二句虚构正文",
+            "普通未打轴虚构文本",
+            "{间奏提示}",
+            #"{"note":"普通花括号文本"}"#
+        ])
+        #expect(result.diagnostics.allSatisfy { $0.severity == .warning })
+        #expect(result.diagnostics.filter { $0.code == .metadataLineInvalid }.count == 2)
+        #expect(result.diagnostics.filter { $0.code == .timestampOutOfRange }.count == 2)
+    }
 }

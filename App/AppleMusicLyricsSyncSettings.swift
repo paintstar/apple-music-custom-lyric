@@ -3,7 +3,7 @@ import ShinAppleKit
 
 /// Apple Music 自定义歌词同步偏好（持久化于 UserDefaults，不写入本地歌词库备份）。
 enum AppleMusicLyricsSyncSettings {
-    /// 保存或导入歌词后是否自动同步到「音乐」自定义歌词（默认关闭，且绝不覆盖已有内容）。
+    /// 保存或导入歌词后是否自动同步到「音乐」自定义歌词（默认关闭，仅写入纯本地/已上传且无自定义歌词的曲目，绝不静默覆盖已有内容或 Apple Music 曲库曲目）。
     static let autoSyncPreferenceKey = "lyrics.appleMusicAutoSync"
     /// 写入「音乐」自定义歌词时的纯文本排版格式（默认原文 + 译文）。
     static let formatPreferenceKey = "lyrics.appleMusicFormat"
@@ -51,11 +51,11 @@ struct AppleMusicLyricsSyncSettingsCard: View {
                 .accessibilityLabel("写入排版格式")
                 .help("选择写入「音乐」自定义歌词时的纯文本排版格式（自动去除时间轴）")
             }
-            Text("自动同步默认关闭；开启后仅在目标曲目于「音乐」中尚无自定义歌词时自动写入，绝不静默覆盖已有内容。")
+            Text("自动同步默认关闭；开启后仅对纯本地或已上传且在「音乐」中尚无自定义歌词的曲目自动写入，绝不静默覆盖已有自定义歌词或可能自带官方歌词的 Apple Music 订阅 / 匹配 / 已购曲目。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            Text("写入为纯文本（自动去除时间轴），Mac 与 iPhone 均开启「同步资料库」后可同步至手机查看；本地导入与已上传曲目最稳定，部分 Apple Music 订阅流媒体曲目可能受曲库限制无法写入。")
+            Text("写入为纯文本（自动去除时间轴），Mac 与 iPhone 均开启「同步资料库」后可同步至手机查看；Apple Music 曲库曲目需手动触发同步并确认后才可写入，部分订阅流媒体曲目仍可能受曲库限制无法写入。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

@@ -120,6 +120,13 @@ struct MusicLibraryTests {
         #expect(MusicTrackCloudStatus.uploaded.displayName == "已上传")
         #expect(MusicTrackCloudStatus.subscription.displayName == "Apple Music 订阅")
         #expect(MusicTrackCloudStatus.notUploaded.displayName == "未上传本地文件")
+        #expect(!MusicTrackCloudStatus.uploaded.mayHaveAppleOfficialLyrics)
+        #expect(!MusicTrackCloudStatus.notUploaded.mayHaveAppleOfficialLyrics)
+        #expect(!MusicTrackCloudStatus.ineligible.mayHaveAppleOfficialLyrics)
+        #expect(MusicTrackCloudStatus.subscription.mayHaveAppleOfficialLyrics)
+        #expect(MusicTrackCloudStatus.matched.mayHaveAppleOfficialLyrics)
+        #expect(MusicTrackCloudStatus.purchased.mayHaveAppleOfficialLyrics)
+        #expect(MusicTrackCloudStatus.unknown.mayHaveAppleOfficialLyrics)
 
         let stub = UnsupportedMusicLibraryStub()
         await #expect(throws: MusicLibraryError.unsupported) {
@@ -127,7 +134,7 @@ struct MusicLibraryTests {
         }
     }
 
-    @Test("MockPlaybackController 写入自定义歌词校验空白/NUL、大小写不敏感匹配与空白旧歌词兼容")
+    @Test("MockPlaybackController 写入自定义歌词校验空白/NUL、大小写不敏感匹配与防覆盖 Apple 官方歌词保护")
     func mockWriteCustomLyricsValidationAndCaseInsensitivity() async throws {
         let player = MockPlaybackController()
         let track = MockMusicLibrary.tracks[0]
@@ -136,13 +143,44 @@ struct MusicLibraryTests {
                 try await player.writeCustomLyrics(invalid, for: track.trackRef, overwriteExisting: false)
             }
         }
+        // 纯本地 / 自传曲目无实质自定义歌词时可直接写入（含大小写不敏感匹配与纯空白旧歌词）
         let lowerPID = track.persistentID.lowercased()
         let lowerRef = SongBinding.trackKey(persistentID: lowerPID)
-        player.setMockCloudStatus(.purchased, forPersistentID: lowerPID)
-        player.mockCustomLyricsByPersistentID[lowerPID] = " \r\n\t "
-        let written = try await player.writeCustomLyrics("晴日纸船", for: lowerRef, overwriteExisting: false)
-        #expect(written == MusicLyricsWriteOutcome(persistentID: lowerPID, status: .written(cloudStatus: .purchased)))
-        #expect(player.mockCustomLyricsByPersistentID[track.persistentID] == "晴日纸船")
+        for safeStatus in [MusicTrackCloudStatus.uploaded, .notUploaded, .ineligible] {
+            player.setMockCloudStatus(safeStatus, forPersistentID: lowerPID)
+            player.mockCustomLyricsByPersistentID[lowerPID] = " \r\n\t "
+            let written = try await player.writeCustomLyrics("晴日纸船", for: lowerRef, overwriteExisting: false)
+            #expect(written == MusicLyricsWriteOutcome(persistentID: lowerPID, status: .written(cloudStatus: safeStatus)))
+            #expect(player.mockCustomLyricsByPersistentID[track.persistentID] == "晴日纸船")
+        }
+
+        // Apple Music 订阅 / 匹配 / 已购 / 未知云状态曲目在未确认覆盖时绝不静默写入，确认后可正常写入
+        let protectedTrack = MockMusicLibrary.tracks[2]
+        for guardedStatus in [MusicTrackCloudStatus.purchased, .subscription, .matched, .unknown] {
+            player.setMockCloudStatus(guardedStatus, forPersistentID: protectedTrack.persistentID)
+            player.mockCustomLyricsByPersistentID[protectedTrack.persistentID] = " \r\n "
+            let skipped = try await player.writeCustomLyrics(
+                "夜色车站",
+                for: protectedTrack.trackRef,
+                overwriteExisting: false
+            )
+            #expect(skipped == MusicLyricsWriteOutcome(
+                persistentID: protectedTrack.persistentID,
+                status: .skippedPotentialAppleLyrics(cloudStatus: guardedStatus)
+            ))
+            #expect(player.mockCustomLyricsByPersistentID[protectedTrack.persistentID] == " \r\n ")
+
+            let confirmed = try await player.writeCustomLyrics(
+                "夜色车站",
+                for: protectedTrack.trackRef,
+                overwriteExisting: true
+            )
+            #expect(confirmed == MusicLyricsWriteOutcome(
+                persistentID: protectedTrack.persistentID,
+                status: .written(cloudStatus: guardedStatus)
+            ))
+            #expect(player.mockCustomLyricsByPersistentID[protectedTrack.persistentID] == "夜色车站")
+        }
 
         player.setMockLyricsWriteRejection(forPersistentID: MockMusicLibrary.tracks[1].persistentID.lowercased())
         let rejected = try await player.writeCustomLyrics(

@@ -5,11 +5,69 @@ import ShinAppleKit
 
 extension ImportWorkflowService {
 
-    /// 获取导入预览期当前待保存的草稿文档（含已应用的双语映射与 AI 学习注解）。
+    // MARK: - 内置双语/注音直通开关
+
+    /// 切换是否保留源文档自带的 `.imported` 译文（幂等）。
+    /// 仅在投影生效文档时生效，不破坏原始 `ingested` 文档，也不清除预览期 AI 新生成的译文/注音。
+    /// - Returns: 更新后的预览；会话未打开或尚未 ingest 时返回 `nil`。
+    @discardableResult
+    public func setIncludeEmbeddedTranslations(_ include: Bool) -> ImportPreview? {
+        guard phase != .completed else { return nil }
+        includeEmbeddedTranslations = include
+        guard phase == .open, let file = ingested else { return nil }
+        return makeCurrentPreview(for: file)
+    }
+
+    /// 切换是否保留源文档自带的 `.imported()` 注音（幂等）。
+    /// 仅在投影生效文档时生效，不破坏原始 `ingested` 文档，也不清除预览期 AI 新生成的译文/注音。
+    /// - Returns: 更新后的预览；会话未打开或尚未 ingest 时返回 `nil`。
+    @discardableResult
+    public func setIncludeEmbeddedPronunciations(_ include: Bool) -> ImportPreview? {
+        guard phase != .completed else { return nil }
+        includeEmbeddedPronunciations = include
+        guard phase == .open, let file = ingested else { return nil }
+        return makeCurrentPreview(for: file)
+    }
+
+    /// 投影应用了内置译注开关与双语映射的基础文档（不含预览期 AI 注解）。
+    /// 不修改 `file.document` 与 `bilingualOutcome`，反复切换开关完全幂等。
+    func projectedBaseDocument(for file: IngestedFile) -> LyricDocument {
+        let candidate = bilingualOutcome?.document ?? file.document
+        guard !includeEmbeddedTranslations || !includeEmbeddedPronunciations else {
+            return candidate
+        }
+        let sourceByID: [UUID: LyricLine]? = bilingualOutcome == nil
+            ? nil
+            : Dictionary(
+                file.document.lines.map { ($0.id, $0) },
+                uniquingKeysWith: { first, _ in first }
+            )
+        var projected = candidate
+        for index in projected.lines.indices {
+            let lineID = projected.lines[index].id
+            let sourceLine = sourceByID?[lineID]
+            if !includeEmbeddedTranslations {
+                projected.lines[index].translations = projected.lines[index].translations.filter { key, value in
+                    guard value.source == .imported else { return true }
+                    if sourceByID != nil {
+                        return sourceLine?.translations[key] != value
+                    }
+                    return false
+                }
+            }
+            if !includeEmbeddedPronunciations,
+               projected.lines[index].pronunciation?.source.kind == .imported {
+                projected.lines[index].pronunciation = nil
+            }
+        }
+        return projected
+    }
+
+    /// 获取导入预览期当前待保存的草稿文档（含内置译注开关、已应用的双语映射与 AI 学习注解）。
     /// 仅在 `.open` 且已成功 `ingest` 时返回文档，其余状态返回 nil。
     public func currentDraftDocumentForStudy() -> LyricDocument? {
         guard phase == .open, let file = ingested else { return nil }
-        let baseDocument = bilingualOutcome?.document ?? file.document
+        let baseDocument = projectedBaseDocument(for: file)
         return mergingStudyAnnotations(into: baseDocument)
     }
 
@@ -25,7 +83,7 @@ extension ImportWorkflowService {
         expectedDocument: LyricDocument? = nil
     ) -> ImportPreview? {
         guard !Task.isCancelled, phase == .open, let file = ingested else { return nil }
-        let baseDocument = bilingualOutcome?.document ?? file.document
+        let baseDocument = projectedBaseDocument(for: file)
         if let expectedDocument, mergingStudyAnnotations(into: baseDocument) != expectedDocument {
             return nil
         }

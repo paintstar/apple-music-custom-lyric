@@ -7,6 +7,7 @@ final class FloatingLyricsWindowController: NSObject, ObservableObject, NSWindow
     static let framePreferenceKey = "floatingLyrics.windowFrame"
     @Published private(set) var isPresented = false
     @Published private(set) var isLocked = false
+    @Published private(set) var isScreenSleeping = false
     private(set) var window: NSPanel?
     private(set) var unlockWindow: NSPanel?
     var presentMainWindow: (@MainActor () -> Void)?
@@ -20,7 +21,6 @@ final class FloatingLyricsWindowController: NSObject, ObservableObject, NSWindow
     private var preferredFrame: NSRect?
     private var lastConstrainedFrame: NSRect?
     private var lastVisibleFrames: [NSRect] = []
-    private var isScreenSleeping = false
     private weak var hostedModel: AppModel?
     private var hoverTimer: Timer?
     private var unlockHover = FloatingLyricsUnlockHover()
@@ -179,6 +179,7 @@ final class FloatingLyricsWindowController: NSObject, ObservableObject, NSWindow
     private func updateHostedView() {
         guard let model = hostedModel, let window else { return }
         let root = AnyView(FloatingLyricsView(model: model, isLocked: isLocked,
+                                             isScreenSleeping: isScreenSleeping,
                                              onLock: { [weak self] in self?.toggleLock() },
                                              onClose: { [weak self] in self?.close() },
                                              onPresentMainWindow: { [weak self] in self?.presentMainWindow?() })
@@ -230,11 +231,15 @@ final class FloatingLyricsWindowController: NSObject, ObservableObject, NSWindow
     }
 
     @objc private func screensDidSleep(_ notification: Notification) {
+        guard !isScreenSleeping else { return }
         isScreenSleeping = true
+        updateHostedView()
     }
 
     @objc private func screensDidWake(_ notification: Notification) {
+        let changed = isScreenSleeping
         isScreenSleeping = false
+        if changed { updateHostedView() }
         handleScreenEnvironmentChange()
     }
 

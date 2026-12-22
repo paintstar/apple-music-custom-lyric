@@ -45,7 +45,7 @@ extension AppModel {
     }
 
     func toggleCurrentLineLoop() {
-        guard let lineId = lyricsPanel?.syncDisplay.currentLineIds?.first else { return }
+        guard let lineId = lyricsPanel?.primaryCurrentLineId else { return }
         toggleSingleLineLoop(lineId: lineId)
     }
 

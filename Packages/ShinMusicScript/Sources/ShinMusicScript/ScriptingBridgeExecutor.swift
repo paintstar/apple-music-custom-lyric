@@ -247,7 +247,7 @@ public final class ScriptingBridgeExecutor: MusicScriptExecutor, MusicArtworkPro
     // MARK: - 私有
 
     /// 读取曲目字段并做同批身份一致性校验（persistent ID 前后各读一次）。
-    private func readTrackSnapshot(
+    func readTrackSnapshot(
         app: SBMusicApplicationProtocol,
         trackObject: NSObject
     ) -> MusicSnapshotOutcome {
@@ -267,8 +267,14 @@ public final class ScriptingBridgeExecutor: MusicScriptExecutor, MusicArtworkPro
             stateCode = code
         }
 
+        let positionBeforeMs = Self.monotonicNowMs()
         let position = guarded("playerPosition") { app.playerPosition as NSObject? }
+        let positionAfterMs = Self.monotonicNowMs()
         if case .failure(let failure) = position { return .failed(failure) }
+        let positionSeconds = position.value as? Double
+        let positionSampledAtMs: Int64? = positionSeconds != nil
+            ? positionBeforeMs + (positionAfterMs - positionBeforeMs) / 2
+            : nil
 
         let fields = readTrackFields(track)
 
@@ -286,12 +292,13 @@ public final class ScriptingBridgeExecutor: MusicScriptExecutor, MusicArtworkPro
             return .snapshot(
                 MusicScriptRawSnapshot(
                     playerStateCode: stateCode,
-                    positionSeconds: position.value as? Double,
+                    positionSeconds: positionSeconds,
                     persistentID: pid,
                     title: value.title,
                     artist: value.artist,
                     album: value.album,
-                    durationSeconds: value.duration
+                    durationSeconds: value.duration,
+                    positionSampledAtMonotonicMs: positionSampledAtMs
                 )
             )
         }
@@ -375,6 +382,12 @@ public final class ScriptingBridgeExecutor: MusicScriptExecutor, MusicArtworkPro
             return .failure(.unknown("isRunning 返回 nil"))
         }
         return .success(value)
+    }
+}
+
+private extension ScriptingBridgeExecutor {
+    static func monotonicNowMs() -> Int64 {
+        Int64(DispatchTime.now().uptimeNanoseconds / 1_000_000)
     }
 }
 

@@ -26,6 +26,19 @@ struct ImportBilingualSection: View {
         return false
     }
 
+    private var isRichSourceFormat: Bool {
+        switch preview.sourceFormat {
+        case .ttml, .qrc, .krc, .yrc:
+            return true
+        case .lrc, .text, .nativeJSON:
+            return false
+        }
+    }
+
+    private var hasEmbeddedAnnotations: Bool {
+        preview.embeddedTranslationLineCount > 0 || preview.embeddedPronunciationLineCount > 0
+    }
+
     /// 纯文本且未开启双语、且来源也未匹配到译文时折叠手工分隔符配置，减少视觉噪音。
     private var shouldCollapseForPlainText: Bool {
         preview.sourceFormat == .text
@@ -34,46 +47,85 @@ struct ImportBilingualSection: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if shouldCollapseForPlainText {
-                if case .unmatched = flow.fetchedTranslationStatus {
-                    Label("收到译文，但未能配对", systemImage: "text.bubble")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.orange)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                DisclosureGroup(isExpanded: $isPlainTextBilingualExpanded) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        bilingualToggleRow
-                        Text("若每行歌词已用分隔符（如 // 或 |）同时包含原文和译文，可勾选后自动拆分。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
+        if !isRichSourceFormat || hasEmbeddedAnnotations {
+            VStack(alignment: .leading, spacing: 8) {
+                if hasEmbeddedAnnotations {
+                    embeddedAnnotationsControls
+                    if !isRichSourceFormat {
+                        Divider()
                     }
-                    .padding(.top, 6)
-                } label: {
-                    Text("歌词正文里已有译文？展开分隔符识别设置")
+                }
+                if !isRichSourceFormat {
+                    lrcOrPlainTextBilingualContent
+                }
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.accentColor.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+        }
+    }
+
+    @ViewBuilder
+    private var embeddedAnnotationsControls: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if preview.embeddedTranslationLineCount > 0 {
+                Toggle(
+                    "保留内置译文（\(preview.embeddedTranslationLineCount) 句）",
+                    isOn: includeEmbeddedTranslationsBinding
+                )
+                .disabled(flow.isRecomputingBilingual)
+            }
+            if preview.embeddedPronunciationLineCount > 0 {
+                Toggle(
+                    "保留内置注音（\(preview.embeddedPronunciationLineCount) 句）",
+                    isOn: includeEmbeddedPronunciationsBinding
+                )
+                .disabled(flow.isRecomputingBilingual)
+            }
+            Text("文件已自带译文或注音；可按需勾选保留，关闭后不会改动原文件，也可改用上方 AI 重新生成。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    @ViewBuilder
+    private var lrcOrPlainTextBilingualContent: some View {
+        if shouldCollapseForPlainText {
+            if case .unmatched = flow.fetchedTranslationStatus {
+                Label("收到译文，但未能配对", systemImage: "text.bubble")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            DisclosureGroup(isExpanded: $isPlainTextBilingualExpanded) {
+                VStack(alignment: .leading, spacing: 6) {
+                    bilingualToggleRow
+                    Text("若每行歌词已用分隔符（如 // 或 |）同时包含原文和译文，可勾选后自动拆分。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                }
-            } else {
-                if let statusLabel = fetchedTranslationStatusLabel {
-                    Label(statusLabel, systemImage: "text.bubble")
-                        .font(.callout.weight(.medium))
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                bilingualToggleRow
-                if flow.translationIncluded {
-                    bilingualModeControls
-                    if let info = preview.bilingual {
-                        bilingualResultSection(info)
-                    }
+                .padding(.top, 6)
+            } label: {
+                Text("歌词正文里已有译文？展开分隔符识别设置")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        } else {
+            if let statusLabel = fetchedTranslationStatusLabel {
+                Label(statusLabel, systemImage: "text.bubble")
+                    .font(.callout.weight(.medium))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            bilingualToggleRow
+            if flow.translationIncluded {
+                bilingualModeControls
+                if let info = preview.bilingual {
+                    bilingualResultSection(info)
                 }
             }
         }
-        .padding(10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.accentColor.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
     }
 
     private var bilingualToggleRow: some View {
@@ -200,6 +252,20 @@ struct ImportBilingualSection: View {
     }
 
     // MARK: - 绑定
+
+    private var includeEmbeddedTranslationsBinding: Binding<Bool> {
+        Binding(
+            get: { flow.includeEmbeddedTranslations },
+            set: { include in Task { await flow.setIncludeEmbeddedTranslations(include) } }
+        )
+    }
+
+    private var includeEmbeddedPronunciationsBinding: Binding<Bool> {
+        Binding(
+            get: { flow.includeEmbeddedPronunciations },
+            set: { include in Task { await flow.setIncludeEmbeddedPronunciations(include) } }
+        )
+    }
 
     private var translationIncludedBinding: Binding<Bool> {
         Binding(

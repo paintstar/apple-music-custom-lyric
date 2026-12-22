@@ -299,7 +299,10 @@ final class LyricsLibraryModel: ObservableObject {
         do {
             let data = try await Self.readData(url)
             guard currentGeneration == generation else { return }
-            let parsed = try service.parseBackup(data)
+            let backupService = service
+            let parsed = try await Task.detached(priority: .userInitiated) {
+                try backupService.parseBackup(data)
+            }.value
             guard currentGeneration == generation else { return }
             let preview = try await service.backupConflictPreview(for: parsed)
             guard currentGeneration == generation else { return }

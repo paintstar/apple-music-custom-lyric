@@ -41,6 +41,12 @@ final class ImportFlowModel: ObservableObject {
     @Published private(set) var bilingualMode: BilingualMode = .off
     /// 双语预览重算进行中（重算在后台执行，界面不冻结）。
     @Published private(set) var isRecomputingBilingual = false
+    /// 确认提交模式：有可应用的无损逐字合并预览时默认 `.mergeWordTimings`，否则 `.replaceBinding`。
+    @Published private(set) var commitMode: ImportCommitMode = .replaceBinding
+    /// 是否保留源文档内置译文（默认 true；每次新会话/重新 ingest 随预览复位）。
+    @Published private(set) var includeEmbeddedTranslations = true
+    /// 是否保留源文档内置注音（默认 true；每次新会话/重新 ingest 随预览复位）。
+    @Published private(set) var includeEmbeddedPronunciations = true
     /// 在线获取的译文状态，独立于用户是否选择导入译文。
     @Published private(set) var fetchedTranslationStatus: BilingualLRCTranslationStatus?
     /// 在线/联网获取阶段的额外提示与警告（如正文截断、剥离时间戳、纯文本译文未对齐等）。
@@ -56,7 +62,7 @@ final class ImportFlowModel: ObservableObject {
     let store: GRDBLyricsStore
     let isMock: Bool
     private(set) var aiStudyDraftCache = AIStudyPreviewCache()
-    private let service: ImportWorkflowService
+    let service: ImportWorkflowService
     /// 代序号：取消/重开/新操作使旧异步结果失效。
     private var generation = 0
     /// 宿主的保存后刷新同样核对此代次，避免新导入期间被旧完成任务抢回跟随。
@@ -94,17 +100,11 @@ final class ImportFlowModel: ObservableObject {
         preferredBilingualMode: BilingualMode? = nil,
         warnings: [String] = []
     ) async {
-        generation += 1
-        let currentGeneration = generation
-        target = newTarget
-        phase = fetchedLyrics == nil ? .idle : .loadingPreview
-        alertMessage = nil
-        existingForTarget = nil
-        lastReady = nil
-        pastedText = ""
-        resetBilingualUIState()
-        fetchedWarnings = fetchedLyrics == nil ? [] : warnings
-        aiStudyDraftCache = AIStudyPreviewCache()
+        let currentGeneration = beginSessionReset(
+            target: newTarget,
+            loadingPreview: fetchedLyrics != nil,
+            warnings: fetchedLyrics == nil ? [] : warnings
+        )
         do {
             try await service.openImportSession(target: newTarget, provenance: provenance)
             guard currentGeneration == generation else { return }
@@ -121,14 +121,47 @@ final class ImportFlowModel: ObservableObject {
             guard currentGeneration == generation else { return }
             existingForTarget = existing
         } catch {
-            guard currentGeneration == generation else { return }
-            phase = .idle
-            alertMessage = ErrorText.describe(error)
+            failSessionOpen(error, generation: currentGeneration)
         }
     }
 
+    func beginSessionReset(
+        target newTarget: ImportSessionTarget,
+        loadingPreview: Bool,
+        warnings: [String]
+    ) -> Int {
+        generation += 1
+        let currentGeneration = generation
+        target = newTarget
+        phase = loadingPreview ? .loadingPreview : .idle
+        alertMessage = nil
+        existingForTarget = nil
+        lastReady = nil
+        pastedText = ""
+        resetBilingualUIState()
+        fetchedWarnings = warnings
+        aiStudyDraftCache = AIStudyPreviewCache()
+        return currentGeneration
+    }
+
+    func failSessionOpen(_ error: Error, generation currentGeneration: Int) {
+        guard currentGeneration == generation else { return }
+        phase = .idle
+        alertMessage = ErrorText.describe(error)
+    }
+
+    func completeFetchedPreview(
+        _ preview: ImportPreview,
+        existing: ExistingBindingInfo?,
+        translationStatus: BilingualLRCTranslationStatus
+    ) {
+        existingForTarget = existing
+        fetchedTranslationStatus = translationStatus
+        applyReadyPreview(preview, existing: existing)
+    }
+
     /// 有已配对的在线译文或预选双语模式时，先完成双语映射，再展示可确认的预览。
-    private func ingestFetchedLyrics(
+    func ingestFetchedLyrics(
         _ lyrics: BilingualLRCSynthesis,
         preferredBilingualMode: BilingualMode?,
         generation currentGeneration: Int
@@ -161,10 +194,7 @@ final class ImportFlowModel: ObservableObject {
                 }
             }
         }
-        existingForTarget = existing
-        fetchedTranslationStatus = status
-        lastReady = (preview, existing)
-        phase = .ready(preview, existing: existing)
+        completeFetchedPreview(preview, existing: existing, translationStatus: status)
     }
 
     private func applyPreferredBilingualMode(
@@ -204,8 +234,7 @@ final class ImportFlowModel: ObservableObject {
             // 确认页再次核实「将被替换」的现状（ingest 失败后重选文件同样有效）。
             let existing = try? await service.existingBindingInfo()
             guard currentGeneration == generation else { return }
-            lastReady = (preview, existing)
-            phase = .ready(preview, existing: existing)
+            applyReadyPreview(preview, existing: existing)
         } catch {
             guard currentGeneration == generation else { return }
             // 解析/读取失败：回到选择文件状态，用户可直接重选（会话保持打开）。
@@ -219,7 +248,7 @@ final class ImportFlowModel: ObservableObject {
     func ingestPastedText() async {
         let text = pastedText
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            alertMessage = "粘贴内容为空：请先粘贴歌词文本（LRC 或纯文本）。"
+            alertMessage = "粘贴内容为空：请先粘贴歌词文本（支持 LRC、TTML、YRC、明文 QRC/KRC 或纯文本）。"
             return
         }
         generation += 1
@@ -233,8 +262,7 @@ final class ImportFlowModel: ObservableObject {
             guard currentGeneration == generation else { return }
             let existing = try? await service.existingBindingInfo()
             guard currentGeneration == generation else { return }
-            lastReady = (preview, existing)
-            phase = .ready(preview, existing: existing)
+            applyReadyPreview(preview, existing: existing)
         } catch {
             guard currentGeneration == generation else { return }
             // 解析失败：回到输入状态，已粘贴文本保留，用户可修改后重试。
@@ -264,8 +292,10 @@ final class ImportFlowModel: ObservableObject {
             let cache = aiStudyDraftCache
             let confirmation = try await service.confirmImport()
             guard currentGeneration == generation else { return }
-            await cache.persist(in: store, for: confirmation.document.id)
-            guard currentGeneration == generation else { return }
+            if !confirmation.didMergeWordTimings {
+                await cache.persist(in: store, for: confirmation.document.id)
+                guard currentGeneration == generation else { return }
+            }
             phase = .succeeded(confirmation)
             onDidConfirm?(confirmation, openTapSyncAfterSave)
         } catch {
@@ -357,7 +387,13 @@ final class ImportFlowModel: ObservableObject {
         guard currentGeneration == generation else { return }
         isRecomputingBilingual = false
         guard let preview else { return }
-        let existing = lastReady?.existing
+        applyReadyPreview(preview, existing: lastReady?.existing)
+    }
+
+    func applyReadyPreview(_ preview: ImportPreview, existing: ExistingBindingInfo?) {
+        commitMode = preview.commitMode
+        includeEmbeddedTranslations = preview.includeEmbeddedTranslations
+        includeEmbeddedPronunciations = preview.includeEmbeddedPronunciations
         lastReady = (preview, existing)
         phase = .ready(preview, existing: existing)
     }
@@ -366,8 +402,22 @@ final class ImportFlowModel: ObservableObject {
     private func resetBilingualUIState() {
         bilingualMode = .off
         isRecomputingBilingual = false
+        commitMode = .replaceBinding
+        includeEmbeddedTranslations = true
+        includeEmbeddedPronunciations = true
         fetchedTranslationStatus = nil
         fetchedWarnings = []
+    }
+
+    /// 切换导入提交模式（仅补充逐字时间轴 / 替换为新歌词）；带代序号防竞态。
+    func setCommitMode(_ mode: ImportCommitMode) async {
+        guard commitMode != mode, !isRecomputingBilingual else { return }
+        guard case .ready = phase else { return }
+        generation += 1
+        let currentGeneration = generation
+        let preview = await service.setCommitMode(mode)
+        guard currentGeneration == generation, let preview else { return }
+        applyReadyPreview(preview, existing: lastReady?.existing)
     }
 
     // MARK: - 文件读取（后台）
@@ -385,51 +435,30 @@ final class ImportFlowModel: ObservableObject {
     }
 }
 
-// MARK: - 预览期 AI 学习增强
+// MARK: - 预览期内置译注开关
 
 extension ImportFlowModel {
-    func currentDraftDocumentForStudy() async -> LyricDocument? {
-        await service.currentDraftDocumentForStudy()
+    /// 切换是否保留源文档自带的内置译文（TTML/KRC 等）。
+    func setIncludeEmbeddedTranslations(_ include: Bool) async {
+        guard !isRecomputingBilingual, includeEmbeddedTranslations != include else { return }
+        includeEmbeddedTranslations = include
+        guard case .ready = phase else { return }
+        generation += 1
+        let currentGeneration = generation
+        let preview = await service.setIncludeEmbeddedTranslations(include)
+        guard currentGeneration == generation, let preview else { return }
+        applyReadyPreview(preview, existing: lastReady?.existing)
     }
 
-    func applyAIStudyPreview(
-        items: [AIStudyPreviewLine],
-        task: AIStudyBatchTaskKind,
-        modelName: String?,
-        expectedDocument: LyricDocument,
-        expectedGeneration: Int
-    ) async throws {
-        guard expectedGeneration == generation, case .ready = phase else {
-            throw AIStudyWorkflowError.cancelled
-        }
-
-        var pronunciations: [UUID: LinePronunciation] = [:]
-        var translations: [UUID: Translation] = [:]
-        var language = LyricsSyncConstants.translationLanguage
-        switch task {
-        case .pronunciation(let style):
-            pronunciations = AIStudyWorkflowService.mergedPronunciations(
-                in: expectedDocument, items: items, style: style, modelName: modelName
-            )
-        case .translation(let targetLanguage):
-            language = targetLanguage
-            translations = AIStudyWorkflowService.mergedTranslations(
-                in: expectedDocument, items: items, language: targetLanguage
-            )
-        }
-
-        guard !Task.isCancelled, let updatedPreview = await service.applyStudyAnnotations(
-            pronunciations: pronunciations,
-            translations: translations,
-            language: language,
-            expectedDocument: expectedDocument
-        ) else {
-            throw AIStudyWorkflowError.editingError(.storeRejection("导入草稿已改变，请重新打开 AI 预览。"))
-        }
-        guard expectedGeneration == generation, case let .ready(_, existing) = phase else {
-            throw AIStudyWorkflowError.cancelled
-        }
-        lastReady = (updatedPreview, existing)
-        phase = .ready(updatedPreview, existing: existing)
+    /// 切换是否保留源文档自带的内置注音（TTML/KRC 等）。
+    func setIncludeEmbeddedPronunciations(_ include: Bool) async {
+        guard !isRecomputingBilingual, includeEmbeddedPronunciations != include else { return }
+        includeEmbeddedPronunciations = include
+        guard case .ready = phase else { return }
+        generation += 1
+        let currentGeneration = generation
+        let preview = await service.setIncludeEmbeddedPronunciations(include)
+        guard currentGeneration == generation, let preview else { return }
+        applyReadyPreview(preview, existing: lastReady?.existing)
     }
 }

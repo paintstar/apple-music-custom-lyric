@@ -88,9 +88,10 @@ public enum LyricsMatchRanker {
     private static let suspectedRomajiPenalty = 55
 
     // 固定版本标签规则，只识别标题中的明确标记，不根据歌手或专辑推断。
-    // 「伴奏」需独立成段；「伴奏版」可紧接歌名；英文按完整单词识别，可接「版」。
+    // 「伴奏」需位于段首（允许常见明确伴奏前缀修饰词）并结束于段尾；
+    // 「伴奏版」可紧接歌名；英文按完整单词识别，可接「版」。
     private static let instrumentalVersionPatterns = [
-        #"(?:^|[\s\p{P}])伴奏(?=$|[\s\p{P}])"#,
+        #"(?:^|[\s\p{P}])(?:和声|和聲|纯|純|消音|官方|原版|钢琴|鋼琴|吉他|乐器|樂器|卡拉ok|ktv|dj)?\s*伴奏(?=$|[\s\p{P}])"#,
         #"伴奏\s*版(?=$|[\s\p{P}])"#,
         #"(?<![\p{L}\p{N}_])instrument(?:al)?(?:\s*版)?(?![\p{L}\p{N}_])"#
     ]
@@ -144,7 +145,8 @@ public enum LyricsMatchRanker {
                 durationMs: candidate.durationMs,
                 aliases: candidate.aliases,
                 hasSyncedLyrics: nil,
-                isSuspectedRomajiLyrics: false
+                isSuspectedRomajiLyrics: false,
+                forbidsAutoHigh: false
             ),
             query: query
         )
@@ -157,6 +159,7 @@ public enum LyricsMatchRanker {
         let aliases: [String]
         let hasSyncedLyrics: Bool?
         let isSuspectedRomajiLyrics: Bool
+        let forbidsAutoHigh: Bool
     }
 
     /// 多源共享的核心打分实现；`hasSyncedLyrics == false` 时阻断自动高置信并限制置信度最高为 `.medium`，
@@ -200,12 +203,14 @@ public enum LyricsMatchRanker {
         // 自动落位门槛：
         // 1) 歌名精确 + 歌手精确 + 时长不冲突（未知视为通过）；
         // 2) 标题或歌手任一使用跨文字音译匹配（另一项精确或音译）+ 双方时长均已知且差值 ≤3s。
-        // 明确无时间轴的纯文本歌词或疑似日语罗马音歌词一律不得自动落位。
+        // 明确无时间轴的纯文本歌词、疑似日语罗马音歌词，以及明确禁用自动落位的来源（如 AMLL 逐字库）一律不得自动落位。
         let exactAutoEligible = titleMatch.exact && artistMatch.exact && !durationConflicts
         let transliterationAutoEligible = (titleMatch.exact || titleMatch.transliteration)
             && (artistMatch.exact || artistMatch.transliteration)
             && durationCloseConfirmed
-        let allowsAutoHigh = (input.hasSyncedLyrics != false) && !input.isSuspectedRomajiLyrics
+        let allowsAutoHigh = !input.forbidsAutoHigh
+            && (input.hasSyncedLyrics != false)
+            && !input.isSuspectedRomajiLyrics
         let autoEligible = allowsAutoHigh && (exactAutoEligible || transliterationAutoEligible)
 
         let confidence: MatchConfidence

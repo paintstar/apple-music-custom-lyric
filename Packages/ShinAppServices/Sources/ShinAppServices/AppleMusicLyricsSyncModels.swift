@@ -27,6 +27,7 @@ public struct AppleMusicTrackSyncItemResult: Sendable, Equatable, Identifiable {
         case written(cloudStatus: MusicTrackCloudStatus)
         case alreadyUpToDate(cloudStatus: MusicTrackCloudStatus)
         case skippedExistingLyrics(existingPreview: String, cloudStatus: MusicTrackCloudStatus)
+        case skippedPotentialAppleLyrics(cloudStatus: MusicTrackCloudStatus)
         case skippedNoPersistentID
         case trackNotInLibrary
         case rejectedByMusic(cloudStatus: MusicTrackCloudStatus, detail: String)
@@ -95,6 +96,13 @@ public struct AppleMusicDocumentSyncReport: Sendable, Equatable {
         }
     }
 
+    public var skippedPotentialAppleLyricsCount: Int {
+        items.reduce(0) { count, item in
+            if case .skippedPotentialAppleLyrics = item.outcome { return count + 1 }
+            return count
+        }
+    }
+
     public var trackNotInLibraryCount: Int {
         items.reduce(0) { count, item in
             if case .trackNotInLibrary = item.outcome { return count + 1 }
@@ -126,9 +134,29 @@ public struct AppleMusicDocumentSyncReport: Sendable, Equatable {
         }
     }
 
-    /// 所有 `.skippedExistingLyrics` 冲突项对应的 `trackKey` 列表。
+    /// 所有因曲目属于 Apple Music 曲库或未知云状态、可能自带官方歌词而跳过的结果项（按执行顺序）。
+    public var potentialAppleLyricsConflicts: [AppleMusicTrackSyncItemResult] {
+        items.filter { item in
+            if case .skippedPotentialAppleLyrics = item.outcome { return true }
+            return false
+        }
+    }
+
+    /// 所有需要用户显式确认覆盖的冲突项（按原顺序包含已有自定义歌词与可能自带 Apple 官方歌词）。
+    public var confirmationConflicts: [AppleMusicTrackSyncItemResult] {
+        items.filter { item in
+            switch item.outcome {
+            case .skippedExistingLyrics, .skippedPotentialAppleLyrics:
+                return true
+            default:
+                return false
+            }
+        }
+    }
+
+    /// 所有需用户确认覆盖的冲突项对应的 `trackKey` 列表。
     public var conflictTrackKeys: [String] {
-        existingConflicts.map(\.trackKey)
+        confirmationConflicts.map(\.trackKey)
     }
 
     public var firstExistingConflict: AppleMusicTrackSyncItemResult? {
@@ -193,6 +221,13 @@ public struct AppleMusicBatchSyncReport: Sendable, Equatable {
         }
     }
 
+    public var skippedPotentialAppleLyricsCount: Int {
+        items.reduce(0) { count, item in
+            if case .skippedPotentialAppleLyrics = item.outcome { return count + 1 }
+            return count
+        }
+    }
+
     public var trackNotInLibraryCount: Int {
         items.reduce(0) { count, item in
             if case .trackNotInLibrary = item.outcome { return count + 1 }
@@ -234,6 +269,8 @@ enum AppleMusicLyricsSyncMapper {
             return .alreadyUpToDate(cloudStatus: cloudStatus)
         case let .skippedExistingLyrics(existingPreview, cloudStatus):
             return .skippedExistingLyrics(existingPreview: existingPreview, cloudStatus: cloudStatus)
+        case .skippedPotentialAppleLyrics(let cloudStatus):
+            return .skippedPotentialAppleLyrics(cloudStatus: cloudStatus)
         case .trackNotInLibrary:
             return .trackNotInLibrary
         case let .rejectedByMusic(cloudStatus, detail):

@@ -71,7 +71,7 @@ public enum LyricsTextQualityInspector {
         #"^\s*\[(?:intro|outro|verse|chorus|pre-chorus|post-chorus|bridge|hook|interlude|"#
         + #"solo|instrumental|refrain|coda|ending|break|rap|spoken|guitar\s+solo|piano\s+solo)"#
         + #"(?:[\s:#-][^\]]*)?\]\s*$"#
-    /// 常见制作/演职员署名行（仅在罗马音检测前过滤，避免长串中文演职员块抬高汉字占比导致漏检）。
+    /// 常见制作/演职员署名行（罗马音检测与预览提取时优先跳过，避免署名块干扰判断或占满预览）。
     private static let creditLinePattern =
         #"^\s*(?:作词|作詞|作曲|编曲|編曲|演唱|歌手|制作人|制作|製作|监制|監製|和声|和聲|"#
         + #"吉他|贝斯|貝斯|鼓|键盘|鍵盤|弦乐|弦樂|录音|錄音|混音|母带|母帶|统筹|統籌|"#
@@ -98,20 +98,21 @@ public enum LyricsTextQualityInspector {
     /// 优先使用 `syncedLyrics`，若清洗后无有效正文行则回退清洗 `plainLyrics`。
     public static func inspect(
         syncedLyrics: String?,
-        plainLyrics: String?
+        plainLyrics: String?,
+        format: OnlineLyricsPayload.Format? = nil
     ) -> LyricsTextInspection {
         let cleanedLines: [String]
         if let synced = syncedLyrics {
-            let syncedLines = extractCleanedLines(from: synced, limit: nil)
+            let syncedLines = extractCleanedLines(from: synced, format: format, limit: nil)
             if !syncedLines.isEmpty {
                 cleanedLines = syncedLines
             } else if let plain = plainLyrics {
-                cleanedLines = extractCleanedLines(from: plain, limit: nil)
+                cleanedLines = extractCleanedLines(from: plain, format: format, limit: nil)
             } else {
                 cleanedLines = []
             }
         } else if let plain = plainLyrics {
-            cleanedLines = extractCleanedLines(from: plain, limit: nil)
+            cleanedLines = extractCleanedLines(from: plain, format: format, limit: nil)
         } else {
             cleanedLines = []
         }
@@ -137,32 +138,64 @@ public enum LyricsTextQualityInspector {
         )
     }
 
-    /// 清洗歌词文本：统一换行与 BOM、跳过元数据与纯段落标签行、剥离时间标签并过滤空/纯符号间奏占位行。
+    /// 清洗歌词文本：自动识别 TTML / YRC / LRC，统一换行与 BOM、跳过元数据与纯段落标签行、
+    /// 剥离时间/富格式标签并过滤空/纯符号间奏占位行。
     public static func extractCleanedLines(from text: String) -> [String] {
-        extractCleanedLines(from: text, limit: nil)
+        extractCleanedLines(from: text, format: nil, limit: nil)
+    }
+
+    /// 按指定格式清洗歌词文本（支持 `.lrc` / `.ttml` / `.yrc`）。
+    public static func extractCleanedLines(
+        from text: String,
+        format: OnlineLyricsPayload.Format
+    ) -> [String] {
+        extractCleanedLines(from: text, format: format, limit: nil)
     }
 
     /// 提取单行摘要预览（取前 `maxLines` 行以 `" / "` 拼接，超过 `maxCharacters` 时截断并附加 `"…"`）。
     public static func previewText(
         from text: String?,
+        format: OnlineLyricsPayload.Format? = nil,
         maxLines: Int = defaultPreviewMaxLines,
         maxCharacters: Int = defaultPreviewMaxCharacters
     ) -> String? {
-        buildPreview(from: text, maxLines: maxLines, maxCharacters: maxCharacters, separator: " / ")
+        buildPreview(
+            from: text,
+            format: format,
+            maxLines: maxLines,
+            maxCharacters: maxCharacters,
+            separator: " / "
+        )
     }
 
     /// 提取悬停多行预览（取前 `maxLines` 行以 `"\n"` 拼接，超过 `maxCharacters` 时截断并附加 `"…"`）。
     public static func tooltipPreviewText(
         from text: String?,
+        format: OnlineLyricsPayload.Format? = nil,
         maxLines: Int = defaultTooltipMaxLines,
         maxCharacters: Int = defaultTooltipMaxCharacters
     ) -> String? {
-        buildPreview(from: text, maxLines: maxLines, maxCharacters: maxCharacters, separator: "\n")
+        buildPreview(
+            from: text,
+            format: format,
+            maxLines: maxLines,
+            maxCharacters: maxCharacters,
+            separator: "\n"
+        )
     }
 
-    /// 判断歌词文本是否疑似整段为拉丁字母转写的日语罗马音歌词。
+    /// 判断歌词文本是否疑似整段为拉丁字母转写的日语罗马音歌词（自动剥离 TTML XML / YRC 标签与 JSON 制作人行）。
     public static func isSuspectedJapaneseRomajiLyrics(_ text: String) -> Bool {
-        let cleanedLines = extractCleanedLines(from: text, limit: nil)
+        let cleanedLines = extractCleanedLines(from: text, format: nil, limit: nil)
+        return isSuspectedJapaneseRomaji(cleanedLines: cleanedLines)
+    }
+
+    /// 按指定格式判断歌词文本是否疑似整段为拉丁字母转写的日语罗马音歌词。
+    public static func isSuspectedJapaneseRomajiLyrics(
+        _ text: String,
+        format: OnlineLyricsPayload.Format
+    ) -> Bool {
+        let cleanedLines = extractCleanedLines(from: text, format: format, limit: nil)
         return isSuspectedJapaneseRomaji(cleanedLines: cleanedLines)
     }
 
@@ -174,37 +207,55 @@ public enum LyricsTextQualityInspector {
         var otherNonASCIILetters = 0
     }
 
-    private static func extractCleanedLines(from text: String, limit: Int?) -> [String] {
+    private static func extractCleanedLines(
+        from text: String,
+        format: OnlineLyricsPayload.Format?,
+        limit: Int?
+    ) -> [String] {
         guard !text.isEmpty else { return [] }
         if let limit, limit <= 0 {
             return []
         }
-        let normalized = text
+        let resolvedFormat = resolveFormat(for: text, requested: format)
+        switch resolvedFormat {
+        case .ttml:
+            return extractCleanedTTMLLines(from: text, limit: limit)
+        case .yrc:
+            return extractCleanedYRCLines(from: text, limit: limit)
+        case .lrc:
+            return extractCleanedLRCLines(from: text, limit: limit)
+        }
+    }
+
+    static func extractCleanedLRCLines(from text: String, limit: Int?) -> [String] {
+        let normalized = normalizeLineBreaks(in: text)
+        var result: [String] = []
+        if let limit { result.reserveCapacity(limit) }
+        for rawLine in normalized.split(separator: "\n", omittingEmptySubsequences: false) {
+            let trimmedRaw = String(rawLine).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedRaw.isEmpty, !isYRCJSONMetadataLine(trimmedRaw) else { continue }
+            let stripped = stripTimestampTags(in: trimmedRaw).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !isYRCJSONMetadataLine(stripped), shouldKeepCleanedLine(stripped) else { continue }
+            result.append(stripped)
+            if let limit, result.count >= limit { break }
+        }
+        return result
+    }
+
+    static func normalizeLineBreaks(in text: String) -> String {
+        text
             .replacingOccurrences(of: "\u{FEFF}", with: "")
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
             .replacingOccurrences(of: "\u{2028}", with: "\n")
             .replacingOccurrences(of: "\u{2029}", with: "\n")
+    }
 
-        var result: [String] = []
-        if let limit {
-            result.reserveCapacity(limit)
-        }
-        for rawLine in normalized.split(separator: "\n", omittingEmptySubsequences: false) {
-            let stripped = stripTimestampTags(in: String(rawLine))
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !stripped.isEmpty,
-                  !matchesMetadataLine(stripped),
-                  !matchesSectionTagLine(stripped),
-                  containsLetterOrNumber(stripped) else {
-                continue
-            }
-            result.append(stripped)
-            if let limit, result.count >= limit {
-                break
-            }
-        }
-        return result
+    static func shouldKeepCleanedLine(_ line: String) -> Bool {
+        !line.isEmpty
+            && !matchesMetadataLine(line)
+            && !matchesSectionTagLine(line)
+            && containsLetterOrNumber(line)
     }
 
     private static func isSuspectedJapaneseRomaji(cleanedLines: [String]) -> Bool {
@@ -265,12 +316,13 @@ public enum LyricsTextQualityInspector {
 
     private static func buildPreview(
         from text: String?,
+        format: OnlineLyricsPayload.Format?,
         maxLines: Int,
         maxCharacters: Int,
         separator: String
     ) -> String? {
         guard let text, maxLines > 0, maxCharacters > 0 else { return nil }
-        let lines = extractCleanedLines(from: text, limit: maxLines)
+        let lines = extractCleanedLines(from: text, format: format, limit: nil)
         return formatPreview(
             from: lines,
             maxLines: maxLines,
@@ -286,11 +338,11 @@ public enum LyricsTextQualityInspector {
         separator: String
     ) -> String? {
         guard maxLines > 0, maxCharacters > 0, !cleanedLines.isEmpty else { return nil }
-        let joined = cleanedLines.prefix(maxLines).joined(separator: separator)
+        let bodyLines = cleanedLines.filter { !matchesCreditLine($0) }
+        let sourceLines = bodyLines.isEmpty ? cleanedLines : bodyLines
+        let joined = sourceLines.prefix(maxLines).joined(separator: separator)
         guard joined.count > maxCharacters else { return joined }
-        if maxCharacters == 1 {
-            return "…"
-        }
+        if maxCharacters == 1 { return "…" }
         var truncated = String(joined.prefix(maxCharacters - 1))
             .trimmingCharacters(in: .whitespacesAndNewlines)
         while truncated.hasSuffix("/") {
@@ -324,13 +376,18 @@ public enum LyricsTextQualityInspector {
         return regex.firstMatch(in: line, options: [], range: range) != nil
     }
 
-    private static func stripTimestampTags(in line: String) -> String {
+    static func stripTimestampTags(in line: String) -> String {
         guard let regex = timestampTagRegex else {
             return line.replacingOccurrences(of: timestampTagPattern, with: "", options: .regularExpression)
         }
         let range = NSRange(line.startIndex..<line.endIndex, in: line)
         return regex.stringByReplacingMatches(in: line, options: [], range: range, withTemplate: "")
     }
+}
+
+// MARK: - 字符集统计与拉丁词段提取
+
+extension LyricsTextQualityInspector {
 
     private static func containsLetterOrNumber(_ text: String) -> Bool {
         text.contains { $0.isLetter || $0.isNumber }

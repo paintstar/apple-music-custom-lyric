@@ -16,6 +16,7 @@ final class AppModel: ObservableObject {
     static let pendingTrackChangeMessage = "「音乐」尚未返回切歌变化，请检查当前播放列表。"
 
     let isMock: Bool
+    let drivesMockClock: Bool
     let controller: PlaybackController
     @Published private(set) var isTerminating = false
     /// 官方音乐资料库与本机歌词库独立；首次打开浏览页时再加载。
@@ -116,6 +117,8 @@ final class AppModel: ObservableObject {
     private var subscription: PlaybackSubscriptionHandle?
     /// WindowGroup 共用模型：窗口重建/切换播放器布局不重复订阅或初始化。
     private var startupTask: Task<Void, Never>?
+    /// 仅 `--mock` 演示模式按默认采样周期驱动 Mock 时钟，退出或释放时取消。
+    var mockClockTask: Task<Void, Never>?
     private let makeLyricsDatabase: @MainActor () async throws -> LyricsDatabase.Database
     private var seekSequence = 0
     var transportSequence = 0
@@ -131,6 +134,7 @@ final class AppModel: ObservableObject {
     var lyricsStoreChangesTask: Task<Void, Never>?
     var importTask: Task<Void, Never>?
     let audioLinkImporter: any AudioLinkImporting
+    let amllClient: AMLLTTMLClient
 
     // MARK: - 构造
 
@@ -139,20 +143,25 @@ final class AppModel: ObservableObject {
         controller: PlaybackController,
         searchService: CatalogSearchService?,
         makeLyricsDatabase: (@MainActor () async throws -> LyricsDatabase.Database)? = nil,
-        audioLinkImporter: (any AudioLinkImporting)? = nil
+        audioLinkImporter: (any AudioLinkImporting)? = nil,
+        drivesMockClock: Bool = false
     ) {
         self.isMock = isMock
+        self.drivesMockClock = drivesMockClock
         self.controller = controller
         self.searchService = searchService
         self.makeLyricsDatabase = makeLyricsDatabase ?? { try await LyricsDatabase.makeStore(isMock: isMock) }
         self.audioLinkImporter = audioLinkImporter
             ?? Self.makeDefaultAudioLinkImporter(isMock: isMock, controller: controller)
         self.appUpdate = Self.makeAppUpdateModel(isMock: isMock)
+        self.amllClient = Self.makeAMLLClient(isMock: isMock)
     }
 
     deinit {
         subscription?.cancel()
         startupTask?.cancel()
+        mockClockTask?.cancel()
+        mockClockTask = nil
         searchTask?.cancel()
         debounceTask?.cancel()
         transportTask?.cancel()
@@ -181,6 +190,7 @@ final class AppModel: ObservableObject {
                 }
                 // subscribe 不承诺回放初值；已暂停的歌曲也必须立即显示。
                 self.applySnapshot(self.controller.snapshot())
+                self.startMockClockIfNeeded()
                 await self.setupLyricsServices()
                 guard !self.isTerminating, !Task.isCancelled else { return }
                 if self.setup == .loading { self.setup = .ready }
@@ -219,6 +229,7 @@ final class AppModel: ObservableObject {
         artworkStore.handleTrackChange(snapshot, controller: controller)
         applyAutomationState(snapshot: snapshot)
         lyricsCoordinator?.update(snapshot: snapshot)
+        lyricsPanel?.refreshLivePresentation()
         handleLyricsTrackChange(snapshot)
         evaluateABLoopIfNeeded(for: snapshot)
     }
@@ -319,10 +330,13 @@ final class AppModel: ObservableObject {
         let sequence = seekSequence
         let target = min(max(ms, 0), max(current.durationMs ?? ms, 0))
         pendingSeek = SeekPresentation(sequence: sequence, positionMs: target, expected: expected)
+        lyricsPanel?.refreshLivePresentation()
         playbackMessage = nil
         launchPlaybackTask { [weak self] in
             guard let self else { return }
-            defer { if self.pendingSeek?.sequence == sequence { self.pendingSeek = nil } }
+            defer {
+                if self.pendingSeek?.sequence == sequence { self.pendingSeek = nil; self.lyricsPanel?.refreshLivePresentation() }
+            }
             guard !self.isChangingTrack, sequence == self.seekSequence, self.isCurrentTrack(expected),
                   Self.canSeek(self.controller.snapshot(), isMock: self.isMock) else { return }
             let beforeCommand = self.controller.snapshot()
@@ -450,6 +464,8 @@ extension AppModel {
         subscription?.cancel()
         subscription = nil
         startupTask?.cancel()
+        mockClockTask?.cancel()
+        mockClockTask = nil
         searchSequence += 1
         seekSequence += 1
         transportSequence += 1

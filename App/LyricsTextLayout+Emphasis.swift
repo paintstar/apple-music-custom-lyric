@@ -5,6 +5,7 @@ import AppKit
 extension LyricsTextLayout {
     func highlight(lineIds: Set<UUID>, focusDistance: CGFloat?) -> Bool {
         guard lineIds != activeIds else { return false }
+        seedExitingKaraokeMotions(for: activeIds.subtracting(lineIds))
         let advances = focusDistance.map { advancesToNearbyGroup(from: activeIds, to: lineIds, within: $0) } ?? false
         activeIds = lineIds
         refreshEmphasis(animatingFocus: advances)
@@ -18,6 +19,7 @@ extension LyricsTextLayout {
         refreshEmphasis()
         if clozeEnabled {
             refreshClozeVisibility(forLineIds: [previousHoveredId, lineId].compactMap { $0 })
+            refreshKaraokeClozeOverlays()
         }
     }
 
@@ -41,7 +43,7 @@ extension LyricsTextLayout {
     }
 
     /// 计算目标亮度并启动过渡（或直接应用终值）。
-    private func refreshEmphasis(animatingFocus: Bool? = nil) {
+    func refreshEmphasis(animatingFocus: Bool? = nil) {
         let currentIndices = activeIds.compactMap { rowIndices[$0] }
         var next: Set<Int> = []
         if let anchor = currentIndices.min() {
@@ -51,17 +53,23 @@ extension LyricsTextLayout {
         next.formUnion(currentIndices)
         if let hoveredId, let index = rowIndices[hoveredId] { next.insert(index) }
 
+        let canUseKaraokeBase = karaokeHighlightEnabled && hasKaraokeProgressData && !textView.hasTextSelection
         // 移出邻近范围的行回到底色；保留正在呈现的亮度和速度以接续快速换句。
         for index in emphasizedIndices.union(next).union(emphasisMotions.keys) {
             let row = rows[index]
             let current = activeIds.contains(row.id)
             let hovered = row.id == hoveredId
             let distance = currentIndices.map { abs(index - $0) }.min() ?? Int.max
+            let currentOriginal = (canUseKaraokeBase && row.hasWordSpans)
+                ? Self.karaokeUnplayedOpacity(isBackground: row.isBackground)
+                : (row.isBackground ? 0.82 : 1.0)
             let original: Double = next.contains(index)
-                ? (current ? 1 : max(hovered ? 0.88 : 0, LyricsTypography.opacity(distance: distance)))
+                ? (current ? currentOriginal : max(hovered ? 0.88 : 0, LyricsTypography.opacity(distance: distance)))
                 : (row.timed ? 0.35 : 0.3)
-            let pronunciation = current ? 0.96 : (hovered ? 0.78 : 0.60)
-            let translation = next.contains(index) ? (current ? 0.92 : (hovered ? 0.75 : 0.5)) : 0.45
+            let currentPronunciation = row.isBackground ? 0.82 : 0.96
+            let pronunciation = current ? currentPronunciation : (hovered ? 0.78 : 0.60)
+            let currentTranslation = row.isBackground ? 0.78 : 0.92
+            let translation = next.contains(index) ? (current ? currentTranslation : (hovered ? 0.75 : 0.5)) : 0.45
             var motion = emphasisMotions[index] ?? EmphasisMotion(
                 original: LyricsScalarMotion(position: row.timed ? 0.35 : 0.3),
                 pronunciation: row.pronunciationRange == nil ? nil : LyricsScalarMotion(position: 0.60),
@@ -152,6 +160,18 @@ extension LyricsTextLayout {
                 forCharacterRange: range
             )
         }
+    }
+
+    /// 拖选或取消选区时立即同步活跃行底层亮度（选区态恢复均匀全亮，取消选区即刻恢复逐字未唱底色）。
+    func refreshEmphasisForSelectionChange() {
+        refreshEmphasis()
+        for id in activeIds {
+            guard let index = rowIndices[id], var motion = emphasisMotions[index] else { continue }
+            motion.original.finish()
+            emphasisMotions[index] = motion
+            paint(index: index, motion: motion)
+        }
+        textView.needsDisplay = true
     }
 
     func reapplyEmphasisColors() {

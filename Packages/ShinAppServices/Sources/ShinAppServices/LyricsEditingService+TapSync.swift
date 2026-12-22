@@ -29,7 +29,61 @@ extension LyricsEditingService {
             guard let index = Self.lineIndex(of: lineId, in: document) else {
                 throw LyricsEditingError.lineNotFound(lineId: lineId)
             }
-            document.lines[index].startMs = startMs
+            Self.applyStartMs(startMs, to: &document.lines[index])
         }
+    }
+
+    /// 按起始时间变更规则同步维护 `startMs`、`endMs` 与 `wordSpans`：
+    /// - `newStartMs == nil`：同步清零 `endMs = nil`、`wordSpans = nil`；
+    /// - `oldStartMs != nil && newStartMs != nil`：按 `delta = newStartMs - oldStartMs` 对 `endMs`
+    ///   与全部 `wordSpans` 做溢出检查刚性平移；若全部无溢出且 `>= 0`（且 `endMs >= newStartMs`）
+    ///   则保留平移结果，否则安全清零降级为行级；
+    /// - `oldStartMs == nil && newStartMs != nil`：保持 `endMs = nil`、`wordSpans = nil`。
+    static func applyStartMs(_ newStartMs: Int64?, to line: inout LyricLine) {
+        let oldStartMs = line.startMs
+        line.startMs = newStartMs
+        guard let newStartMs, let oldStartMs else {
+            line.endMs = nil
+            line.wordSpans = nil
+            return
+        }
+        guard oldStartMs != newStartMs else { return }
+        let (delta, deltaOverflow) = newStartMs.subtractingReportingOverflow(oldStartMs)
+        guard !deltaOverflow,
+              let shiftedEnd = shiftedEndMs(line.endMs, by: delta, minimum: newStartMs),
+              let shiftedSpans = shiftedWordSpans(line.wordSpans, by: delta) else {
+            line.endMs = nil
+            line.wordSpans = nil
+            return
+        }
+        line.endMs = shiftedEnd
+        line.wordSpans = shiftedSpans
+    }
+
+    private static func shiftedEndMs(_ endMs: Int64?, by delta: Int64, minimum: Int64) -> Int64?? {
+        guard let endMs else { return .some(nil) }
+        let (shifted, overflow) = endMs.addingReportingOverflow(delta)
+        guard !overflow, shifted >= 0, shifted >= minimum else { return nil }
+        return .some(shifted)
+    }
+
+    private static func shiftedWordSpans(_ spans: [LyricWordSpan]?, by delta: Int64) -> [LyricWordSpan]?? {
+        guard let spans else { return .some(nil) }
+        var shifted: [LyricWordSpan] = []
+        shifted.reserveCapacity(spans.count)
+        for span in spans {
+            let (newStart, startOverflow) = span.startMs.addingReportingOverflow(delta)
+            let (newEnd, endOverflow) = span.endMs.addingReportingOverflow(delta)
+            guard !startOverflow, !endOverflow, newStart >= 0, newEnd >= newStart else {
+                return nil
+            }
+            shifted.append(LyricWordSpan(
+                utf16Location: span.utf16Location,
+                utf16Length: span.utf16Length,
+                startMs: newStart,
+                endMs: newEnd
+            ))
+        }
+        return .some(shifted)
     }
 }

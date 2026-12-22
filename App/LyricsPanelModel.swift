@@ -46,6 +46,13 @@ final class LyricsPanelModel: ObservableObject {
     struct ScrollAnchorRequest: Equatable {
         let requestId: UUID
         let lineId: UUID
+        let prefersWaitingSlot: Bool
+
+        init(requestId: UUID, lineId: UUID, prefersWaitingSlot: Bool = true) {
+            self.requestId = requestId
+            self.lineId = lineId
+            self.prefersWaitingSlot = prefersWaitingSlot
+        }
     }
 
     /// 偏移调整步长：0.1 秒。
@@ -55,8 +62,17 @@ final class LyricsPanelModel: ObservableObject {
     /// 同步显示状态（当前组/无当前行/清屏/无内容 + 当前用户延迟）。
     /// 仅当前组变化时由协调器推送更新。
     @Published private(set) var syncDisplay: PlaybackLyricsDisplay = .empty
+    @Published private(set) var displayedCurrentLineIds: [UUID]?
+    @Published private(set) var displayedWaitingInterval: LyricsWaitingInterval?
+    @Published private(set) var karaokeWakeCount: UInt64 = 0
     @Published private(set) var browseMode: BrowseMode = .follow
     @Published private(set) var scrollRequest: ScrollAnchorRequest?
+    var livePlaybackState: (() -> LivePlaybackState)?
+    var hasLivePresentationOverride = false
+    var livePresentationTask: Task<Void, Never>?
+    var livePresentationGeneration: UInt64 = 0
+    var reduceMotionEnabled = false
+    var lastAppliedScrollTarget: ScrollTarget?
     @Published var documentOccurrences: [VocabularyOccurrence] = []
     var abLoopEvaluator = LyricsABLoopEvaluator()
     @Published private(set) var activeABLoop: LyricsABLoopTarget?
@@ -79,11 +95,12 @@ final class LyricsPanelModel: ObservableObject {
     var marksSequence = 0
     var marksTask: Task<Void, Never>?
     private var requestedTrackEpoch: Int?
-    private var visibleAreas: Set<UUID> = []
+    var visibleAreas: Set<UUID> = []
     private var activeGestures: Set<UUID> = []
     private var manualResumeTask: Task<Void, Never>?
     private var manualResumeGeneration = 0
-    private var scrollableLineIds: Set<UUID> = []
+    var scrollableLineIds: Set<UUID> = []
+    var backgroundLineIds: Set<UUID> = []
     private let defaults: UserDefaults
     private let manualResumeDelayOverride: Duration?
     private let monotonicTime: @MainActor () -> TimeInterval
@@ -115,6 +132,9 @@ final class LyricsPanelModel: ObservableObject {
     func attach(coordinator: PlaybackLyricsCoordinator) {
         self.coordinator = coordinator
         apply(display: coordinator.currentDisplay())
+        if livePlaybackState == nil {
+            syncDisplayedFallbackFromSyncDisplay()
+        }
     }
 
     // MARK: - 关联状态
@@ -130,10 +150,12 @@ final class LyricsPanelModel: ObservableObject {
         let currentSequence = sequence
         cancelManualResume()
         if displayedTrackKey != trackKey || requestedTrackEpoch != trackEpoch {
+            resetLivePresentation(clearOverride: false)
             lastReadingActivityAt = nil
             browseMode = isAutoScrollSuspended ? .manual : .follow
             scrollRequest = nil
             scrollableLineIds = []
+            backgroundLineIds = []
             clearABLoop()
         }
         requestedTrackEpoch = trackEpoch
@@ -143,6 +165,7 @@ final class LyricsPanelModel: ObservableObject {
             newTrackKey: trackKey
         )
         guard let trackKey else {
+            resetLivePresentation(clearOverride: true)
             state = .noTrack
             displayedTrackKey = nil
             displayedTrackEpoch = nil
@@ -151,6 +174,7 @@ final class LyricsPanelModel: ObservableObject {
             return
         }
         guard let service else {
+            resetLivePresentation(clearOverride: true)
             state = .unavailable("本地歌词库不可用，无法读写歌词。")
             clearStudyMarks()
             clearABLoop()
@@ -158,6 +182,7 @@ final class LyricsPanelModel: ObservableObject {
         }
         switch decision {
         case let .retainAndLoad(content):
+            resetLivePresentation(clearOverride: false)
             state = .transitioning(
                 retained: content.document,
                 retainedUntimedOnly: content.isUntimedOnly
@@ -165,6 +190,7 @@ final class LyricsPanelModel: ObservableObject {
             clearStudyMarks()
         case let .loadDirectly(keepCurrentWhileLoading):
             if !keepCurrentWhileLoading {
+                resetLivePresentation(clearOverride: true)
                 state = .loading
                 clearStudyMarks()
             }
@@ -201,6 +227,7 @@ final class LyricsPanelModel: ObservableObject {
         switch resolved {
         case .unbound:
             scrollableLineIds = []
+            backgroundLineIds = []
             state = .unbound
             displayedTrackKey = trackKey
             clearStudyMarks()
@@ -210,6 +237,7 @@ final class LyricsPanelModel: ObservableObject {
             )
         case let .untimedOnly(document):
             scrollableLineIds = []
+            backgroundLineIds = []
             state = .untimedOnly(document: document)
             displayedTrackKey = trackKey
             reloadStudyMarks()
@@ -221,6 +249,7 @@ final class LyricsPanelModel: ObservableObject {
             )
         case let .available(document, binding):
             scrollableLineIds = Set(document.lines.map(\.id))
+            backgroundLineIds = Set(document.lines.filter { $0.isBackground == true }.map(\.id))
             state = .ready(document: document)
             displayedTrackKey = trackKey
             reloadStudyMarks()
@@ -236,10 +265,16 @@ final class LyricsPanelModel: ObservableObject {
         if trackChanged || currentDocumentId != previousDocumentId, !isAutoScrollSuspended {
             browseMode = .follow
             if syncDisplay != display { syncDisplay = display }
+            if livePlaybackState == nil { syncDisplayedFallbackFromSyncDisplay() }
             scrollRequest = nil
+            lastAppliedScrollTarget = nil
             reanchorIfFollowing()
         } else {
+            let previousSync = syncDisplay
             apply(display: display)
+            if livePlaybackState != nil, display == previousSync {
+                refreshLivePresentation()
+            }
             if browseMode == .manual { scheduleManualResume() }
         }
     }
@@ -275,6 +310,8 @@ final class LyricsPanelModel: ObservableObject {
         guard isAutoScrollSuspended != suspended else { return }
         isAutoScrollSuspended = suspended
         cancelManualResume()
+        cancelLivePresentation()
+        lastAppliedScrollTarget = nil
         scrollRequest = nil
         if suspended {
             browseMode = .manual
@@ -296,6 +333,8 @@ final class LyricsPanelModel: ObservableObject {
         activeGestures.remove(id)
         if visibleAreas.isEmpty {
             cancelManualResume()
+            cancelLivePresentation()
+            lastAppliedScrollTarget = nil
         } else if browseMode == .manual {
             scheduleManualResume()
         }
@@ -304,26 +343,6 @@ final class LyricsPanelModel: ObservableObject {
     func setManualInteractionActive(_ active: Bool, in areaId: UUID) {
         if active { activeGestures.insert(areaId) } else { activeGestures.remove(areaId) }
         enterManualBrowsing()
-    }
-
-    /// 协调器的显示状态变化回调入口（AppModel 桥接主线程后调用）。
-    /// 仅当前组变化时才产生新的滚动定位请求；编辑器打开期间全部挂起。
-    /// 过渡期间显示的是旧曲目文档，不按新曲目的当前组滚动。
-    func apply(display: PlaybackLyricsDisplay) {
-        guard !isTransitioning, display != syncDisplay else { return }
-        // 曲目切换先清空协调器，关联刷新随后进入过渡态。旧正文继续使用原有偏移和位置。
-        if case .ready = state, case .idle = display.content { return }
-        let previous = syncDisplay
-        syncDisplay = display
-        guard !isAutoScrollSuspended else { return }
-        let previousAnchor = scrollAnchor(for: previous)
-        if let anchor = scrollAnchor(for: display),
-           anchor != previousAnchor || display.waitingInterval != previous.waitingInterval {
-            requestScroll(to: anchor)
-        } else if scrollAnchor(for: display) == nil, previousAnchor != nil {
-            // 短清屏没有展示锚点；清掉旧请求，偏移重排时也不能滚向已收起的空白行。
-            scrollRequest = nil
-        }
     }
 
     // MARK: - 切歌过渡
@@ -348,48 +367,24 @@ final class LyricsPanelModel: ObservableObject {
     func enterManualBrowsing() {
         guard !isTransitioning, !isAutoScrollSuspended else { return }
         if browseMode != .manual { browseMode = .manual }
+        resetLivePresentation(clearOverride: false)
         scrollRequest = nil
         lastReadingActivityAt = monotonicTime()
         scheduleManualResume()
     }
 
-    /// 当前是否具备可跳转的播放锚点行（当前句或间奏等待锚点）。
-    var canReturnToCurrentLine: Bool {
-        guard currentDocumentId != nil, !isAutoScrollSuspended, !isTransitioning,
-              let anchor = scrollAnchor(for: syncDisplay) else { return false }
-        return scrollableLineIds.contains(anchor)
+    func updateLiveDisplayedState(lineIds: [UUID]?, waitingInterval: LyricsWaitingInterval?, hasOverride: Bool) {
+        hasLivePresentationOverride = hasOverride
+        if displayedCurrentLineIds != lineIds { displayedCurrentLineIds = lineIds }
+        if displayedWaitingInterval != waitingInterval { displayedWaitingInterval = waitingInterval }
     }
 
-    /// 恢复跟随并立即定位当前组；编辑期间不抢焦点。
-    func resumeFollowing() {
-        guard !isAutoScrollSuspended, !isTransitioning else { return }
-        cancelManualResume()
-        browseMode = .follow
-        reanchorIfFollowing()
-    }
+    func setSyncDisplay(_ display: PlaybackLyricsDisplay) { syncDisplay = display }
+    func setBrowseMode(_ mode: BrowseMode) { browseMode = mode }
+    func bumpKaraokeWakeCount() { karaokeWakeCount &+= 1 }
+    func setScrollRequest(_ request: ScrollAnchorRequest?) { scrollRequest = request }
 
-    /// 窗口尺寸变化：仅在 FOLLOW 下重新定位；MANUAL 不打扰阅读。
-    func reanchorIfFollowing() {
-        guard browseMode == .follow else { return }
-        if let anchor = scrollAnchor(for: syncDisplay) {
-            requestScroll(to: anchor)
-        }
-    }
-
-    private func scrollAnchor(for display: PlaybackLyricsDisplay) -> UUID? {
-        if let waiting = display.waitingInterval, waiting.shouldShowIndicator {
-            return waiting.anchorLineId ?? waiting.nextLineId
-        }
-        return display.currentLineIds?.first
-    }
-
-    private func requestScroll(to lineId: UUID) {
-        guard browseMode == .follow, !isAutoScrollSuspended, !isTransitioning,
-              scrollableLineIds.contains(lineId) else { return }
-        scrollRequest = ScrollAnchorRequest(requestId: UUID(), lineId: lineId)
-    }
-
-    private func cancelManualResume() {
+    func cancelManualResume() {
         manualResumeGeneration += 1
         manualResumeTask?.cancel()
         manualResumeTask = nil
@@ -432,6 +427,7 @@ final class LyricsPanelModel: ObservableObject {
 
     isolated deinit {
         manualResumeTask?.cancel()
+        livePresentationTask?.cancel()
         marksTask?.cancel()
         if let readingSettingsObserver { NotificationCenter.default.removeObserver(readingSettingsObserver) }
     }

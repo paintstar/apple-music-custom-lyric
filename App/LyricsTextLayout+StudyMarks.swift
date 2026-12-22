@@ -174,7 +174,7 @@ extension LyricsTextLayout {
         for row in visible where row.hasStudyNote && !row.isBlank && row.originalRange.length > 0 {
             let badgeWidth: CGFloat = 6.5
             let badgeHeight: CGFloat = 9.0
-            let x = max(4, rightEdge - badgeWidth - 6)
+            let x = row.alignment == .right ? CGFloat(6) : max(4, rightEdge - badgeWidth - 6)
             let y = row.frame.minY + min(max(4, row.frame.height * 0.25), 10)
             let path = NSBezierPath()
             path.move(to: NSPoint(x: x, y: y))

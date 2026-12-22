@@ -4,7 +4,7 @@ import SwiftUI
 // - 播放与来源：授权状态（含「打开自动化权限设置」出口）、退出清理、Apple Music 自定义歌词同步偏好及播放诊断；
 // - 歌词获取：网易云音乐自动获取总开关、列表勾选、待确认队列与记录；
 // - AI 与学习：AI 服务商、钥匙串密钥、注音偏好与划词窗口尺寸；
-// - 歌词显示：「显示译文」「显示注音」与注音字号与主歌词和浮窗互通，非当前歌词模糊程度与主歌词和播放器互通，悬浮字号和字距与浮窗设置互通，减少动态效果跟随系统；
+// - 歌词显示：「显示译文」「显示注音」、注音字号与「逐字高亮」与主歌词和浮窗互通，非当前歌词模糊程度与主歌词和播放器互通，悬浮字号和字距与浮窗设置互通，减少动态效果跟随系统；
 // - 本地数据：保存位置、歌词资源和备份与导出。
 
 struct SettingsPageView: View {
@@ -33,6 +33,8 @@ struct SettingsPageView: View {
     private var floatingLyricsFontSize = FloatingLyricsSettings.defaultFontSize
     @AppStorage(FloatingLyricsSettings.characterSpacingPreferenceKey)
     private var floatingLyricsCharacterSpacing = FloatingLyricsSettings.defaultCharacterSpacing
+    @AppStorage(FloatingLyricsSettings.karaokeHighlightEnabledKey)
+    private var karaokeHighlightEnabled = FloatingLyricsSettings.defaultKaraokeHighlightEnabled
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @State private var selectedCategory: SettingsCategory
@@ -271,6 +273,11 @@ struct SettingsPageView: View {
                 Text("悬浮歌词字间距：\(formattedSetting(FloatingLyricsSettings.normalizedCharacterSpacing(floatingLyricsCharacterSpacing))) 点")
             }
             .help("调整字与字之间的距离，仅作用于悬浮歌词。")
+            Toggle("逐字高亮", isOn: $karaokeHighlightEnabled)
+                .help("歌词含逐字时间轴时，在主歌词面板与悬浮歌词随演唱进度逐字高亮；开启系统「减少动态效果」时自动切换为离散词段高亮")
+            Text("同时作用于主歌词面板（侧栏、完整与紧凑播放器）与悬浮歌词，仅对含逐字时间轴的歌词生效；关闭后整行常亮显示。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
             Stepper(value: $floatingLyricsUnlockDelay, in: FloatingLyricsUnlockSettings.delayRange,
                     step: FloatingLyricsUnlockSettings.delayStep) {
                 Text("悬浮歌词解锁等待：\(floatingLyricsUnlockDelay.formatted(.number.precision(.fractionLength(0...1)))) 秒")
@@ -279,7 +286,7 @@ struct SettingsPageView: View {
             Text("锁定歌词后，鼠标停在歌词上会显示可点击的锁标志；移出歌词即隐藏。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
-            Text("减少动态效果：跟随系统辅助功能设置（当前 \(reduceMotion ? "已开启：歌词滚动与高亮不做动画" : "未开启：歌词平滑滚动")）。")
+            Text("减少动态效果：跟随系统辅助功能设置（当前 \(reduceMotion ? "已开启：歌词滚动不做动画，逐字高亮切换为离散词段" : "未开启：歌词平滑滚动与逐字高亮")）。")
                 .foregroundStyle(.secondary)
         }
     }

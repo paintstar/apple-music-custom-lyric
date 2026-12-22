@@ -99,6 +99,11 @@ extension MusicLyricsWriteScript {
                     cloudStatus: cloudStatus
                 )
             )
+        case "potential_apple_lyrics":
+            return MusicLyricsWriteOutcome(
+                persistentID: persistentID,
+                status: .skippedPotentialAppleLyrics(cloudStatus: cloudStatus)
+            )
         case "write_error":
             return MusicLyricsWriteOutcome(
                 persistentID: persistentID,

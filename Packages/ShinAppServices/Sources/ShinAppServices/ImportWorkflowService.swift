@@ -32,7 +32,7 @@ public actor ImportWorkflowService {
         let diagnostics: [LyricDiagnostic]
     }
 
-    private let store: GRDBLyricsStore
+    let store: GRDBLyricsStore
     var phase: Phase = .idle
     private var target: ImportSessionTarget?
     var ingested: IngestedFile?
@@ -50,9 +50,20 @@ public actor ImportWorkflowService {
     /// 测试专用：重算提交前的挂起点（生产路径为 nil），供并发时序测试注入。
     private var bilingualRecomputePause: (@Sendable (BilingualMode) async -> Void)?
 
+    // 源文档内置双语/注音投影开关（默认均为 true；仅在投影生效文档时滤除或保留
+    // 源文档自带的 .imported 译文/注音，不破坏原始 ingested 文档，不误删预览期 AI 注解）。
+    public internal(set) var includeEmbeddedTranslations: Bool = true
+    public internal(set) var includeEmbeddedPronunciations: Bool = true
+
     // AI 学习注解预览缓存（导入确认前暂存于内存；重新 ingest 或切换双语模式时重置）。
     var studyPronunciations: [UUID: LinePronunciation] = [:]
     var studyTranslationsByLanguage: [String: [UUID: Translation]] = [:]
+
+    // 无损逐字时间轴合并状态（存在已绑定文档且新文件含 wordSpans 时自动计算预览）。
+    public internal(set) var commitMode: ImportCommitMode = .replaceBinding
+    var wordTimingMergeBaseline: WordTimingMergeBaseline?
+    var wordTimingMergePreview: WordTimingMergePreview?
+    var ingestGeneration = 0
 
     public init(store: GRDBLyricsStore) {
         self.store = store
@@ -80,6 +91,11 @@ public actor ImportWorkflowService {
         bilingualMode
     }
 
+    /// 当前生效的确认提交模式（默认：有可应用无损合并预览时为 `.mergeWordTimings`，否则 `.replaceBinding`）。
+    public func activeCommitMode() -> ImportCommitMode {
+        commitMode
+    }
+
     // MARK: - 会话生命周期
 
     /// 打开导入会话：目标歌曲身份与提示信息就此固定。
@@ -99,6 +115,7 @@ public actor ImportWorkflowService {
         target = newTarget
         provenance = newProvenance
         ingested = nil
+        ingestGeneration &+= 1
         resetBilingualState()
     }
 
@@ -107,11 +124,19 @@ public actor ImportWorkflowService {
         provenance
     }
 
-    /// 读取文件字节 → 解析 → schema 校验 → 生成预览。
+    /// 读取文件字节 → 解析 → 可选挂载 YRC 配套译注 → schema 校验 → 生成预览（含无损逐字合并预检）。
+    /// - Parameters:
+    ///   - alignedTranslatedLRC: 网易云配套 `ytlrc`（仅 `sourceFormat == .yrc` 时自动按时间戳挂载为 `.imported` 译文）。
+    ///   - alignedRomanizedLRC: 网易云配套 `yromalrc`（仅 `sourceFormat == .yrc` 时自动按时间戳挂载为 `.imported()` 注音）。
     /// - Throws: `ImportWorkflowError`。解析失败/schema 拒绝后，
     ///   会话保持 open（target 不变），已 ingest 的内容被清空，可直接重选文件。
     @discardableResult
-    public func ingest(fileData: Data, filename: String?) async throws -> ImportPreview {
+    public func ingest(
+        fileData: Data,
+        filename: String?,
+        alignedTranslatedLRC: String? = nil,
+        alignedRomanizedLRC: String? = nil
+    ) async throws -> ImportPreview {
         switch phase {
         case .idle:
             throw ImportWorkflowError.noOpenSession
@@ -120,6 +145,8 @@ public actor ImportWorkflowService {
         case .open:
             break
         }
+        ingestGeneration &+= 1
+        let myGeneration = ingestGeneration
         // 解析失败：清空旧预览（避免陈旧内容继续显示），会话保持打开。
         let result: LyricParseResult
         do {
@@ -129,18 +156,39 @@ public actor ImportWorkflowService {
             resetBilingualState()
             throw ImportWorkflowError.parseFailure(error)
         }
+        var parsedDocument = result.document
+        if parsedDocument.sourceFormat == .yrc,
+           alignedTranslatedLRC != nil || alignedRomanizedLRC != nil {
+            let attached = YRCParser.attachAlignedAnnotations(
+                to: parsedDocument,
+                translatedLRC: alignedTranslatedLRC,
+                romanizedLRC: alignedRomanizedLRC
+            )
+            parsedDocument = attached.document
+        }
         // 防御性 schema 校验：解析产物理论上有稳定 UUID，不会重复，
         // 但任何入库路径都必须过同一道校验（与 store.save 一致）。
-        let issues = LyricSchemaValidator.issues(in: result.document)
+        let issues = LyricSchemaValidator.issues(in: parsedDocument)
         guard issues.isEmpty else {
             ingested = nil
             resetBilingualState()
             throw ImportWorkflowError.schemaRejected(issues)
         }
-        let file = IngestedFile(document: result.document, diagnostics: result.diagnostics)
+        let file = IngestedFile(document: parsedDocument, diagnostics: result.diagnostics)
         ingested = file
-        // 新文件 = 新的原始解析产物：双语模式回到默认 .off，旧映射结果及 AI 注解作废。
+        // 新文件 = 新的原始解析产物：双语模式回到默认 .off，旧映射结果、合并状态及 AI 注解作废。
         resetBilingualState()
+        if parsedDocument.lines.contains(where: { $0.wordSpans?.isEmpty == false }),
+           let fixedTarget = target {
+            await refreshWordTimingMergeBaseline(
+                for: file,
+                target: fixedTarget,
+                generation: myGeneration
+            )
+        }
+        guard myGeneration == ingestGeneration, phase == .open else {
+            return makeStandalonePreview(for: file)
+        }
         return makeCurrentPreview(for: file)
     }
 
@@ -177,6 +225,7 @@ public actor ImportWorkflowService {
         }
         bilingualOutcome = mode == .off ? nil : outcome
         resetStudyAnnotations()
+        recomputeWordTimingMerge(for: file, resetCommitModeToDefault: false)
         return makeCurrentPreview(for: file)
     }
 
@@ -241,10 +290,17 @@ public actor ImportWorkflowService {
         guard let fixedTarget = target else {
             throw ImportWorkflowError.noOpenSession
         }
-        // 双语译文已在映射时挂到文档行上（source = .imported）；确认走同一条
-        // 提交路径，并合并导入预览期确认的 AI 注音与译文。
+        // 无损合并模式仅在用户显式确认路径生效（自动落位路径 onlyIfUnbound 永不改写既有文档）。
+        if !onlyIfUnbound, commitMode == .mergeWordTimings {
+            return try await commitWordTimingMerge(
+                for: file,
+                fixedTarget: fixedTarget,
+                isValid: isValid
+            )
+        }
+        // 投影生效文档（应用内置译注开关与双语映射），并合并导入预览期确认的 AI 注音与译文。
         // 在线获取路径：来源注记随文档一同落库（手动导入不产生注记）。
-        let baseDocument = bilingualOutcome?.document ?? file.document
+        let baseDocument = projectedBaseDocument(for: file)
         let studiedDocument = mergingStudyAnnotations(into: baseDocument)
         let effectiveDocument = Self.annotatedDocument(
             provenance: provenance, for: studiedDocument
@@ -318,29 +374,11 @@ public actor ImportWorkflowService {
         target = nil
         provenance = nil
         ingested = nil
+        ingestGeneration &+= 1
         resetBilingualState()
     }
 
-    // MARK: - 预览构建
-
-    /// 把来源注记写入待保存文档（在线获取路径）；手动导入原样返回。
-    /// revisionAtFetch 记录注记时刻的文档 revision，是「落位后是否经人工编辑」
-    /// 的判定基准（自动删除管线对照用）。
-    private static func annotatedDocument(
-        provenance: FetchProvenance?,
-        for document: LyricDocument
-    ) -> LyricDocument {
-        guard let provenance else { return document }
-        var annotated = document
-        let fields = provenance.metadataFields(
-            fetchedAt: LyricTimestamp.now(),
-            revisionAtFetch: document.revision
-        )
-        for (key, values) in fields {
-            annotated.metadata[key] = values
-        }
-        return annotated
-    }
+    // MARK: - 预览与状态复位
 
     /// 双语状态复位（开新会话 / 重新 ingest / 取消时调用）。
     private func resetBilingualState() {
@@ -348,56 +386,9 @@ public actor ImportWorkflowService {
         bilingualOutcome = nil
         bilingualGeneration &+= 1
         bilingualRecomputePause = nil
+        includeEmbeddedTranslations = true
+        includeEmbeddedPronunciations = true
         resetStudyAnnotations()
-    }
-
-    func makeCurrentPreview(for file: IngestedFile) -> ImportPreview {
-        let baseDocument = bilingualOutcome?.document ?? file.document
-        let studiedDocument = mergingStudyAnnotations(into: baseDocument)
-        let aiTranslatedLineIDs = Set(studyTranslationsByLanguage.values.flatMap(\.keys))
-        let aiTranslationCount = baseDocument.lines.filter { aiTranslatedLineIDs.contains($0.id) }.count
-        let pronunciationCount = studiedDocument.lines.filter { $0.pronunciation != nil }.count
-        return Self.makePreview(
-            for: file,
-            bilingualOutcome: bilingualOutcome,
-            pronunciationLineCount: pronunciationCount,
-            aiTranslationLineCount: aiTranslationCount
-        )
-    }
-
-    /// 由 ingest 结果构建预览模型（统计、元信息、offset、诊断直传；
-    /// 双语映射结果存在时附双语统计与对照区数据）。
-    private static func makePreview(
-        for file: IngestedFile,
-        bilingualOutcome: BilingualMappingOutcome?,
-        pronunciationLineCount: Int,
-        aiTranslationLineCount: Int
-    ) -> ImportPreview {
-        let document = file.document
-        let timed = document.lines.filter { $0.startMs != nil }.count
-        let bilingual = bilingualOutcome.map { outcome in
-            BilingualPreviewInfo(
-                mode: outcome.mode,
-                originalLineCount: outcome.originalLineCount,
-                translatedLineCount: outcome.translatedLineCount,
-                warnings: outcome.warnings,
-                pairRows: outcome.pairRows
-            )
-        }
-        return ImportPreview(
-            documentId: document.id,
-            filename: document.originalFilename,
-            sourceFormat: document.sourceFormat,
-            diagnostics: file.diagnostics,
-            totalLineCount: document.lines.count,
-            timedLineCount: timed,
-            untimedLineCount: document.lines.count - timed,
-            metadata: document.metadata,
-            sourceOffsetMs: document.sourceOffsetMs,
-            pairedTimestampsAvailable: BilingualImportMapper.hasPairableGroups(document),
-            bilingual: bilingual,
-            pronunciationLineCount: pronunciationLineCount,
-            aiTranslationLineCount: aiTranslationLineCount
-        )
+        resetWordTimingMergeState()
     }
 }

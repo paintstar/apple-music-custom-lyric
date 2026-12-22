@@ -4,11 +4,12 @@ import ShinAppleData
 import ShinAppServices
 import ShinLyricsProvider
 
-// 单曲获取与自动导入：网易云优先、LRCLIB 同步词回退；每次异步返回后检查运行有效性，提交时再在事务内重验。
+// 单曲获取与自动导入：网易云高置信确认后优先按本机 AMLL 缓存同 ID 升级 TTML（失败静默回退网易云），再回退 LRCLIB；
+// 每次异步返回后检查运行有效性，提交时再在事务内重验。
 @MainActor
 extension AutoFetchModel {
     private enum AutoImportResult {
-        case imported
+        case imported(upgradedAMLLCandidate: OnlineLyricsCandidate?)
         case alreadyBound
         case unsyncedRequiresConfirmation
         case romajiRequiresConfirmation
@@ -120,8 +121,13 @@ extension AutoFetchModel {
                 state.rejected.append(RejectedAutoCandidate(item: item, reason: .unsynced))
             case .romajiRequiresConfirmation:
                 state.rejected.append(RejectedAutoCandidate(item: item, reason: .romaji))
-            case .imported:
-                return await recordAutoImported(item: item, track: track, run: run)
+            case let .imported(upgradedAMLLCandidate):
+                return await recordAutoImported(
+                    item: item,
+                    upgradedAMLLCandidate: upgradedAMLLCandidate,
+                    track: track,
+                    run: run
+                )
             }
             return nil
         } catch is CancellationError {
@@ -135,17 +141,20 @@ extension AutoFetchModel {
 
     private func recordAutoImported(
         item: RankedOnlineCandidate,
+        upgradedAMLLCandidate: OnlineLyricsCandidate?,
         track: MusicLibraryTrack,
         run: AutoFetchRun
     ) async -> FetchOutcome {
         guard run.isValid else { return .skipped }
-        let sourceName = FetchProvenance.displayName(for: item.candidate.source.rawValue)
+        let detail = Self.importedAuditDetail(
+            item: item,
+            upgradedAMLLCandidate: upgradedAMLLCandidate
+        )
         await repository.appendAudit(AutoFetchAuditEntry(
             action: .imported,
             trackKey: track.trackRef,
             title: track.title,
-            detail: "高置信匹配《\(item.candidate.title)》\(item.candidate.artistLine)（来源：\(sourceName)），"
-                + "已落位（自动获取，未核对）"
+            detail: detail
         ), isValid: { run.isValid })
         return .imported
     }
@@ -310,6 +319,8 @@ extension AutoFetchModel {
 
     /// 高置信候选自动落位：每首一个独立导入会话（自动管线专用实例，
     /// 不与用户手动导入互抢），走与手动导入完全相同的解析/校验/事务提交。
+    /// 若高置信候选来自网易云且本机已缓存的 AMLL 索引精确命中同一曲目 ID，先尝试升级拉取 TTML 落位；
+    /// 无缓存命中或 AMLL 拉取/解析发生取消外任何异常时静默无缝回退网易云 YRC / LRC。
     /// 任一环节发现无有效时间轴或疑似日语罗马音均取消会话并转入待确认队列；
     /// 会话打开后如遇解析或确认异常亦立即取消会话再上抛。
     private func autoImport(
@@ -321,20 +332,84 @@ extension AutoFetchModel {
         guard !top.candidate.isSuspectedRomajiLyrics else {
             return .romajiRequiresConfirmation
         }
-        let artist = artist(of: track)
+        if top.candidate.source == .netease,
+           let upgraded = try await tryAutoUpgradeToCachedAMLL(
+               neteaseCandidate: top.candidate,
+               track: track,
+               run: run
+           ) {
+            return upgraded
+        }
+
         let payload = try await fetchService.fetchOnlineLyrics(for: top.candidate)
         try run.check()
+        return try await commitAutoPayload(
+            payload,
+            candidate: top.candidate,
+            track: track,
+            run: run
+        )
+    }
+
+    /// 网易云高置信确认曲目 ID 后，仅凭纯本地零网络查表尝试升级为已缓存 AMLL 逐字 TTML；
+    /// 除取消与已绑定外，任何未命中、拉取失败、超时或解析校验未通过均返回 nil 以无缝回退原网易云候选。
+    private func tryAutoUpgradeToCachedAMLL(
+        neteaseCandidate: OnlineLyricsCandidate,
+        track: MusicLibraryTrack,
+        run: AutoFetchRun
+    ) async throws -> AutoImportResult? {
+        guard neteaseCandidate.songId > 0 else { return nil }
+        guard let amllCandidate = await fetchService.findCachedAMLLMatch(
+            neteaseSongId: neteaseCandidate.songId
+        ) else {
+            try run.check()
+            return nil
+        }
+        try run.check()
+        guard amllCandidate.source == .amllTtmlDb else { return nil }
+
+        do {
+            let payload = try await fetchService.fetchOnlineLyrics(for: amllCandidate)
+            try run.check()
+            let outcome = try await commitAutoPayload(
+                payload,
+                candidate: amllCandidate,
+                track: track,
+                run: run
+            )
+            switch outcome {
+            case .imported:
+                return .imported(upgradedAMLLCandidate: amllCandidate)
+            case .alreadyBound:
+                return .alreadyBound
+            case .unsyncedRequiresConfirmation, .romajiRequiresConfirmation:
+                return nil
+            }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            try run.check()
+            return nil
+        }
+    }
+
+    private func commitAutoPayload(
+        _ payload: OnlineLyricsPayload,
+        candidate: OnlineLyricsCandidate,
+        track: MusicLibraryTrack,
+        run: AutoFetchRun
+    ) async throws -> AutoImportResult {
         guard payload.isSynced else {
             return .unsyncedRequiresConfirmation
         }
-        guard !payload.isSuspectedRomajiLyrics else {
+        guard !LyricsTextQualityInspector.isSuspectedJapaneseRomajiLyrics(
+            payload.originalLRC,
+            format: payload.format
+        ) else {
             return .romajiRequiresConfirmation
         }
 
-        let synthesis = BilingualLRCSynthesizer.synthesizeWithStatus(
-            originalLRC: payload.originalLRC,
-            translatedLRC: payload.translatedLRC
-        )
+        let artist = artist(of: track)
         let importService = ImportWorkflowService(store: store)
         let target = ImportSessionTarget(
             trackKey: track.trackRef,
@@ -343,8 +418,8 @@ extension AutoFetchModel {
             durationHintMs: track.durationMs
         )
         let provenance = FetchProvenance(
-            provider: top.candidate.source.rawValue,
-            externalRef: top.candidate.externalRef,
+            provider: candidate.source.rawValue,
+            externalRef: candidate.externalRef,
             matchKind: .autoHigh,
             queryTitle: track.title,
             queryArtist: artist
@@ -352,16 +427,15 @@ extension AutoFetchModel {
         try await importService.openImportSession(target: target, provenance: provenance)
         do {
             try run.check()
-            let preview = try await importService.ingest(
-                fileData: Data(synthesis.text.utf8), filename: nil
-            )
-            try run.check()
-            guard preview.timedLineCount > 0 else {
+            switch try await ingestAutoPayload(payload, into: importService, run: run) {
+            case .unsynced:
                 await importService.cancel()
                 return .unsyncedRequiresConfirmation
-            }
-            if case .matched = synthesis.translationStatus, preview.pairedTimestampsAvailable {
-                _ = await importService.setBilingualMode(.pairedTimestamps)
+            case .romaji:
+                await importService.cancel()
+                return .romajiRequiresConfirmation
+            case .ready:
+                break
             }
             try run.check()
             let confirmed = try await importService.confirmImportIfUnbound(isValid: { run.isValid })
@@ -369,7 +443,7 @@ extension AutoFetchModel {
                 await importService.cancel()
                 return .alreadyBound
             }
-            return .imported
+            return .imported(upgradedAMLLCandidate: nil)
         } catch {
             await importService.cancel()
             throw error

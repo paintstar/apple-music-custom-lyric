@@ -72,6 +72,9 @@ enum MusicLyricsWriteScript {
                     if (length of existingLyrics) > 0 then
                         return {"existing_lyrics", cloudToken, existingLyrics, emptyPlayback}
                     end if
+                    if cloudToken is not "uploaded" and cloudToken is not "not_uploaded" and cloudToken is not "ineligible" then
+                        return {"potential_apple_lyrics", cloudToken, "", emptyPlayback}
+                    end if
                 end if
                 set hadActiveTrack to false
                 set activePID to ""
@@ -275,10 +278,21 @@ extension MusicLyricsWriteScript {
         let firstDescriptor = try invoke(persistentID, lyricsText, overwriteExisting, cancellation)
         try cancellation.check()
         let firstResponse = try extractResponse(firstDescriptor, targetPersistentID: persistentID)
-        // 「音乐」中已有歌词仅含空白或回车时，不视作实质冲突，直接在本次调用中执行覆盖写入与回读校验。
+        // 「音乐」中已有歌词仅含空白或回车时，不视作已有自定义歌词冲突；
+        // 但若曲目可能自带 Apple 官方歌词，绝不能静默以 overwriteExisting: true 重试覆盖。
         if !overwriteExisting,
            firstResponse.statusToken == "existing_lyrics",
            normalizeLineEndings(firstResponse.payload).isEmpty {
+            let cloudStatus = parseCloudStatus(firstResponse.cloudToken)
+            if cloudStatus.mayHaveAppleOfficialLyrics {
+                return MusicLyricsWriteExecutionResult(
+                    outcome: MusicLyricsWriteOutcome(
+                        persistentID: persistentID,
+                        status: .skippedPotentialAppleLyrics(cloudStatus: cloudStatus)
+                    ),
+                    playbackPreservation: firstResponse.playbackPreservation
+                )
+            }
             try cancellation.check()
             let retryDescriptor = try invoke(persistentID, lyricsText, true, cancellation)
             try cancellation.check()

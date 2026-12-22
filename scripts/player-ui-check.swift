@@ -1269,6 +1269,10 @@ private struct PlayerUICheck {
             try await checkCompactWindowLayout()
             return
         }
+        if CommandLine.arguments.contains("--karaoke-only") {
+            try KaraokeMotionUICheck.run()
+            return
+        }
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("shin-ui-check-\(UUID())")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -1418,6 +1422,7 @@ private struct PlayerUICheck {
         try await checkLyricsRowInteraction()
         try await checkContinuousPlayback(store: store)
         try await LyricsMotionUICheck.run()
+        try KaraokeMotionUICheck.run()
         try await PlaybackProgressUICheck.runChecks()
         try await PlaybackOptionsUICheck.runChecks()
         try await checkPlaybackDragging(store: store, snapshot: initial)

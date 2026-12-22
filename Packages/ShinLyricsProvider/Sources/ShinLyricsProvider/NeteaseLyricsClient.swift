@@ -6,7 +6,7 @@ import Foundation
 //
 // 网络与响应边界：
 // - 搜索走 music.163.com 的明文 GET（`/api/search/get`）；歌词走
-//   interface3.music.163.com 的 eapi 端点（`/eapi/song/lyric`，POST）。
+//   interface3.music.163.com 的 eapi 端点（`/eapi/song/lyric/v1`，POST）。
 //   二者为网易云客户端实际使用的未公开接口，无官方文档，随时可能变更——
 //   所有结构解析失败都归为 apiChanged，绝不猜测字段含义。
 // - 歌词使用 eapi，以兼容明文接口可能只返回翻译字段、原文字段为空的响应。
@@ -30,9 +30,9 @@ public actor NeteaseLyricsClient {
     public static let apiHost = "music.163.com"
     public static let eapiHost = "interface3.music.163.com"
     public static let searchPath = "/api/search/get"
-    public static let eapiLyricPath = "/eapi/song/lyric"
+    public static let eapiLyricPath = "/eapi/song/lyric/v1"
     /// eapi 加密体内的业务路径。
-    private static let eapiLyricAPIPath = "/api/song/lyric"
+    private static let eapiLyricAPIPath = "/api/song/lyric/v1"
     /// 匿名请求的固定兼容标识，不绑定应用发行版本；系统字段不代表运行机器或用户身份。
     private static let userAgent =
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) ShinApple (lyrics fetch)"
@@ -91,18 +91,22 @@ public actor NeteaseLyricsClient {
         return songs.compactMap(Self.decodeCandidate)
     }
 
-    /// 取指定曲目的歌词文本（原文 + 可选翻译）。走 eapi 加密端点。
+    /// 取指定曲目的歌词文本（LRC 原文/译文/罗马音 + 可选 YRC 逐字原文/译文/罗马音）。走匿名 eapi 加密端点。
     /// - Throws: `NeteaseLyricsError`。服务端标记无歌词抛 `noLyrics`；
-    ///   原文与翻译字段全为空同样归为 `noLyrics`（不为空文本冒充成功）。
+    ///   原文、翻译与有效 YRC 字段全为空同样归为 `noLyrics`（不为空文本冒充成功）。
     public func fetchLyrics(songId: Int64) async throws -> NeteaseLyrics {
-        // eapi：业务参数（id 与歌词开关）加密进 POST body，query 不带业务数据。
+        // eapi：业务参数（id 与歌词开关）加密进 POST body，query 不带业务数据；匿名访问，绝不附带账号 Cookie。
         let body: [String: Any] = [
             "header": ["os": "pc", "appver": "2.10.6"], // eapi 兼容字段，版本指网易云客户端，不是本应用。
             "id": String(songId),
-            "lv": -1,   // 原文
-            "kv": -1,   // 卡拉OK逐字（不使用，按端点惯例请求）
-            "tv": -1,   // 翻译
-            "rv": -1
+            "cp": false,
+            "lv": -1,    // 原文 LRC
+            "kv": -1,    // 卡拉OK逐字（按端点惯例请求）
+            "tv": -1,    // LRC 翻译
+            "rv": -1,    // LRC 罗马音
+            "yv": -1,    // YRC 逐字原文
+            "ytv": -1,   // YRC 对齐译文（ytlrc）
+            "yrv": -1    // YRC 对齐罗马音（yromalrc）
         ]
         let params = try Self.eapiParams(apiPath: Self.eapiLyricAPIPath, body: body)
         var components = URLComponents()
@@ -122,10 +126,17 @@ public actor NeteaseLyricsClient {
         }
         let originalField = Self.lyricText(in: root, key: "lrc")
         let translatedField = Self.lyricText(in: root, key: "tlyric")
+        let romanizedField = Self.lyricText(in: root, key: "romalrc")
+        let yrcField = Self.lyricText(in: root, key: "yrc")
+        let yrcTranslatedField = Self.lyricText(in: root, key: "ytlrc")
+        let yrcRomanizedField = Self.lyricText(in: root, key: "yromalrc")
+        let hasValidYRC = yrcField.map {
+            OnlineLyricsPayload.containsTimedLine(in: $0, format: .yrc)
+        } ?? false
 
         // 网易云存在「原文位为空、整份歌词文本放在翻译位」的曲目
-        // （明文老接口形态；eapi 亦不排除），此时以翻译位文本作为歌词原文，
-        // 不再叠加翻译位。
+        // （明文老接口形态；eapi 亦不排除），此时以翻译位文本作为歌词原文，不再叠加翻译位；
+        // 若 lrc/tlyric 均空但存在有效 YRC 逐字行，同样视为有歌词。
         let originalLRC: String
         let translatedLRC: String?
         if let originalField {
@@ -134,13 +145,20 @@ public actor NeteaseLyricsClient {
         } else if let translatedField {
             originalLRC = translatedField
             translatedLRC = nil
+        } else if hasValidYRC {
+            originalLRC = ""
+            translatedLRC = nil
         } else {
             throw NeteaseLyricsError.noLyrics
         }
         return NeteaseLyrics(
             songId: songId,
             originalLRC: originalLRC,
-            translatedLRC: translatedLRC
+            translatedLRC: translatedLRC,
+            yrcLyrics: yrcField,
+            yrcTranslatedLRC: yrcTranslatedField,
+            yrcRomanizedLRC: yrcRomanizedField,
+            romanizedLRC: romanizedField
         )
     }
 
@@ -206,7 +224,7 @@ public actor NeteaseLyricsClient {
 
     private func get(_ url: URL?) async throws -> Data {
         guard let url else { throw NeteaseLyricsError.apiChanged("URL 构造失败") }
-        await paceRequests()
+        try await paceRequests()
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
@@ -217,7 +235,7 @@ public actor NeteaseLyricsClient {
     /// eapi POST：application/x-www-form-urlencoded，body 为 `params=<hex>`；
     /// 端点惯例携带 `os=pc` Cookie（接口形态参数，非账号态）。
     private func post(url: URL, formBody: String) async throws -> Data {
-        await paceRequests()
+        try await paceRequests()
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.httpBody = Data(formBody.utf8)
@@ -230,15 +248,20 @@ public actor NeteaseLyricsClient {
         return try await perform(request)
     }
 
-    /// 执行请求并统一映射网络/HTTP 错误。
+    /// 执行请求并统一映射网络/HTTP 错误；任务取消时透传 `CancellationError`。
     private func perform(_ request: URLRequest) async throws -> Data {
+        try Task.checkCancellation()
         let data: Data
         let response: URLResponse
         do {
             (data, response) = try await session.data(for: request)
         } catch {
+            if error is CancellationError || Task.isCancelled || (error as? URLError)?.code == .cancelled {
+                throw CancellationError()
+            }
             throw NeteaseLyricsError.network(error.localizedDescription)
         }
+        try Task.checkCancellation()
         guard let http = response as? HTTPURLResponse else {
             throw NeteaseLyricsError.apiChanged("非 HTTP 响应")
         }
@@ -248,15 +271,17 @@ public actor NeteaseLyricsClient {
         return data
     }
 
-    /// 串行限速：距上次请求不足最小间隔时挂起等待。
-    private func paceRequests() async {
+    /// 串行限速：距上次请求不足最小间隔时挂起等待；任务取消时立即抛出 `CancellationError`。
+    private func paceRequests() async throws {
+        try Task.checkCancellation()
         if let last = lastRequestAt {
             let elapsed = clock.now - last
             let minimum = Duration.seconds(minimumRequestInterval)
             if elapsed < minimum {
-                try? await Task.sleep(for: minimum - elapsed)
+                try await Task.sleep(for: minimum - elapsed)
             }
         }
+        try Task.checkCancellation()
         lastRequestAt = clock.now
     }
 

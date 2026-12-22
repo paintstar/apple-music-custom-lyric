@@ -117,4 +117,39 @@ struct FetchProvenanceTests {
         let persisted = await service.sessionProvenance()
         #expect(persisted == nil)
     }
+
+    @Test("来源中文展示名含 amll-ttml-db 且可从外部引用安全提取正整数网易云曲目 ID")
+    func amllDisplayNameAndNeteaseSongIdExtraction() {
+        #expect(FetchProvenance.displayName(for: "amll-ttml-db") == "AMLL 逐字库")
+        #expect(FetchProvenance.displayName(for: "netease") == "网易云")
+        #expect(FetchProvenance.displayName(for: "custom-src") == "custom-src")
+
+        let validDoc = LyricDocument(
+            metadata: [FetchedLyricsMetadataKeys.externalRef: ["netease:song:20480912"]]
+        )
+        #expect(validDoc.neteaseFetchSongId == 20_480_912)
+
+        let trimmedDoc = LyricDocument(
+            metadata: [FetchedLyricsMetadataKeys.externalRef: ["  netease:song:77  "]]
+        )
+        #expect(trimmedDoc.neteaseFetchSongId == 77)
+
+        let invalidRefs = [
+            "netease:song:0",
+            "netease:song:-42",
+            "netease:song:+42",
+            "netease:song:12a3",
+            "netease:song:",
+            "netease:song:99999999999999999999999",
+            "lrclib:track:12345",
+            "amll-ttml-db:12345"
+        ]
+        for ref in invalidRefs {
+            let doc = LyricDocument(metadata: [FetchedLyricsMetadataKeys.externalRef: [ref]])
+            #expect(doc.neteaseFetchSongId == nil, "非法引用应返回 nil：\(ref)")
+        }
+
+        let noMetadataDoc = LyricDocument()
+        #expect(noMetadataDoc.neteaseFetchSongId == nil)
+    }
 }

@@ -7,12 +7,13 @@ import ShinAppleKit
 // 语义校验（时间戳/UUID/trackKey/重复 id/悬空绑定）→ BackupParseResult。
 // 之后才允许：纯函数冲突预览 → 用户确认 → 单事务提交。
 
-public enum BackupParser {
+/// 备份解析器（无状态纯函数，线程安全且无 actor 隔离，可安全置于后台线程执行）。
+public enum BackupParser: Sendable {
 
     /// 解析备份字节。抛出 ShinAppleDataError.invalidBackup（带类型化拒绝原因）。
     public static func parse(
         _ data: Data,
-        configuration: BackupConfiguration
+        configuration: BackupConfiguration = .standard
     ) throws -> BackupParseResult {
         let limits = configuration.limits
         guard data.count <= limits.maxBytes else {
@@ -82,7 +83,8 @@ public enum BackupParser {
     }
 
     /// 每个文档复用 LyricSchemaValidator 的 JSON 层校验
-    /// （schemaVersion、重复 line.id、小数毫秒、非有限/越界时间）。
+    /// （schemaVersion、重复 line.id、小数毫秒、非有限/越界时间、
+    /// `endMs`、`wordSpans` UTF-16 边界/代理对/顺序、`agentId`、`isBackground`、`parentLineId`）。
     private static func rejectSchemaIssues(inRawDocuments root: [String: Any]) throws {
         let rawDocuments = (root["documents"] as? [[String: Any]]) ?? []
         var issues: [LyricSchemaIssue] = []
@@ -224,7 +226,7 @@ public enum BackupParser {
         path: String
     ) throws -> String {
         switch (binding.track, binding.persistentId) {
-        case (let track?, let persistentId?):
+        case (let track?, _?):
             throw rejection(.wrongType(
                 path: "\(path).persistentId",
                 expected: "目录身份与 persistentId 不可同时存在（track=\(track.storefront)/\(track.catalogSongId)）"

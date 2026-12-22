@@ -15,7 +15,7 @@ public enum LyricSchemaIssue: Error, Equatable, Sendable {
     case nonFiniteTime(lineId: UUID)
     /// 小数毫秒：拒绝（不静默取整）。
     case fractionalMilliseconds(lineId: UUID)
-    /// 时间超出 Int64 毫秒范围。
+    /// 时间超出 Int64 毫秒范围（或不允许的负毫秒时间）。
     case timeOutOfRange(lineId: UUID)
     /// 结构/类型非法，message 描述位置与原因。
     case invalidStructure(String)
@@ -25,7 +25,7 @@ public enum LyricSchemaIssue: Error, Equatable, Sendable {
 public enum LyricSchemaValidator {
 
     /// 校验内存中的文档。返回空数组表示合法。
-    /// 说明：startMs 为 Int64?，模型层天然不可能出现小数/非有限时间，
+    /// 说明：startMs/endMs/wordSpans 时间为 Int64，模型层天然不可能出现小数/非有限时间，
     /// 因此这两类问题只在 JSON 备份入口（`issuesInBackupJSON`）检查。
     public static func issues(in document: LyricDocument) -> [LyricSchemaIssue] {
         var issues: [LyricSchemaIssue] = []
@@ -33,11 +33,12 @@ public enum LyricSchemaValidator {
             issues.append(.unsupportedSchemaVersion(found: document.schemaVersion))
         }
         var seenIds = Set<UUID>()
-        for line in document.lines {
+        for (index, line) in document.lines.enumerated() {
             if seenIds.contains(line.id) {
                 issues.append(.duplicateLineId(line.id))
             }
             seenIds.insert(line.id)
+            issues.append(contentsOf: validateModelLine(line, index: index))
         }
         return issues
     }
@@ -62,93 +63,146 @@ public enum LyricSchemaValidator {
         return issues(inJSONObject: root)
     }
 
-    /// 校验已解析的 JSON 对象图（用其他解码方式时的复用入口）。
-    /// 数值必须以 NSNumber 到达；小数/非有限/越界在此拒绝，绝不取整或裁剪。
-    public static func issues(inJSONObject root: [String: Any]) -> [LyricSchemaIssue] {
+    // MARK: - 模型层与共享语义校验
+
+    private static func validateModelLine(_ line: LyricLine, index: Int) -> [LyricSchemaIssue] {
         var issues: [LyricSchemaIssue] = []
-        if let versionIssue = validateSchemaVersion(root["schemaVersion"]) {
-            issues.append(versionIssue)
+        let lineNumber = index + 1
+
+        if let endMs = line.endMs {
+            issues.append(
+                contentsOf: validateEndMsSemantics(
+                    endMs: endMs,
+                    startMs: line.startMs,
+                    lineId: line.id,
+                    lineNumber: lineNumber
+                )
+            )
         }
-        guard let rawLines = root["lines"] as? [[String: Any]] else {
-            issues.append(.invalidStructure("缺少 lines 数组"))
+
+        if let spans = line.wordSpans {
+            if line.startMs == nil {
+                issues.append(.invalidStructure("第 \(lineNumber) 行未打轴（startMs 为空）却包含 wordSpans"))
+            }
+            issues.append(
+                contentsOf: validateWordSpansSemantics(
+                    spans,
+                    text: line.text,
+                    lineId: line.id,
+                    lineNumber: lineNumber
+                )
+            )
+        }
+
+        if let agentId = line.agentId,
+           agentId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            issues.append(.invalidStructure("第 \(lineNumber) 行 agentId 不能为空字符串"))
+        }
+
+        return issues
+    }
+
+    static func validateEndMsSemantics(
+        endMs: Int64,
+        startMs: Int64?,
+        lineId: UUID,
+        lineNumber: Int
+    ) -> [LyricSchemaIssue] {
+        var issues: [LyricSchemaIssue] = []
+        if endMs < 0 {
+            issues.append(.timeOutOfRange(lineId: lineId))
+        }
+        guard let startMs else {
+            issues.append(.invalidStructure("第 \(lineNumber) 行未打轴（startMs 为空）却设置了 endMs"))
             return issues
         }
-        issues.append(contentsOf: validateLines(rawLines))
+        if endMs < startMs {
+            issues.append(.invalidStructure("第 \(lineNumber) 行 endMs（\(endMs)）早于 startMs（\(startMs)）"))
+        }
         return issues
     }
 
-    private static func validateSchemaVersion(_ value: Any?) -> LyricSchemaIssue? {
-        guard let number = value as? NSNumber, !isBoolean(number) else {
-            return .invalidStructure("缺少 schemaVersion 或类型不是数字")
+    /// 共享逐字时间片语义校验：
+    /// - 数组非空；
+    /// - 单项 `startMs >= 0`、`endMs >= startMs`（允许相邻词延音时间微重叠，不强制 `prev.endMs <= curr.startMs`）；
+    /// - `utf16Location >= 0`、`utf16Length > 0`、`utf16Location + utf16Length <= text.utf16.count`；
+    /// - 起止边界不得落于 UTF-16 低代理项（`0xDC00...0xDFFF`）；
+    /// - 相邻 span 按 UTF-16 区间严格非重叠递增（`prevEnd <= currStart`）。
+    static func validateWordSpansSemantics(
+        _ spans: [LyricWordSpan],
+        text: String,
+        lineId: UUID,
+        lineNumber: Int
+    ) -> [LyricSchemaIssue] {
+        guard !spans.isEmpty else {
+            return [.invalidStructure("第 \(lineNumber) 行 wordSpans 不能为空数组")]
         }
-        guard let version = exactInt64(number) else {
-            return .invalidStructure("schemaVersion 必须是整数")
-        }
-        guard version == Int64(LyricDocument.currentSchemaVersion) else {
-            return .unsupportedSchemaVersion(found: Int(version))
-        }
-        return nil
-    }
-
-    private static func validateLines(_ rawLines: [[String: Any]]) -> [LyricSchemaIssue] {
         var issues: [LyricSchemaIssue] = []
-        var seenIds = Set<UUID>()
-        for (index, rawLine) in rawLines.enumerated() {
-            guard let idText = rawLine["id"] as? String, let id = UUID(uuidString: idText) else {
-                issues.append(.invalidStructure("第 \(index + 1) 行缺少合法的 id（UUID）"))
-                continue
+        let utf16Units = Array(text.utf16)
+        var previousEndUTF16: Int?
+
+        for (spanIndex, span) in spans.enumerated() {
+            let ordinal = spanIndex + 1
+            if span.startMs < 0 || span.endMs < 0 {
+                issues.append(.timeOutOfRange(lineId: lineId))
+            } else if span.endMs < span.startMs {
+                issues.append(
+                    .invalidStructure("第 \(lineNumber) 行第 \(ordinal) 个 wordSpan 的 endMs 早于 startMs")
+                )
             }
-            if seenIds.contains(id) {
-                issues.append(.duplicateLineId(id))
-            }
-            seenIds.insert(id)
-            if let issue = validateStartMs(rawLine["startMs"], lineId: id, index: index) {
-                issues.append(issue)
-            }
+
+            let rangeIssues = validateSpanUTF16Range(
+                span: span,
+                utf16Units: utf16Units,
+                previousEndUTF16: &previousEndUTF16,
+                lineNumber: lineNumber,
+                ordinal: ordinal
+            )
+            issues.append(contentsOf: rangeIssues)
         }
         return issues
     }
 
-    private static func validateStartMs(_ value: Any?, lineId: UUID, index: Int) -> LyricSchemaIssue? {
-        // 缺失或 JSON null：未打轴（startMs = nil），合法。
-        if value == nil || value is NSNull {
-            return nil
+    private static func validateSpanUTF16Range(
+        span: LyricWordSpan,
+        utf16Units: [UInt16],
+        previousEndUTF16: inout Int?,
+        lineNumber: Int,
+        ordinal: Int
+    ) -> [LyricSchemaIssue] {
+        guard span.utf16Location >= 0, span.utf16Length > 0 else {
+            return [
+                .invalidStructure("第 \(lineNumber) 行第 \(ordinal) 个 wordSpan 的 UTF-16 偏移或长度非法")
+            ]
         }
-        guard let number = value as? NSNumber, !isBoolean(number) else {
-            return .invalidStructure("第 \(index + 1) 行 startMs 类型非法（应为整数毫秒或 null）")
+        let (endUTF16, overflow) = span.utf16Location.addingReportingOverflow(span.utf16Length)
+        guard !overflow, endUTF16 <= utf16Units.count else {
+            return [
+                .invalidStructure("第 \(lineNumber) 行第 \(ordinal) 个 wordSpan 的 UTF-16 区间超出正文长度")
+            ]
         }
-        guard let finite = finiteDouble(number) else {
-            return .nonFiniteTime(lineId: lineId)
+
+        var issues: [LyricSchemaIssue] = []
+        if isLowSurrogate(utf16Units[span.utf16Location]) {
+            issues.append(
+                .invalidStructure("第 \(lineNumber) 行第 \(ordinal) 个 wordSpan 起始边界落于 UTF-16 低代理项")
+            )
         }
-        guard exactInt64(number) == nil else {
-            return nil // 整数且在 Int64 范围内：合法
+        if endUTF16 < utf16Units.count, isLowSurrogate(utf16Units[endUTF16]) {
+            issues.append(
+                .invalidStructure("第 \(lineNumber) 行第 \(ordinal) 个 wordSpan 结束边界落于 UTF-16 低代理项")
+            )
         }
-        if finite != finite.rounded(.towardZero) {
-            return .fractionalMilliseconds(lineId: lineId)
+        if let prevEnd = previousEndUTF16, span.utf16Location < prevEnd {
+            issues.append(
+                .invalidStructure("第 \(lineNumber) 行第 \(ordinal) 个 wordSpan 的 UTF-16 区间与前一项重叠或未递增")
+            )
         }
-        return .timeOutOfRange(lineId: lineId)
+        previousEndUTF16 = endUTF16
+        return issues
     }
 
-    /// NSNumber 是否为 JSON 布尔（true/false 会桥接成 NSNumber）。
-    private static func isBoolean(_ number: NSNumber) -> Bool {
-        String(cString: number.objCType) == "c"
-    }
-
-    /// 非有限值返回 nil；否则返回 Double 值。
-    private static func finiteDouble(_ number: NSNumber) -> Double? {
-        let value = number.doubleValue
-        return value.isFinite ? value : nil
-    }
-
-    /// NSNumber 是否为可精确落入 Int64 的整数。
-    private static func exactInt64(_ number: NSNumber) -> Int64? {
-        switch String(cString: number.objCType) {
-        case "c", "i", "s", "l", "q":
-            return number.int64Value
-        case "f", "d":
-            return Int64(exactly: number.doubleValue)
-        default:
-            return nil
-        }
+    private static func isLowSurrogate(_ unit: UInt16) -> Bool {
+        (0xDC00...0xDFFF).contains(unit)
     }
 }

@@ -1,13 +1,14 @@
 import Foundation
 
 // 多源在线歌词统一数据模型。
-// 用于承接网易云（Netease）与 LRCLIB 等不同在线歌词源的候选、歌词载荷与错误类型，
+// 用于承接网易云（Netease）、LRCLIB 与 AMLL 逐字库等不同在线歌词源的候选、歌词载荷与错误类型，
 // 保持纯值语义，不依赖 UI、播放系统或本地存储。
 
 /// 在线歌词提供方来源。
 public enum LyricsProviderSource: String, Codable, CaseIterable, Identifiable, Equatable, Sendable {
     case netease
     case lrclib
+    case amllTtmlDb = "amll-ttml-db"
 
     public var id: String { rawValue }
 
@@ -16,6 +17,7 @@ public enum LyricsProviderSource: String, Codable, CaseIterable, Identifiable, E
         switch self {
         case .netease: return "网易云"
         case .lrclib: return "LRCLIB"
+        case .amllTtmlDb: return "AMLL 逐字库"
         }
     }
 
@@ -24,6 +26,16 @@ public enum LyricsProviderSource: String, Codable, CaseIterable, Identifiable, E
         switch self {
         case .netease: return "netease:song:\(songId)"
         case .lrclib: return "lrclib:track:\(songId)"
+        case .amllTtmlDb: return "amll-ttml-db:ncm:\(songId)"
+        }
+    }
+
+    /// 按来源命名空间与字符串条目键生成外部引用（如 AMLL 的 `rawLyricFile`）。
+    public func externalRef(itemKey: String) -> String {
+        switch self {
+        case .netease: return "netease:song:\(itemKey)"
+        case .lrclib: return "lrclib:track:\(itemKey)"
+        case .amllTtmlDb: return "amll-ttml-db:raw:\(itemKey)"
         }
     }
 }
@@ -56,6 +68,12 @@ public struct OnlineLyricsCandidate: Identifiable, Equatable, Sendable {
     public let lyricsPreview: String?
     /// 候选卡片悬停多行歌词预览；无预取歌词或清洗后为空时为 nil。
     public let lyricsPreviewTooltip: String?
+    /// 来源侧字符串条目键（如 AMLL 的 `rawLyricFile` 文件名）；无则 nil。
+    public let providerItemKey: String?
+    /// 该候选在索引中关联的网易云曲目 ID 列表（便于 UI 标注精确 NCM ID 命中）；默认空数组。
+    public let matchedNeteaseSongIds: [Int64]
+    /// 是否包含逐字时间轴歌词（AMLL 候选为 true，搜索阶段未知为 nil）。
+    public let hasWordSyncedLyrics: Bool?
 
     /// UI 展示用歌手行（空列表返回空串，不冒充「未知」）。
     public var artistLine: String { artists.joined(separator: " / ") }
@@ -76,9 +94,19 @@ public struct OnlineLyricsCandidate: Identifiable, Equatable, Sendable {
         aliases: [String] = [],
         hasSyncedLyrics: Bool? = nil,
         prefetchedSyncedLyrics: String? = nil,
-        prefetchedPlainLyrics: String? = nil
+        prefetchedPlainLyrics: String? = nil,
+        providerItemKey: String? = nil,
+        matchedNeteaseSongIds: [Int64] = [],
+        hasWordSyncedLyrics: Bool? = nil
     ) {
-        let resolvedRef = externalRef ?? source.externalRef(songId: songId)
+        let resolvedRef: String
+        if let externalRef {
+            resolvedRef = externalRef
+        } else if source == .amllTtmlDb, let providerItemKey, !providerItemKey.isEmpty {
+            resolvedRef = source.externalRef(itemKey: providerItemKey)
+        } else {
+            resolvedRef = source.externalRef(songId: songId)
+        }
         self.source = source
         self.externalRef = resolvedRef
         self.id = resolvedRef
@@ -91,6 +119,9 @@ public struct OnlineLyricsCandidate: Identifiable, Equatable, Sendable {
         self.hasSyncedLyrics = hasSyncedLyrics
         self.prefetchedSyncedLyrics = prefetchedSyncedLyrics
         self.prefetchedPlainLyrics = prefetchedPlainLyrics
+        self.providerItemKey = providerItemKey
+        self.matchedNeteaseSongIds = matchedNeteaseSongIds
+        self.hasWordSyncedLyrics = hasWordSyncedLyrics
 
         let inspection = LyricsTextQualityInspector.inspect(
             syncedLyrics: prefetchedSyncedLyrics,
@@ -121,15 +152,29 @@ public struct OnlineLyricsCandidate: Identifiable, Equatable, Sendable {
 
 /// 统一的多源在线歌词载荷（纯文本，交由既有导入管线解析）。
 public struct OnlineLyricsPayload: Equatable, Sendable {
+    public enum Format: String, Codable, Equatable, Sendable {
+        case lrc
+        case ttml
+        case yrc
+    }
+
     public let source: LyricsProviderSource
     public let externalRef: String
-    /// 原文歌词文本（LRC 或纯文本）。
+    /// 原文歌词文本（LRC / TTML / YRC 或纯文本）。
     public let originalLRC: String
-    /// 可选译文 LRC 文本；无翻译时为 nil。
+    /// 可选译文文本（LRC 对应 `tlyric`，YRC 对应 `ytlrc`）；无翻译或由 TTML 内置时为 nil。
     public let translatedLRC: String?
-    /// 是否包含时间轴（true = 同步 LRC，false = 仅纯文本）。
+    /// 是否包含时间轴（true = 同步歌词，false = 仅纯文本）。
     public let isSynced: Bool
-    /// 原文歌词是否疑似整段为日语罗马音转写（构造时一次性计算并缓存）。
+    /// 歌词载荷格式（默认 `.lrc`，向后兼容）。
+    public let format: Format
+    /// 可选罗马音/注音文本（如网易云 `yromalrc` / `romalrc`）；无则 nil。
+    public let romanizedLRC: String?
+    /// 网易云走 `.yrc` 时保留的原 `lrc` 兜底文本；无则 nil。
+    public let fallbackLRC: String?
+    /// 网易云走 `.yrc` 时保留的原 `tlyric` 兜底译文；无则 nil。
+    public let fallbackTranslatedLRC: String?
+    /// 原文歌词是否疑似整段为日语罗马音转写（构造时按格式剥离标签后一次性计算并缓存）。
     public let isSuspectedRomajiLyrics: Bool
 
     public init(
@@ -137,36 +182,87 @@ public struct OnlineLyricsPayload: Equatable, Sendable {
         externalRef: String,
         originalLRC: String,
         translatedLRC: String? = nil,
-        isSynced: Bool = true
+        isSynced: Bool = true,
+        format: Format = .lrc,
+        romanizedLRC: String? = nil,
+        fallbackLRC: String? = nil,
+        fallbackTranslatedLRC: String? = nil
     ) {
         self.source = source
         self.externalRef = externalRef
         self.originalLRC = originalLRC
         self.translatedLRC = translatedLRC
         self.isSynced = isSynced
-        self.isSuspectedRomajiLyrics = LyricsTextQualityInspector.isSuspectedJapaneseRomajiLyrics(originalLRC)
+        self.format = format
+        self.romanizedLRC = romanizedLRC
+        self.fallbackLRC = fallbackLRC
+        self.fallbackTranslatedLRC = fallbackTranslatedLRC
+        self.isSuspectedRomajiLyrics = LyricsTextQualityInspector.isSuspectedJapaneseRomajiLyrics(
+            originalLRC,
+            format: format
+        )
     }
 
     /// 检测歌词文本中是否包含至少一条合法的行首 LRC 时间标签（秒数须在 `00...59`）。
     public static func containsTimedLine(in text: String) -> Bool {
+        containsTimedLine(in: text, format: .lrc)
+    }
+
+    /// 按格式检测歌词文本中是否包含至少一条合法的时间轴标记。
+    public static func containsTimedLine(in text: String, format: Format) -> Bool {
         guard !text.isEmpty else { return false }
         let normalized = text
             .replacingOccurrences(of: "\u{FEFF}", with: "")
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
-        let pattern = #"(?m)^[ \t]*\[[0-9]{1,3}:[0-5][0-9](?:[.:][0-9]{1,3})?\]"#
-        return normalized.range(of: pattern, options: .regularExpression) != nil
+        switch format {
+        case .lrc:
+            let pattern = #"(?m)^[ \t]*\[[0-9]{1,3}:[0-5][0-9](?:[.:][0-9]{1,3})?\]"#
+            return normalized.range(of: pattern, options: .regularExpression) != nil
+        case .yrc:
+            let pattern = #"(?m)^[ \t]*\[[0-9]+,[0-9]+\]"#
+            return normalized.range(of: pattern, options: .regularExpression) != nil
+        case .ttml:
+            let pattern = #"<(?:[A-Za-z_][A-Za-z0-9_-]*:)?p\b[^>]*\bbegin\s*=\s*["'][^"']*[^\s"'][^"']*["']"#
+            return normalized.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
+        }
     }
 
-    /// 从既有网易云歌词结果构造统一多源载荷；按实际内容检测是否含合法 LRC 时间轴。
+    /// 从既有网易云歌词结果构造统一多源载荷：
+    /// 若 `yrcLyrics` 非空且含有效 `[ms,dur]` 行，优先产出 `.yrc` 并仅携带对齐的 `yrcTranslatedLRC` / `yrcRomanizedLRC`
+    /// （绝不拿不对齐的 `tlyric` 硬配 `yrc`，原 `lrc`/`tlyric` 保留于兜底字段）；否则保持 `.lrc` 逻辑。
     public init(netease: NeteaseLyrics) {
-        self.init(
-            source: .netease,
-            externalRef: LyricsProviderSource.netease.externalRef(songId: netease.songId),
-            originalLRC: netease.originalLRC,
-            translatedLRC: netease.translatedLRC,
-            isSynced: Self.containsTimedLine(in: netease.originalLRC)
-        )
+        let externalRef = LyricsProviderSource.netease.externalRef(songId: netease.songId)
+        let fallbackLRC = netease.originalLRC.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? nil
+            : netease.originalLRC
+        if let rawYRC = netease.yrcLyrics?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawYRC.isEmpty,
+           Self.containsTimedLine(in: rawYRC, format: .yrc) {
+            self.init(
+                source: .netease,
+                externalRef: externalRef,
+                originalLRC: rawYRC,
+                translatedLRC: netease.yrcTranslatedLRC,
+                isSynced: true,
+                format: .yrc,
+                romanizedLRC: netease.yrcRomanizedLRC,
+                fallbackLRC: fallbackLRC,
+                fallbackTranslatedLRC: fallbackLRC != nil ? netease.translatedLRC : nil
+            )
+        } else {
+            self.init(
+                source: .netease,
+                externalRef: externalRef,
+                originalLRC: netease.originalLRC,
+                translatedLRC: netease.translatedLRC,
+                isSynced: Self.containsTimedLine(in: netease.originalLRC, format: .lrc),
+                format: .lrc,
+                romanizedLRC: netease.romanizedLRC,
+                fallbackLRC: nil,
+                fallbackTranslatedLRC: nil
+            )
+        }
     }
 }
 

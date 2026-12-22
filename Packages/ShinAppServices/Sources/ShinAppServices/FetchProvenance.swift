@@ -53,6 +53,9 @@ public enum FetchedLyricsMetadataKeys {
 }
 
 extension FetchProvenance {
+    /// AMLL TTML DB 来源服务标识常量（集中定义，避免各模块散落硬编码）。
+    public static let amllTtmlDbProvider = "amll-ttml-db"
+
     /// 来源服务标识对应的统一中文展示名；未知来源保留原值。
     public static func displayName(for provider: String) -> String {
         switch provider {
@@ -64,6 +67,8 @@ extension FetchProvenance {
             return "DeepSeek 网页搜索"
         case "video-subtitle":
             return "视频 CC 字幕"
+        case amllTtmlDbProvider:
+            return "AMLL 逐字库"
         default:
             return provider
         }
@@ -132,5 +137,22 @@ extension LyricDocument {
         lines.contains { line in
             line.translations.values.contains { $0.source == .manual }
         }
+    }
+
+    /// 从在线获取外部引用（`"netease:song:<id>"`）提取正整数网易云曲目 ID。
+    /// 供 AMLL TTML DB 等后续逐字匹配优先按已知曲目 ID 精确查询；格式不符或非正整数返回 nil。
+    public var neteaseFetchSongId: Int64? {
+        guard let rawRef = metadata[FetchedLyricsMetadataKeys.externalRef]?.first?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        else { return nil }
+        let prefix = "netease:song:"
+        guard rawRef.hasPrefix(prefix) else { return nil }
+        let digits = rawRef.dropFirst(prefix.count)
+        guard !digits.isEmpty,
+              digits.allSatisfy({ $0.isASCII && $0.isNumber }),
+              let songId = Int64(digits),
+              songId > 0
+        else { return nil }
+        return songId
     }
 }

@@ -41,6 +41,7 @@ extension AppModel {
         lyricsCoordinator = coordinator
         // 初始化期间可能没有新采样（例如暂停）；先补齐已有快照，关联结果才有效。
         coordinator.update(snapshot: snapshot)
+        panel.livePlaybackState = makeLivePlaybackStateProvider()
         panel.attach(coordinator: coordinator)
         panel.onABLoopActivated = { [weak self] segment in
             self?.seekToABLoopStartIfNeeded(segment)
@@ -86,7 +87,7 @@ extension AppModel {
         let autoFetchModel = AutoFetchModel(
             store: store,
             library: controller as? MusicLibraryBrowsing,
-            fetchService: isMock ? MockLyricsFetchService() : LiveLyricsFetchService()
+            fetchService: isMock ? MockLyricsFetchService() : LiveLyricsFetchService(amllClient: amllClient)
         )
         autoFetchModel.onLibraryChanged = { [weak self] in
             self?.refreshLyricsPanel()
@@ -99,6 +100,33 @@ extension AppModel {
 
     /// 同一首歌暂停播放时，导入、后台获取或其他实例的写入也须使空态收敛。
     /// 文件事件由数据层合并；播放位置采样不参与数据库查询。
+    private func makeLivePlaybackStateProvider() -> () -> LyricsPanelModel.LivePlaybackState {
+        { [weak self] in
+            guard let self else {
+                return LyricsPanelModel.LivePlaybackState(
+                    trackKey: nil,
+                    trackEpoch: 0,
+                    authoritativePositionMs: nil,
+                    durationMs: nil,
+                    isPlaying: false,
+                    isPendingSeek: false,
+                    estimate: .none
+                )
+            }
+            let currentSnapshot = self.snapshot
+            let estimate = self.estimatedPositionMs(nowMonotonicMs: Self.monotonicNowMs())
+            return LyricsPanelModel.LivePlaybackState(
+                trackKey: currentSnapshot.trackKey,
+                trackEpoch: currentSnapshot.trackEpoch,
+                authoritativePositionMs: currentSnapshot.positionMs,
+                durationMs: currentSnapshot.durationMs,
+                isPlaying: currentSnapshot.status == .playing,
+                isPendingSeek: self.pendingSeek != nil,
+                estimate: estimate
+            )
+        }
+    }
+
     private func observeLyricsStoreChanges(_ store: GRDBLyricsStore, panel: LyricsPanelModel) {
         let changes = store.changes()
         lyricsStoreChangesTask = Task { [weak self, weak panel] in
@@ -127,10 +155,12 @@ extension AppModel {
         }
         isImportPresented = false
         flow.finish()
-        triggerAutoSyncToAppleMusicIfEnabled(
-            documentId: confirmation.document.id,
-            preferredTrackKey: confirmation.binding.trackKey
-        )
+        if !confirmation.didMergeWordTimings {
+            triggerAutoSyncToAppleMusicIfEnabled(
+                documentId: confirmation.document.id,
+                preferredTrackKey: confirmation.binding.trackKey
+            )
+        }
         let flowGeneration = flow.operationGeneration
         let trackKey = confirmation.binding.trackKey
         guard currentTrackKey == trackKey, let panel = lyricsPanel else { return }

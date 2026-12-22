@@ -157,6 +157,8 @@ private struct NowPlayingLyricsColumn: View {
     let floatingLyricsControl: AnyView?
     @AppStorage(LyricsPanelView.translationsSettingKey) private var showsTranslations = true
     @AppStorage(LyricsPanelView.pronunciationsSettingKey) private var showsPronunciations = true
+    @AppStorage(FloatingLyricsSettings.karaokeHighlightEnabledKey)
+    private var karaokeHighlightEnabled = FloatingLyricsSettings.defaultKaraokeHighlightEnabled
     @AppStorage(LyricsPanelView.clozeModeSettingKey) private var isClozeMode = false
     @AppStorage(LyricsFocusBlurSettings.radiusPreferenceKey)
     private var inactiveBlurRadius = LyricsFocusBlurSettings.defaultRadius
@@ -202,6 +204,8 @@ private struct NowPlayingLyricsColumn: View {
                   action: { showsTranslations.toggle() }),
             .init(title: "显示注音", symbol: "captions.bubble", isChecked: showsPronunciations,
                   action: { showsPronunciations.toggle() }),
+            .init(title: "逐字高亮", symbol: "highlighter", isChecked: karaokeHighlightEnabled,
+                  action: { karaokeHighlightEnabled.toggle() }),
             .init(title: "盲听生词挖空", symbol: "eye.slash", isChecked: isClozeMode,
                   action: { isClozeMode.toggle() }),
             LyricsMenuActions.focusBlurMenuItem(inactiveBlurRadius: $inactiveBlurRadius)

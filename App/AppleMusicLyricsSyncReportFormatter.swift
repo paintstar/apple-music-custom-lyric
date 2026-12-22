@@ -65,7 +65,7 @@ enum AppleMusicSyncReportFormatter {
             case .skippedNoPersistentID: skippedNoPersistentID += 1
             case .rejectedByMusic: rejected += 1
             case .failed: failed += 1
-            case .skippedExistingLyrics: break
+            case .skippedExistingLyrics, .skippedPotentialAppleLyrics: break
             }
         }
 
@@ -147,6 +147,13 @@ enum AppleMusicSyncReportFormatter {
                 title: "未在「音乐」资料库找到此曲目（请先加入资料库）"
             )
         }
+        if report.skippedPotentialAppleLyricsCount == total {
+            return AppleMusicSyncFeedback(
+                tone: .warning,
+                title: "已跳过可能自带官方歌词的 Apple Music 曲目",
+                detail: "为防止覆盖 Apple 官方同步歌词，需显式确认后才会写入。"
+            )
+        }
         if report.rejectedOrFailedCount == total {
             return allFailedFeedback(for: report.items)
         }
@@ -187,6 +194,9 @@ enum AppleMusicSyncReportFormatter {
         if report.writtenCount > 0 { parts.append("已写入 \(report.writtenCount) 首") }
         if report.alreadyUpToDateCount > 0 { parts.append("已最新 \(report.alreadyUpToDateCount) 首") }
         if report.skippedExistingCount > 0 { parts.append("跳过已有 \(report.skippedExistingCount) 首") }
+        if report.skippedPotentialAppleLyricsCount > 0 {
+            parts.append("可能含官词跳过 \(report.skippedPotentialAppleLyricsCount) 首")
+        }
         if report.trackNotInLibraryCount > 0 { parts.append("未在资料库 \(report.trackNotInLibraryCount) 首") }
         if report.skippedNoPersistentIDCount > 0 { parts.append("无曲目标识 \(report.skippedNoPersistentIDCount) 首") }
         if report.rejectedOrFailedCount > 0 { parts.append("失败/受限 \(report.rejectedOrFailedCount) 首") }
@@ -195,12 +205,15 @@ enum AppleMusicSyncReportFormatter {
             || report.trackNotInLibraryCount > 0
             || report.skippedNoPersistentIDCount > 0
             || report.skippedExistingCount > 0
+            || report.skippedPotentialAppleLyricsCount > 0
         let tone: AppleMusicSyncFeedback.Tone = hasProblem ? .warning : .success
         let detail: String?
         if let firstDetail = firstFailureDetail(in: report.items) {
             detail = firstDetail
         } else if containsSubscriptionWrite(report.items) {
             detail = "部分为订阅曲目，是否同步到手机取决于 Apple Music 资料库策略。"
+        } else if report.skippedPotentialAppleLyricsCount > 0 {
+            detail = "已跳过可能自带 Apple 官方歌词的曲库曲目以防误覆盖。"
         } else {
             detail = nil
         }

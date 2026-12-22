@@ -52,15 +52,12 @@ public enum LRCExporter {
     ) -> LRCExportResult {
         var rows: [(timeMs: Int64, text: String)] = []
         rows.reserveCapacity(document.lines.count)
-        var clampedCount = 0
-        var truncatedCount = 0
-        var untimedCount = 0
-        var translationCount = 0
+        var summary = LossSummary()
 
         for line in document.lines {
-            translationCount += line.translations.count
+            summary.recordLineMetadata(line)
             guard let start = line.startMs else {
-                untimedCount += 1
+                summary.untimedCount += 1
                 continue
             }
             let effective: Int64
@@ -77,11 +74,11 @@ public enum LRCExporter {
             }
             let outputMs = max(effective, 0)
             if effective < 0 {
-                clampedCount += 1
+                summary.clampedCount += 1
             }
             // LRC 百分秒精度低于内部毫秒：非整 10ms 的值被截断，须告知。
             if outputMs % 10 != 0 {
-                truncatedCount += 1
+                summary.truncatedCount += 1
             }
             rows.append((outputMs, line.text))
         }
@@ -93,17 +90,12 @@ public enum LRCExporter {
             document: document,
             mode: mode,
             userDelayMs: userDelayMs,
-            summary: LossSummary(
-                clampedCount: clampedCount,
-                truncatedCount: truncatedCount,
-                untimedCount: untimedCount,
-                translationCount: translationCount
-            )
+            summary: summary
         )
         return LRCExportResult(
             text: rows.isEmpty ? "" : text + "\n",
             lossNotes: notes,
-            clampedLineCount: clampedCount
+            clampedLineCount: summary.clampedCount
         )
     }
 
@@ -120,10 +112,34 @@ public enum LRCExporter {
 
     /// 与模式无关的损失统计。
     struct LossSummary: Sendable {
-        var clampedCount: Int
-        var truncatedCount: Int
-        var untimedCount: Int
-        var translationCount: Int
+        var clampedCount = 0
+        var truncatedCount = 0
+        var untimedCount = 0
+        var translationCount = 0
+        var wordTimedLineCount = 0
+        var explicitEndLineCount = 0
+        var vocalRoleLineCount = 0
+        var pronunciationLineCount = 0
+        var studyNoteLineCount = 0
+
+        mutating func recordLineMetadata(_ line: LyricLine) {
+            translationCount += line.translations.count
+            if let spans = line.wordSpans, !spans.isEmpty {
+                wordTimedLineCount += 1
+            }
+            if line.endMs != nil {
+                explicitEndLineCount += 1
+            }
+            if line.agentId != nil || line.isBackground == true {
+                vocalRoleLineCount += 1
+            }
+            if line.pronunciation != nil {
+                pronunciationLineCount += 1
+            }
+            if line.studyNote != nil {
+                studyNoteLineCount += 1
+            }
+        }
     }
 
     private static func buildLossNotes(
@@ -136,8 +152,9 @@ public enum LRCExporter {
         notes.append("LRC 是互操作格式，不是完整备份：行稳定 id 与待复核（needsReview）标记不会写入。")
         notes.append("未写入：文档元信息（ti/ar/al 等全部标签）与完整 JSON 备份才有的关联信息。")
         if summary.translationCount > 0 {
-            notes.append("未写入：共 \(summary.translationCount) 句译文（LRC 无译文字段；完整保留请使用 JSON 备份）。")
+            notes.append("未写入：共 \(summary.translationCount) 句译文（LRC 无译文字段；完整保留请使用完整 JSON 备份）。")
         }
+        notes.append(contentsOf: richFieldLossNotes(for: summary))
         if summary.untimedCount > 0 {
             notes.append("未写入：共 \(summary.untimedCount) 行未打轴文本（LRC 时间行必须有时间戳）。")
         }
@@ -163,6 +180,36 @@ public enum LRCExporter {
         if summary.truncatedCount > 0 {
             notes.append(
                 "\(summary.truncatedCount) 行时间的精度高于百分之一秒，已按 LRC 百分秒规则向下截断。"
+            )
+        }
+        return notes
+    }
+
+    private static func richFieldLossNotes(for summary: LossSummary) -> [String] {
+        var notes: [String] = []
+        if summary.wordTimedLineCount > 0 {
+            notes.append(
+                "未写入：共 \(summary.wordTimedLineCount) 行逐字时间轴（标准 LRC 仅导出行级起始时间；完整保留请使用完整 JSON 备份）。"
+            )
+        }
+        if summary.explicitEndLineCount > 0 {
+            notes.append(
+                "未写入：共 \(summary.explicitEndLineCount) 行显式行结束时间（标准 LRC 不包含行结束时间；完整保留请使用完整 JSON 备份）。"
+            )
+        }
+        if summary.vocalRoleLineCount > 0 {
+            notes.append(
+                "未写入：共 \(summary.vocalRoleLineCount) 行多声部/背景和声标注（标准 LRC 不支持声部与背景和声；完整保留请使用完整 JSON 备份）。"
+            )
+        }
+        if summary.pronunciationLineCount > 0 {
+            notes.append(
+                "未写入：共 \(summary.pronunciationLineCount) 行逐行注音（LRC 无注音字段；完整保留请使用完整 JSON 备份）。"
+            )
+        }
+        if summary.studyNoteLineCount > 0 {
+            notes.append(
+                "未写入：共 \(summary.studyNoteLineCount) 行学习笔记（LRC 无学习笔记字段；完整保留请使用完整 JSON 备份）。"
             )
         }
         return notes

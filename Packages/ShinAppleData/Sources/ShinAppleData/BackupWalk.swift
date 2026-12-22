@@ -10,6 +10,7 @@ enum WalkLevel {
     case root
     case document
     case line
+    case wordSpan
     /// translations 对象：键是语言代码（开放集合），值是 translation 对象。
     case translations
     case translation
@@ -37,7 +38,12 @@ enum WalkLevel {
                 "lines", "createdAt", "updatedAt"
             ]
         case .line:
-            return ["id", "startMs", "text", "translations", "pronunciation", "studyNote"]
+            return [
+                "id", "startMs", "text", "translations", "pronunciation", "studyNote",
+                "endMs", "wordSpans", "agentId", "isBackground", "parentLineId"
+            ]
+        case .wordSpan:
+            return ["utf16Location", "utf16Length", "startMs", "endMs"]
         case .translations:
             // 语言代码是开放集合，任何键都合法。
             return []
@@ -79,6 +85,8 @@ enum BackupWalk {
     final class Walker {
         let limits: BackupLimits
         var warnings: [BackupWarning] = []
+        /// 全库跨文档累计的逐字时间片总数（受 `limits.maxTotalWordSpans` 约束）。
+        var totalWordSpans = 0
 
         init(limits: BackupLimits) {
             self.limits = limits
@@ -149,6 +157,8 @@ enum BackupWalk {
                 try walkDocumentKey(key: key, value: value, path: path, depth: depth)
             case .line:
                 try walkLineKey(key: key, value: value, path: path, depth: depth)
+            case .wordSpan:
+                try walkWordSpanKey(key: key, value: value, path: path)
             case .translation:
                 try walkTranslationKey(key: key, value: value, path: path)
             case .binding:
@@ -227,8 +237,8 @@ enum BackupWalk {
                 try requireUUID(value, path: path)
             case "text":
                 try requireString(value, path: path, expected: "字符串")
-            case "startMs":
-                // 数值语义（小数/越界/非有限）由 LyricSchemaValidator 检查。
+            case "startMs", "endMs":
+                // 数值语义（小数/越界/非有限/早于 startMs）由 LyricSchemaValidator 检查。
                 try requireNumberOrNil(value, path: path, expected: "整数毫秒或 null")
             case "translations":
                 try walkNestedObject(value, path: path, level: .translations, depth: depth, allowNil: false)
@@ -237,7 +247,7 @@ enum BackupWalk {
             case "studyNote":
                 try walkNestedObject(value, path: path, level: .studyNote, depth: depth, allowNil: true)
             default:
-                break
+                try walkLineRichKey(key: key, value: value, path: path, depth: depth)
             }
         }
 
@@ -260,9 +270,7 @@ enum BackupWalk {
             case "text", "source":
                 try requireString(value, path: path, expected: "字符串")
             case "needsReview":
-                guard value is Bool else {
-                    throw BackupRejection.wrongType(path: path, expected: "布尔")
-                }
+                try requireBool(value, path: path)
             default:
                 break
             }
@@ -347,61 +355,6 @@ enum BackupWalk {
                 for (index, element) in array.enumerated() {
                     try walkUnknownValue(element, path: "\(path)[\(index)]", depth: depth + 1)
                 }
-            }
-        }
-
-        // MARK: - 标量类型检查
-
-        func requireInt(_ value: Any, path: String, expected: String) throws -> Int {
-            guard let number = value as? NSNumber, !isBoolean(number), let int = exactInt(number) else {
-                throw BackupRejection.wrongType(path: path, expected: expected)
-            }
-            return int
-        }
-
-        func requireIntOrNil(_ value: Any, path: String, expected: String) throws {
-            if value is NSNull { return }
-            _ = try requireInt(value, path: path, expected: expected)
-        }
-
-        private func requireNumberOrNil(_ value: Any, path: String, expected: String) throws {
-            if value is NSNull { return }
-            guard let number = value as? NSNumber, !isBoolean(number) else {
-                throw BackupRejection.wrongType(path: path, expected: expected)
-            }
-        }
-
-        func requireString(_ value: Any, path: String, expected: String) throws {
-            guard value is String else {
-                throw BackupRejection.wrongType(path: path, expected: expected)
-            }
-        }
-
-        func requireStringOrNil(_ value: Any, path: String, expected: String) throws {
-            if value is NSNull { return }
-            try requireString(value, path: path, expected: expected)
-        }
-
-        func requireUUID(_ value: Any, path: String) throws {
-            guard let text = value as? String, UUID(uuidString: text) != nil else {
-                throw BackupRejection.invalidUUID(
-                    path: path, value: (value as? String) ?? String(describing: value)
-                )
-            }
-        }
-
-        private func isBoolean(_ number: NSNumber) -> Bool {
-            String(cString: number.objCType) == "c"
-        }
-
-        private func exactInt(_ number: NSNumber) -> Int? {
-            switch String(cString: number.objCType) {
-            case "c", "i", "s", "l", "q":
-                return number.intValue
-            case "f", "d":
-                return Int(exactly: number.doubleValue)
-            default:
-                return nil
             }
         }
     }

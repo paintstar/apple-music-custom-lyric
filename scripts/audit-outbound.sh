@@ -3,7 +3,7 @@
 #
 # App 与各包（含测试）禁止直接网络/子进程调用；本地歌词不通过这些原语出站。
 # ShinLyricsProvider 是唯一允许歌词 HTTP 出站的模块
-# （仅 music.163.com、interface3.music.163.com 与 lrclib.net）；测试经 URLProtocol 拦截，不打真实网络。
+# （仅 music.163.com、interface3.music.163.com、lrclib.net 与 raw.githubusercontent.com）；测试经 URLProtocol 拦截，不打真实网络。
 # Packages/ShinAppServices/Sources/ShinAppServices/AudioLinkImportService.swift 是唯一允许使用
 # Foundation.Process 的文件，仅通过参数数组（禁止 shell）调用本机 yt-dlp 与 ffmpeg。
 # MusicKit 与私有播放 API 禁止使用；Apple Events 原语只能位于 ShinMusicScript。
@@ -72,9 +72,15 @@ root = Path("Packages/ShinLyricsProvider")
 sources_dir = root / "Sources"
 netease_client = root / "Sources/ShinLyricsProvider/NeteaseLyricsClient.swift"
 lrclib_client = root / "Sources/ShinLyricsProvider/LRCLibLyricsClient.swift"
+amll_client = root / "Sources/ShinLyricsProvider/AMLLTTMLClient.swift"
 lrclib_tests = root / "Tests/ShinLyricsProviderTests/LRCLibLyricsClientTests.swift"
-allowed_urlsession_files = {netease_client, lrclib_client}
-allowed_hosts = {"music.163.com", "interface3.music.163.com", "lrclib.net"}
+allowed_urlsession_files = {netease_client, lrclib_client, amll_client}
+allowed_hosts = {
+    "music.163.com",
+    "interface3.music.163.com",
+    "lrclib.net",
+    "raw.githubusercontent.com",
+}
 expected_lrclib_user_agent = "ShinApple/1.0 (https://github.com/paintstar/apple-music-custom-lyric)"
 lrclib_user_agent_literal = f'"{expected_lrclib_user_agent}"'
 
@@ -83,8 +89,8 @@ expected_client_constants = {
         "apiHost": "music.163.com",
         "eapiHost": "interface3.music.163.com",
         "searchPath": "/api/search/get",
-        "eapiLyricPath": "/eapi/song/lyric",
-        "eapiLyricAPIPath": "/api/song/lyric",
+        "eapiLyricPath": "/eapi/song/lyric/v1",
+        "eapiLyricAPIPath": "/api/song/lyric/v1",
     },
     lrclib_client: {
         "apiHost": "lrclib.net",
@@ -92,14 +98,26 @@ expected_client_constants = {
         "getPathPrefix": "/api/get/",
         "userAgent": expected_lrclib_user_agent,
     },
+    amll_client: {
+        "rawHost": "raw.githubusercontent.com",
+        "rawIndexPath": "/amll-dev/amll-ttml-db/main/metadata/raw-lyrics-index.jsonl",
+        "ncmLyricsPathPrefix": "/amll-dev/amll-ttml-db/main/ncm-lyrics/",
+        "rawLyricsPathPrefix": "/amll-dev/amll-ttml-db/main/raw-lyrics/",
+    },
 }
 allowed_host_assignments = {
     netease_client: {"Self.apiHost", "Self.eapiHost"},
     lrclib_client: {"Self.apiHost"},
+    amll_client: {"Self.rawHost"},
 }
 allowed_path_assignments = {
     netease_client: {"Self.searchPath", "Self.eapiLyricPath"},
     lrclib_client: {"Self.searchPath", "Self.getPathPrefix + String(trackId)"},
+    amll_client: {
+        "Self.rawIndexPath",
+        "Self.rawLyricsPathPrefix + validatedFilename",
+        'Self.ncmLyricsPathPrefix + String(songId) + ".ttml"',
+    },
 }
 failures = 0
 
@@ -132,7 +150,7 @@ for path in sorted(root.rglob("*.swift")):
         if line.lstrip().startswith("//"):
             continue
         if is_source_file and "URLSession" in line and path not in allowed_urlsession_files:
-            fail(path, number, "Sources 中 URLSession 仅允许出现在 NeteaseLyricsClient.swift 与 LRCLibLyricsClient.swift")
+            fail(path, number, "Sources 中 URLSession 仅允许出现在 NeteaseLyricsClient.swift、LRCLibLyricsClient.swift 与 AMLLTTMLClient.swift")
         if forbidden.search(line):
             fail(path, number, "出现歌词 HTTP 例外之外的出站或凭据原语")
         line_for_url_check = line
@@ -161,7 +179,7 @@ for path in sorted(root.rglob("*.swift")):
             fail(path, number, "请求 path 必须引用搜索或歌词集中常量")
 if failures:
     raise SystemExit(1)
-print("  通过：三项精确 host 白名单、URLSession 范围、搜索/歌词端点与出站原语符合当前匿名获取范围。")
+print("  通过：四项精确 host 白名单（music.163.com、interface3.music.163.com、lrclib.net、raw.githubusercontent.com）、URLSession 范围、搜索/歌词端点与出站原语符合当前匿名获取范围。")
 AUDIT_PY
 then
   :
@@ -489,7 +507,7 @@ fi
 echo ""
 if [ "$FAILURES" -eq 0 ]; then
   echo "audit-outbound：通过。播放集成限于 ShinMusicScript → 本机 Music.app 公开脚本；"
-  echo "网络出站限于 ShinLyricsProvider → music.163.com / interface3.music.163.com / lrclib.net（搜索与歌词文本），"
+  echo "网络出站限于 ShinLyricsProvider → music.163.com / interface3.music.163.com / lrclib.net / raw.githubusercontent.com（搜索与歌词文本），"
   echo "ShinAIProvider/OpenAICompatibleClient.swift → 用户配置的 HTTPS/本地回环 OpenAI 兼容端点，"
   echo "以及 AppUpdateNetworkClient.swift → GitHub Releases 公开版本检查与安装包下载；"
   echo "本地子进程限于 AudioLinkImportService.swift（yt-dlp/ffmpeg）与 AppUpdateInstaller.swift（ditto/hdiutil/codesign/zsh 原子替换）；"

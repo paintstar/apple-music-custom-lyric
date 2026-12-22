@@ -121,7 +121,7 @@ struct BackupV3Tests {
 
         let exportData = try await storeA.exportBackup(at: Fixture.fixedDate)
         let exported = try JSONDecoder().decode(BackupFile.self, from: exportData)
-        #expect(exported.schemaVersion == 3)
+        #expect(exported.schemaVersion == BackupFile.currentSchemaVersion)
         #expect(exported.vocabularyEntries == [entry])
         #expect(exported.vocabularyOccurrences?.count == 2)
 

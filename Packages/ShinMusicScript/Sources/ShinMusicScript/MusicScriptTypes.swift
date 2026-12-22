@@ -71,6 +71,8 @@ public struct MusicScriptRawSnapshot: Equatable, Sendable {
     public var album: String?
     /// 曲目时长（秒，词典 real）；读取失败为 nil。
     public var durationSeconds: Double?
+    /// 读取 `playerPosition` 时的宿主单调时钟中点时刻（毫秒）；nil 表示由控制器使用采样结束时刻。
+    public let positionSampledAtMonotonicMs: Int64?
 
     public init(
         playerStateCode: Int? = nil,
@@ -79,7 +81,8 @@ public struct MusicScriptRawSnapshot: Equatable, Sendable {
         title: String? = nil,
         artist: String? = nil,
         album: String? = nil,
-        durationSeconds: Double? = nil
+        durationSeconds: Double? = nil,
+        positionSampledAtMonotonicMs: Int64? = nil
     ) {
         self.playerStateCode = playerStateCode
         self.positionSeconds = positionSeconds
@@ -88,6 +91,7 @@ public struct MusicScriptRawSnapshot: Equatable, Sendable {
         self.artist = artist
         self.album = album
         self.durationSeconds = durationSeconds
+        self.positionSampledAtMonotonicMs = positionSampledAtMonotonicMs
     }
 }
 

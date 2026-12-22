@@ -14,6 +14,7 @@ struct MusicLyricsWriteScriptTests {
         #expect(source.contains("else if cs is (not uploaded) then"))
         #expect(source.contains("if allowOverwrite is false then"))
         #expect(source.contains("return {\"read_error\", cloudToken, errNum as text, emptyPlayback}"))
+        #expect(source.contains("return {\"potential_apple_lyrics\", cloudToken, \"\", emptyPlayback}"))
         #expect(source.contains("set writeStatus to \"write_error\""))
         #expect(source.contains("set writeStatus to \"readback_error\""))
         #expect(source.contains("if hadActiveTrack and activePID is pid and priorState is \"playing\" then"))
@@ -373,7 +374,7 @@ extension MusicLyricsWriteScriptTests {
         ))
     }
 
-    @Test("Mock 大小写不敏感匹配 persistentID，且纯空白已有歌词不触发冲突")
+    @Test("Mock 大小写不敏感匹配 persistentID：matched 先拦截再确认覆盖，uploaded/notUploaded 纯空白旧词直写")
     func mockCaseInsensitivePersistentIDAndBlankExistingLyrics() async throws {
         let controller = MockPlaybackController()
         let track0 = MockMusicLibrary.tracks[0]
@@ -382,7 +383,13 @@ extension MusicLyricsWriteScriptTests {
 
         controller.setMockCloudStatus(.matched, forPersistentID: lowerPID0)
         controller.mockCustomLyricsByPersistentID[lowerPID0] = " \r\n\t "
-        let written = try await controller.writeCustomLyrics("纸船穿过晴空", for: lowerRef0, overwriteExisting: false)
+        let blocked = try await controller.writeCustomLyrics("纸船穿过晴空", for: lowerRef0, overwriteExisting: false)
+        #expect(blocked == MusicLyricsWriteOutcome(
+            persistentID: lowerPID0, status: .skippedPotentialAppleLyrics(cloudStatus: .matched)
+        ))
+        #expect(controller.mockCustomLyricsByPersistentID[track0.persistentID] == " \r\n\t ")
+
+        let written = try await controller.writeCustomLyrics("纸船穿过晴空", for: lowerRef0, overwriteExisting: true)
         #expect(written == MusicLyricsWriteOutcome(persistentID: lowerPID0, status: .written(cloudStatus: .matched)))
         #expect(controller.mockCustomLyricsByPersistentID[track0.persistentID] == "纸船穿过晴空")
 
@@ -401,8 +408,10 @@ extension MusicLyricsWriteScriptTests {
             Issue.record("预期小写配置的拒绝规则命中大写 trackRef")
         }
         controller.clearMockLyricsWriteRejection(forPersistentID: track1.persistentID)
+        controller.setMockCloudStatus(.notUploaded, forPersistentID: track1.persistentID)
+        controller.mockCustomLyricsByPersistentID[track1.persistentID] = " \r\n "
         let afterClear = try await controller.writeCustomLyrics("恢复写入", for: track1.trackRef, overwriteExisting: false)
-        #expect(afterClear == MusicLyricsWriteOutcome(persistentID: track1.persistentID, status: .written(cloudStatus: .uploaded)))
+        #expect(afterClear == MusicLyricsWriteOutcome(persistentID: track1.persistentID, status: .written(cloudStatus: .notUploaded)))
     }
 
     @Test("真实 OSA executeAppleEvent 零 Music 端到端往返：4元组覆盖/非覆盖分支及特殊字符无注入无截断")

@@ -50,15 +50,35 @@ public struct NeteaseSongCandidate: Identifiable, Equatable, Sendable {
 /// 取回的歌词（纯文本，未解析成项目文档——那一步走既有导入管线）。
 public struct NeteaseLyrics: Equatable, Sendable {
     public let songId: Int64
-    /// 原文 LRC 文本（网易云 `lrc.lyric`）。
+    /// 原文 LRC 文本（网易云 `lrc.lyric`；仅返回 YRC 逐字歌词时为空串）。
     public let originalLRC: String
     /// 翻译 LRC 文本（网易云 `tlyric.lyric`）；无翻译为 nil。
     public let translatedLRC: String?
+    /// 逐字 YRC 原文（网易云 `yrc.lyric`）；无逐字歌词时为 nil。
+    public let yrcLyrics: String?
+    /// YRC 对齐译文（网易云 `ytlrc.lyric`）；无译文时为 nil。
+    public let yrcTranslatedLRC: String?
+    /// YRC 对齐罗马音（网易云 `yromalrc.lyric`）；无罗马音时为 nil。
+    public let yrcRomanizedLRC: String?
+    /// LRC 对齐罗马音（网易云 `romalrc.lyric`）；无罗马音时为 nil。
+    public let romanizedLRC: String?
 
-    public init(songId: Int64, originalLRC: String, translatedLRC: String?) {
+    public init(
+        songId: Int64,
+        originalLRC: String,
+        translatedLRC: String?,
+        yrcLyrics: String? = nil,
+        yrcTranslatedLRC: String? = nil,
+        yrcRomanizedLRC: String? = nil,
+        romanizedLRC: String? = nil
+    ) {
         self.songId = songId
         self.originalLRC = originalLRC
         self.translatedLRC = translatedLRC
+        self.yrcLyrics = yrcLyrics
+        self.yrcTranslatedLRC = yrcTranslatedLRC
+        self.yrcRomanizedLRC = yrcRomanizedLRC
+        self.romanizedLRC = romanizedLRC
     }
 }
 

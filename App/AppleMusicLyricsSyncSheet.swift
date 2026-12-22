@@ -48,8 +48,8 @@ struct AppleMusicLyricsSyncSheet: View {
                 .frame(width: 196, alignment: .leading)
                 .accessibilityLabel("写入排版格式")
             }
-            Toggle("覆盖「音乐」中已有自定义歌词", isOn: $syncModel.batchOverwriteExisting)
-            Text("默认仅写入「音乐」中尚无自定义歌词的曲目；已最新曲目会自动跳过，部分订阅曲目可能受曲库限制无法写入。")
+            Toggle("覆盖已有自定义歌词及 Apple Music 曲库曲目", isOn: $syncModel.batchOverwriteExisting)
+            Text("默认仅直接写入纯本地或已上传曲目（且无自定义歌词）；Apple Music 订阅 / 匹配 / 已购曲目可能自带官方同步歌词，默认跳过以防误覆盖。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -136,6 +136,7 @@ struct AppleMusicLyricsSyncSheet: View {
     }
 
     private func reportView(_ report: AppleMusicBatchSyncReport) -> some View {
+        let skippedProtectedCount = report.skippedExistingCount + report.skippedPotentialAppleLyricsCount
         let issueCount = report.rejectedOrFailedCount
             + report.trackNotInLibraryCount
             + report.skippedNoPersistentIDCount
@@ -160,7 +161,7 @@ struct AppleMusicLyricsSyncSheet: View {
             HStack(spacing: 10) {
                 BatchSyncStatBadge(title: "已写入", value: report.writtenCount, tint: .green)
                 BatchSyncStatBadge(title: "已最新", value: report.alreadyUpToDateCount, tint: .accentColor)
-                BatchSyncStatBadge(title: "跳过已有", value: report.skippedExistingCount, tint: .orange)
+                BatchSyncStatBadge(title: "跳过保护", value: skippedProtectedCount, tint: .orange)
                 BatchSyncStatBadge(title: "受限或失败", value: issueCount, tint: issueCount > 0 ? .red : .secondary)
             }
 
@@ -242,7 +243,8 @@ struct AppleMusicLyricsSyncSheet: View {
             switch item.outcome {
             case .written, .alreadyUpToDate:
                 return false
-            case .skippedExistingLyrics, .skippedNoPersistentID, .trackNotInLibrary, .rejectedByMusic, .failed:
+            case .skippedExistingLyrics, .skippedPotentialAppleLyrics, .skippedNoPersistentID,
+                 .trackNotInLibrary, .rejectedByMusic, .failed:
                 return true
             }
         }
@@ -318,6 +320,7 @@ private struct BatchSyncDetailRow: View {
     private var statusTag: String {
         switch item.outcome {
         case .skippedExistingLyrics: return "跳过已有"
+        case .skippedPotentialAppleLyrics: return "可能含官词"
         case .trackNotInLibrary: return "不在资料库"
         case .skippedNoPersistentID: return "无曲目标识"
         case .rejectedByMusic: return "曲库受限"
@@ -329,7 +332,7 @@ private struct BatchSyncDetailRow: View {
 
     private var tagColor: Color {
         switch item.outcome {
-        case .skippedExistingLyrics, .trackNotInLibrary, .skippedNoPersistentID:
+        case .skippedExistingLyrics, .skippedPotentialAppleLyrics, .trackNotInLibrary, .skippedNoPersistentID:
             return .orange
         case .rejectedByMusic, .failed:
             return .red
@@ -352,6 +355,8 @@ private struct BatchSyncDetailRow: View {
             }
             let snippet = singleLine.count > 36 ? String(singleLine.prefix(36)) + "…" : singleLine
             return "已有歌词「\(snippet)」（\(cloudStatus.displayName)），未勾选覆盖。"
+        case .skippedPotentialAppleLyrics(let cloudStatus):
+            return "属于「\(cloudStatus.displayName)」曲目，公开脚本无法检测是否含 Apple 官方歌词，已跳过以防覆盖；如需写入请勾选上方覆盖选项。"
         case .trackNotInLibrary:
             return "未在「音乐」资料库找到此曲目，请确认已加入资料库。"
         case .skippedNoPersistentID:

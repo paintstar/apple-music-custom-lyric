@@ -1,7 +1,7 @@
 import SwiftUI
 import ShinLyricsProvider
 
-// 在线获取歌词弹窗：支持「歌词库（网易云 + LRCLIB）」与「DeepSeek 网页搜索」双模式。
+// 在线获取歌词弹窗：支持「歌词库（全部来源 / AMLL 逐字库 / 网易云 / LRCLIB）」与「DeepSeek 网页搜索」两模式。
 // 取词完成后不直接写库：文本交回既有导入流程（预览 → 用户确认），
 // 用户在这里看到的承诺是「选一首对的歌」，不是「歌词已保存」。
 
@@ -11,6 +11,7 @@ struct NeteaseLyricsFetchView: View {
     var onClose: () -> Void
 
     @State private var selectedCandidateId: String?
+    @State private var hasManualSelection = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -34,16 +35,28 @@ struct NeteaseLyricsFetchView: View {
         }
         .padding(20)
         .frame(width: 580, height: 560)
+        .task {
+            model.startInitialSearchIfNeeded()
+        }
         .onChange(of: model.phase, initial: true) { _, newPhase in
             if case let .candidates(ranked) = newPhase {
-                let keepsSelection = selectedCandidateId.map { current in
-                    ranked.contains(where: { $0.candidate.id == current })
-                } ?? false
-                if !keepsSelection {
+                if !hasManualSelection {
                     selectedCandidateId = ranked.first?.candidate.id
+                } else {
+                    let keepsSelection = selectedCandidateId.map { current in
+                        ranked.contains(where: { $0.candidate.id == current })
+                    } ?? false
+                    if !keepsSelection {
+                        selectedCandidateId = ranked.first?.candidate.id
+                        hasManualSelection = false
+                    }
                 }
             } else if case .searching = newPhase {
                 selectedCandidateId = nil
+                hasManualSelection = false
+            } else if case .idle = newPhase {
+                selectedCandidateId = nil
+                hasManualSelection = false
             }
         }
         .onDisappear { model.cancel() }
@@ -125,7 +138,7 @@ struct NeteaseLyricsFetchView: View {
     private var isActiveModeSearching: Bool {
         switch model.activeMode {
         case .library:
-            return model.phase == .searching
+            return model.phase == .searching || model.isRefreshingAMLLIndex
         case .webSearch:
             return model.webSearchPhase == .searching
         }
@@ -163,6 +176,9 @@ struct NeteaseLyricsFetchView: View {
                 canSearch: canSearch,
                 onClose: onClose
             )
+            if shouldShowSearchFallbackNote, let note = model.searchFallbackNote {
+                searchFallbackBanner(note)
+            }
             switch model.phase {
             case .idle, .searching:
                 idleContent
@@ -193,10 +209,47 @@ struct NeteaseLyricsFetchView: View {
             .pickerStyle(.segmented)
             .labelsHidden()
             .controlSize(.small)
-            .frame(maxWidth: 260)
+            .frame(maxWidth: 360)
             .disabled(!canSearch)
             Spacer(minLength: 0)
+            if model.searchScope == .amllTtmlDb {
+                refreshAMLLIndexButton
+            }
         }
+    }
+
+    private var refreshAMLLIndexButton: some View {
+        Button {
+            model.refreshAMLLIndexAndSearch()
+        } label: {
+            HStack(spacing: 4) {
+                if model.isRefreshingAMLLIndex {
+                    ProgressView()
+                        .controlSize(.mini)
+                } else {
+                    Image(systemName: "arrow.clockwise")
+                }
+                Text("刷新索引")
+            }
+            .font(.caption)
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .help(amllIndexTooltip)
+        .disabled(!canSearch || isActiveModeSearching)
+    }
+
+    private var amllIndexTooltip: String {
+        guard let status = model.amllIndexStatus else {
+            return "刷新本机 AMLL 逐字库索引缓存（ETag 304 轻量检查）"
+        }
+        let prefix = model.amllUsedOfflineFallback ? "离线缓存复用 · " : ""
+        let countText = "已缓存 \(status.entryCount) 首"
+        if let updatedAt = status.updatedAt {
+            let formatted = Self.amllUpdatedAtFormatter.string(from: updatedAt)
+            return "\(prefix)\(countText) · 更新于 \(formatted)（点击按 ETag 检查更新）"
+        }
+        return "\(prefix)\(countText)（点击按 ETag 检查更新）"
     }
 
     private var searchScopeBinding: Binding<LyricsSearchScope> {
@@ -231,52 +284,52 @@ struct NeteaseLyricsFetchView: View {
 
     private var idleGuidanceText: String {
         switch model.searchScope {
-        case .netease:
-            return "输入歌名（可加歌手）优先搜索网易云歌词库。\n若未找到或需要欧美同步词，可切换至 LRCLIB 备选或 DeepSeek 网页搜索。"
-        case .lrclib:
-            return "当前使用 LRCLIB 备选歌词库，候选会展示正文首句预览。\n若遇到罗马音歌词，建议切回网易云或使用 DeepSeek 网页搜索。"
         case .all:
-            return "同时搜索网易云与 LRCLIB 歌词库（同分优先网易云，疑似罗马音自动降权）。\n同名歌曲较多，请按来源、歌手、时长与正文预览核对候选。"
+            return "自动检索全部歌词库来源，有逐字歌词时优先置顶展示。\n请按标签、歌手与时长核对候选，点击获取后可预览正文并校验逐字完整度。"
+        case .amllTtmlDb:
+            return "当前仅搜索 AMLL 逐字库本机缓存索引，点击获取后可预览正文并校验逐字完整度。\n可点击右侧「刷新索引」检查更新，或切换至「全部来源」。"
+        case .netease:
+            return "当前仅搜索网易云歌词库。\n若未找到，可切换至「全部来源」或使用 DeepSeek 网页搜索。"
+        case .lrclib:
+            return "当前仅搜索 LRCLIB 歌词库，点击获取后可在导入页预览正文。\n若遇到罗马音歌词，建议切回「全部来源」或使用 DeepSeek 网页搜索。"
         }
     }
 
     private var searchingStatusText: String {
         switch model.searchScope {
+        case .all: return "正在搜索歌词库……"
+        case .amllTtmlDb: return "正在检索 AMLL 逐字库……"
         case .netease: return "正在搜索网易云音乐……"
         case .lrclib: return "正在搜索 LRCLIB 歌词库……"
-        case .all: return "正在搜索网易云与 LRCLIB 歌词库……"
         }
     }
 
     private var fallbackActionButtons: some View {
-        HStack(spacing: 8) {
-            if model.searchScope == .netease {
-                lrclibFallbackButton
+        VStack(spacing: 8) {
+            HStack(spacing: 6) {
+                Text("没找到？")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Button {
+                    model.switchToWebSearchAndSearch()
+                } label: {
+                    Label("试试 DeepSeek 网页搜索（需要配置 API KEY）", systemImage: "globe")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(!canSearch)
             }
-            webSearchFallbackButton
+            if model.searchScope != .all {
+                Button {
+                    Task { await model.switchToAllSourcesAndSearch() }
+                } label: {
+                    Label("搜索全部来源", systemImage: "magnifyingglass")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(!canSearch || isActiveModeSearching)
+            }
         }
-    }
-
-    private var lrclibFallbackButton: some View {
-        Button {
-            Task { await model.switchToLRCLibAndSearch() }
-        } label: {
-            Label("试试 LRCLIB 备选", systemImage: "text.quote")
-        }
-        .buttonStyle(.bordered)
-        .controlSize(.small)
-        .disabled(!canSearch || isActiveModeSearching)
-    }
-
-    private var webSearchFallbackButton: some View {
-        Button {
-            model.switchToWebSearchAndSearch()
-        } label: {
-            Label("用 DeepSeek 网页搜索", systemImage: "globe")
-        }
-        .buttonStyle(.bordered)
-        .controlSize(.small)
-        .disabled(!canSearch)
     }
 
     private func alertBar(_ message: String) -> some View {
@@ -292,30 +345,66 @@ struct NeteaseLyricsFetchView: View {
 
 private extension NeteaseLyricsFetchView {
 
+    static let amllUpdatedAtFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "MM-dd HH:mm"
+        return formatter
+    }()
+
     // MARK: - 候选列表
+
+    var shouldShowSearchFallbackNote: Bool {
+        switch model.phase {
+        case .idle, .searching, .candidates:
+            return true
+        case .fetching, .delivered:
+            return false
+        }
+    }
+
+    func searchFallbackBanner(_ note: String) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: "info.circle")
+            Text(note)
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .fixedSize(horizontal: false, vertical: true)
+    }
 
     func candidateList(_ ranked: [RankedOnlineCandidate]) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            if let note = model.searchFallbackNote {
-                HStack(spacing: 4) {
-                    Image(systemName: "info.circle")
-                    Text(note)
+            HStack(spacing: 8) {
+                Text("候选（按匹配度排序，点击获取后可预览正文并校验逐字完整度）")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 0)
+                if model.isProbingCandidateQuality {
+                    HStack(spacing: 4) {
+                        ProgressView()
+                            .controlSize(.mini)
+                        Text("正在核验打轴质量…")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    .fixedSize()
                 }
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
             }
-            Text("候选（按匹配度排序，请核对来源、歌手、时长与正文预览）")
-                .font(.caption)
-                .foregroundStyle(.secondary)
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 6) {
                     ForEach(ranked) { item in
                         OnlineLyricsCandidateRow(
                             item: item,
                             localDurationMs: model.matchQuery.durationMs,
+                            isExactNeteaseMatch: model.isExactNeteaseMatch(item.candidate),
+                            quality: model.candidateQualities[item.candidate.id],
                             isSelected: selectedCandidateId == item.candidate.id,
-                            onSelect: { selectedCandidateId = item.candidate.id },
+                            onSelect: {
+                                selectedCandidateId = item.candidate.id
+                                hasManualSelection = true
+                            },
                             onDoubleClick: {
                                 guard canSearch else { return }
                                 Task { await model.deliver(item) }
@@ -331,32 +420,16 @@ private extension NeteaseLyricsFetchView {
 
     func candidateFooter(_ ranked: [RankedOnlineCandidate]) -> some View {
         HStack {
-            if model.searchScope == .netease {
-                HStack(spacing: 4) {
-                    Text("没找到？")
-                        .foregroundStyle(.secondary)
-                    Button("试试 LRCLIB") {
-                        Task { await model.switchToLRCLibAndSearch() }
-                    }
-                    .buttonStyle(.link)
-                    .disabled(!canSearch || isActiveModeSearching)
-                    Text("·")
-                        .foregroundStyle(.secondary)
-                    Button("DeepSeek 网页搜索 →") {
-                        model.switchToWebSearchAndSearch()
-                    }
-                    .buttonStyle(.link)
-                    .disabled(!canSearch)
-                }
-                .font(.caption)
-            } else {
-                Button("没找到？试试 DeepSeek 网页搜索 →") {
+            HStack(spacing: 4) {
+                Text("没找到？")
+                    .foregroundStyle(.secondary)
+                Button("试试 DeepSeek 网页搜索（需要配置 API KEY） →") {
                     model.switchToWebSearchAndSearch()
                 }
                 .buttonStyle(.link)
-                .font(.caption)
                 .disabled(!canSearch)
             }
+            .font(.caption)
             Spacer()
             Button("获取歌词") {
                 guard let id = selectedCandidateId,
@@ -374,8 +447,13 @@ private extension NeteaseLyricsFetchView {
     func fetchingContent(_ candidate: OnlineLyricsCandidate) -> some View {
         VStack(spacing: 10) {
             ProgressView().controlSize(.regular)
-            Text("正在从 \(candidate.source.displayName) 获取《\(candidate.title)》的歌词……")
-                .foregroundStyle(.secondary)
+            if candidate.source == .amllTtmlDb {
+                Text("正在获取《\(candidate.title)》的逐字歌词……")
+                    .foregroundStyle(.secondary)
+            } else {
+                Text("正在从 \(candidate.source.displayName) 获取《\(candidate.title)》的歌词……")
+                    .foregroundStyle(.secondary)
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }

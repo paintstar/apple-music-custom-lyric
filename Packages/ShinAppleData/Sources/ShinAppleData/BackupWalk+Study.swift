@@ -160,15 +160,4 @@ extension BackupWalk.Walker {
             break
         }
     }
-
-    private func requireUUIDOrNil(_ value: Any, path: String) throws {
-        if value is NSNull { return }
-        try requireUUID(value, path: path)
-    }
-
-    private func requireBool(_ value: Any, path: String) throws {
-        guard value is Bool else {
-            throw BackupRejection.wrongType(path: path, expected: "布尔")
-        }
-    }
 }

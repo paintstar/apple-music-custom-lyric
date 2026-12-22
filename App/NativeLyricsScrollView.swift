@@ -27,6 +27,12 @@ struct NativeLyricsScrollView: NSViewRepresentable {
     var focusesPlayback = false
     var focusBlurRadius: CGFloat = CGFloat(LyricsFocusBlurSettings.defaultRadius)
     var userDelayMs: Int64 = 0
+    var trackEpoch = 0
+    var karaokeHighlightEnabled = FloatingLyricsSettings.defaultKaraokeHighlightEnabled
+    var karaokePosition: (() -> Int64?)?
+    var wordProgressesForLine: ((UUID, Int64) -> [LyricsWordProgress]?)?
+    var karaokeIsPlaying = false
+    var karaokeWakeCount: UInt64 = 0
     var vocabularyOccurrences: [VocabularyOccurrence] = []
     var isClozeMode = false
     var onWordSelection: ((LyricsWordSelection?) -> Void)?
@@ -78,22 +84,26 @@ final class LyricsScrollView: NSScrollView {
     var scrollMotion: LyricsScrollMotion?
     var jump: LyricsJumpTransition?
     var waitingNeedsFrames = false
+    var karaokeNeedsFrames = false
+    let karaokeCursorGuard = FloatingKaraokeCursorGuard()
+    var isConfiguring = false
     var hasActiveDisplayLink: Bool { frameLink != nil }
     var isScrollAnimating: Bool { scrollMotion != nil || jump != nil }
-    private var contentKey: String?
+    var contentKey: String?
     private var measuredSize: NSSize = .zero
     private var measuredDocumentSize: NSSize = .zero
     var needsTextLayout = true
     private var isLayingOutText = false
     var appliedStudyMarksKey: StudyMarksKey?
     var hasActiveWordSelection = false
-    private var lastClearSelectionToken = 0
+    var lastClearSelectionToken = 0
     /// 嵌套配置、重排和动画定位都不能被误认为用户浏览。
     private var programmaticScrollDepth = 0
-    private var accessibilityRows: [UUID: LyricRowAccessibilityElement] = [:]
-    private var lastRequestId: UUID?
+    var accessibilityRows: [UUID: LyricRowAccessibilityElement] = [:]
+    var lastRequestId: UUID?
     var configuration: NativeLyricsScrollView?
-    private var targetLineId: UUID?
+    var targetLineId: UUID?
+    var targetPrefersWaitingSlot = true
     var textTopInset: CGFloat = 0
     private var viewportAnchorOffset: CGFloat {
         contentSize.height * (configuration?.resolvedViewportAnchorFraction ?? LyricsViewportAnchorKey.defaultValue)
@@ -127,6 +137,9 @@ final class LyricsScrollView: NSScrollView {
         textLayout.textView.replayCursorRects = { [weak self] in
             self?.visibleReplayRows().map(\.interactionFrame) ?? []
         }
+        textLayout.textView.onHasTextSelectionChanged = { [weak self] _ in
+            self?.handleTextSelectionPresenceChanged()
+        }
         installStudyCallbacks()
     }
 
@@ -153,6 +166,7 @@ final class LyricsScrollView: NSScrollView {
                 self, selector: #selector(windowResignedKey), name: NSWindow.didResignKeyNotification, object: window
             )
             waitForStableGeometry()
+            updateKaraokeHighlights()
             ensureDisplayLink()
         }
     }
@@ -168,7 +182,9 @@ final class LyricsScrollView: NSScrollView {
             return
         }
         updateWaitingIndicator()
-        if configuration?.followsPlayback == true, let targetLineId, let target = offset(for: targetLineId) {
+        updateKaraokeHighlights()
+        if configuration?.followsPlayback == true, let targetLineId,
+           let target = offset(for: targetLineId, prefersWaitingSlot: targetPrefersWaitingSlot) {
             cancelAnimation()
             setScrollOffset(target)
         }
@@ -196,8 +212,12 @@ final class LyricsScrollView: NSScrollView {
     }
 
     func configure(_ value: NativeLyricsScrollView) {
+        isConfiguring = true
         programmaticScrollDepth += 1
-        defer { programmaticScrollDepth -= 1 }
+        defer {
+            programmaticScrollDepth -= 1
+            isConfiguring = false
+        }
         textLayout.animatesEmphasis = !value.reduceMotion
         if value.reduceMotion {
             textLayout.finishEmphasis()
@@ -213,53 +233,30 @@ final class LyricsScrollView: NSScrollView {
             textLayout.textView.clearInteraction()
             accessibilityRows.removeAll()
         }
-        let key = "\(value.document.id):\(value.document.revision):\(value.showTranslations):\(value.showPronunciations)"
-            + ":\(value.typography.lineSize):\(value.typography.pronunciationSize)"
-            + ":\(value.typography.translationSize):\(value.userDelayMs)"
-        let didRebuild = key != contentKey
-        if didRebuild {
-            cancelAnimation()
-            contentKey = key
-            textLayout.textView.clearInteraction()
-            clearActiveSelectionOnRebuild()
-            accessibilityRows.removeAll()
-            textLayout.rebuild(
-                document: value.document,
-                typography: value.typography,
-                showTranslations: value.showTranslations,
-                showPronunciations: value.showPronunciations,
-                userDelayMs: value.userDelayMs
-            )
-            needsTextLayout = true
-            targetLineId = nil
-            lastRequestId = nil
-        }
-        if value.clearSelectionToken != lastClearSelectionToken {
-            lastClearSelectionToken = value.clearSelectionToken
-            textLayout.textView.setSelectedRange(NSRange(location: 0, length: 0))
-            hasActiveWordSelection = false
-        }
+        let didRebuild = rebuildDocumentIfNeeded(value)
+        let selectionClearedByToken = clearSelectionIfRequested(token: value.clearSelectionToken)
         syncStudyMarksIfNeeded(
             document: value.document,
             occurrences: value.vocabularyOccurrences,
             isClozeMode: value.isClozeMode,
             didRebuild: didRebuild
         )
-        textLayout.manager.blurRadius = value.focusBlurRadius
-        let focusesPlayback = value.focusesPlayback && textLayout.manager.blurRadius > 0
-            && value.followsPlayback && value.waitingInterval == nil
-        let animatesFocus = textLayout.focusesPlayback && focusesPlayback && !value.reduceMotion
-            && !didRebuild && !interactionChanged && jump?.positioned != false
-            && window?.occlusionState.contains(.visible) == true && !textLayout.textView.hasTextSelection
-        textLayout.focusesPlayback = focusesPlayback
-        let focusDistance = animatesFocus ? contentSize.height * LyricsMotionStyle.jumpViewportFraction : nil
-        let transfersFocus = textLayout.highlight(lineIds: value.currentLineIds, focusDistance: focusDistance)
+        let transfersFocus = applyFocusAndHighlight(
+            value,
+            didRebuild: didRebuild,
+            interactionChanged: interactionChanged
+        )
         layoutTextIfNeeded()
         updateWaitingIndicator()
+        updateKaraokeHighlights()
+        if selectionClearedByToken {
+            textLayout.refreshEmphasisForSelectionChange()
+        }
         updateAccessibilityRows()
         ensureDisplayLink()
         if !value.followsPlayback { cancelAnimation() }
-        if value.reduceMotion, value.followsPlayback, let targetLineId, let target = offset(for: targetLineId) {
+        if value.reduceMotion, value.followsPlayback, let targetLineId,
+           let target = offset(for: targetLineId, prefersWaitingSlot: targetPrefersWaitingSlot) {
             // 开关减少动态效果时请求 ID 可能不变，仍须完成被中断的当前定位。
             setScrollOffset(target)
         }
@@ -269,7 +266,14 @@ final class LyricsScrollView: NSScrollView {
         lastRequestId = request.requestId
         let previousLineId = targetLineId
         targetLineId = request.lineId
-        scroll(to: request.lineId, animated: animate, previousLineId: previousLineId, transfersFocus: transfersFocus)
+        targetPrefersWaitingSlot = request.prefersWaitingSlot
+        scroll(
+            to: request.lineId,
+            animated: animate,
+            previousLineId: previousLineId,
+            transfersFocus: transfersFocus,
+            prefersWaitingSlot: request.prefersWaitingSlot
+        )
     }
 
     private func layoutTextIfNeeded() {
@@ -300,22 +304,25 @@ final class LyricsScrollView: NSScrollView {
         measuredDocumentSize = canvas.frame.size
         needsTextLayout = false
         if configuration?.followsPlayback == true,
-           let targetLineId, let target = offset(for: targetLineId) {
+           let targetLineId, let target = offset(for: targetLineId, prefersWaitingSlot: targetPrefersWaitingSlot) {
             setScrollOffset(target)
         } else {
             setScrollOffset(oldOffset + textTopInset - oldInset, alignsToBacking: false)
         }
         updateWaitingIndicator()
+        updateKaraokeHighlights()
         updateAccessibilityRows()
         waitForStableGeometry()
     }
 
-    func offset(for lineId: UUID) -> CGFloat? {
+    func offset(for lineId: UUID, prefersWaitingSlot: Bool = true) -> CGFloat? {
         guard let index = textLayout.rowIndices[lineId] else { return nil }
         let rowY: CGFloat
-        if let interval = configuration?.waitingInterval, interval.shouldShowIndicator, interval.anchorLineId == nil,
-           interval.nextLineId == lineId, let prelude = textLayout.preludeFrame {
-            rowY = prelude.minY
+        if prefersWaitingSlot,
+           let interval = configuration?.waitingInterval, interval.shouldShowIndicator,
+           (interval.anchorLineId ?? interval.nextLineId) == lineId,
+           let slotFrame = textLayout.waitingSlotFrame(for: interval) {
+            rowY = slotFrame.minY
         } else {
             rowY = textLayout.rows[index].frame.minY
         }
@@ -367,12 +374,16 @@ final class LyricsScrollView: NSScrollView {
         isGeometrySettled = false
         configuration = nil
         waitingNeedsFrames = false
+        karaokeNeedsFrames = false
+        karaokeCursorGuard.reset()
+        _ = textLayout.clearKaraokeOverlays()
         waitingIndicator.configure(interval: nil, positionMs: nil, reduceMotion: true)
         textLayout.onNeedsAnimation = nil
         NotificationCenter.default.removeObserver(self, name: NSWindow.didChangeOcclusionStateNotification, object: nil)
         NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: nil)
         textLayout.textView.clearInteraction()
         textLayout.textView.onReplayLine = nil
+        textLayout.textView.onHasTextSelectionChanged = nil
         clearStudyCallbacks()
         lyricsScroller.endPointerHover()
         lyricsScroller.onPointerEnter = nil

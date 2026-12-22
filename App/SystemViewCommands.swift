@@ -183,6 +183,8 @@ struct MusicLibraryNavigationMenu: View {
     let onEdit: () -> Void
     @AppStorage(LyricsPanelView.translationsSettingKey) private var showTranslations = true
     @AppStorage(LyricsPanelView.pronunciationsSettingKey) private var showPronunciations = true
+    @AppStorage(FloatingLyricsSettings.karaokeHighlightEnabledKey)
+    private var karaokeHighlightEnabled = FloatingLyricsSettings.defaultKaraokeHighlightEnabled
     @AppStorage(LyricsPanelView.clozeModeSettingKey) private var isClozeMode = false
     @AppStorage(LyricsFocusBlurSettings.radiusPreferenceKey)
     private var inactiveBlurRadius = LyricsFocusBlurSettings.defaultRadius
@@ -196,6 +198,7 @@ struct MusicLibraryNavigationMenu: View {
                     syncModel: syncModel,
                     showTranslations: $showTranslations,
                     showPronunciations: $showPronunciations,
+                    karaokeHighlightEnabled: $karaokeHighlightEnabled,
                     isClozeMode: $isClozeMode,
                     inactiveBlurRadius: $inactiveBlurRadius,
                     onUnlink: requestUnlink,
@@ -209,6 +212,7 @@ struct MusicLibraryNavigationMenu: View {
                     panel: nil,
                     showTranslations: $showTranslations,
                     showPronunciations: $showPronunciations,
+                    karaokeHighlightEnabled: $karaokeHighlightEnabled,
                     isClozeMode: $isClozeMode,
                     inactiveBlurRadius: $inactiveBlurRadius,
                     onToggleCurrentLineLoop: { model.toggleCurrentLineLoop() },
@@ -216,6 +220,10 @@ struct MusicLibraryNavigationMenu: View {
                     onAIKeyPoints: { model.beginAIKeyPoints() },
                     canSyncToAppleMusic: model.canSyncCurrentLyricsToAppleMusic,
                     onSyncToAppleMusic: { model.syncCurrentLyricsToAppleMusic() },
+                    canOnlineFetch: model.canBeginOnlineFetch,
+                    onOnlineFetch: { model.beginOnlineFetch() },
+                    canImportLyrics: model.canBeginImport,
+                    onImportLyrics: { model.beginImport() },
                     onUnlink: requestUnlink,
                     onEdit: onEdit
                 ) + settingsItems, iconSize: compact ? 14 : PlaybackControlSizing.iconSize,
@@ -247,7 +255,7 @@ struct MusicLibraryNavigationMenu: View {
             .init(title: "学习"),
             .init(title: "单词本与笔记", symbol: "character.book.closed", action: { onSelect(.vocabulary) }),
             .init(title: "学习歌曲与备份", symbol: "books.vertical", action: { onSelect(.library) }),
-            .init(title: "导入本地歌词", symbol: "square.and.arrow.down", isEnabled: canImport, action: onImport),
+            .init(title: "手动导入歌词…", symbol: "square.and.arrow.down", isEnabled: canImport, action: onImport),
             .separator,
             .init(title: "导入"),
             .init(title: "从链接导入音频", symbol: "link.badge.plus", action: { onSelect(.audioLinkImport) }),
@@ -269,6 +277,7 @@ private struct ObservedNavigationSyncMenu: View {
     @ObservedObject var syncModel: AppleMusicLyricsSyncModel
     @Binding var showTranslations: Bool
     @Binding var showPronunciations: Bool
+    @Binding var karaokeHighlightEnabled: Bool
     @Binding var isClozeMode: Bool
     @Binding var inactiveBlurRadius: Double
     let onUnlink: () -> Void
@@ -282,6 +291,7 @@ private struct ObservedNavigationSyncMenu: View {
             panel: panel,
             showTranslations: $showTranslations,
             showPronunciations: $showPronunciations,
+            karaokeHighlightEnabled: $karaokeHighlightEnabled,
             isClozeMode: $isClozeMode,
             inactiveBlurRadius: $inactiveBlurRadius,
             onToggleCurrentLineLoop: { model.toggleCurrentLineLoop() },
@@ -289,6 +299,10 @@ private struct ObservedNavigationSyncMenu: View {
             onAIKeyPoints: { model.beginAIKeyPoints() },
             canSyncToAppleMusic: model.canSyncCurrentLyricsToAppleMusic,
             onSyncToAppleMusic: { model.syncCurrentLyricsToAppleMusic() },
+            canOnlineFetch: model.canBeginOnlineFetch,
+            onOnlineFetch: { model.beginOnlineFetch() },
+            canImportLyrics: model.canBeginImport,
+            onImportLyrics: { model.beginImport() },
             onUnlink: onUnlink,
             onEdit: onEdit,
             leadingItems: leadingItems,

@@ -9,10 +9,13 @@ import ShinAppleKit
 /// 备份文件顶层模型（BackupFile JSON，schemaVersion 独立于文档 schema）。
 /// v2：绑定支持 `music-script:persistent:` 身份（`track` 可缺省、新增 `persistentId`）；
 /// v3：支持逐行学习注记（`pronunciation` / `studyNote`）与生词本快照（`vocabularyEntries` /
-/// `vocabularyOccurrences`）；导入端同时接受 v1、v2 与 v3。
+/// `vocabularyOccurrences`）；
+/// v4：支持逐字时间轴（`wordSpans`）、显式行结束时间（`endMs`）、声部与背景和声
+/// （`agentId` / `isBackground` / `parentLineId`）及 `.ttml` / `.qrc` / `.krc` 来源格式；
+/// 导入端同时接受 v1、v2、v3 与 v4。
 public struct BackupFile: Codable, Equatable, Sendable {
     /// 备份格式版本；未来版本由导入端拒绝（原库不动）。
-    public static let currentSchemaVersion = 3
+    public static let currentSchemaVersion = 4
     /// 可导入的最旧版本（v1：全目录身份绑定）。
     public static let oldestSupportedSchemaVersion = 1
 
@@ -133,7 +136,7 @@ public struct BackupBinding: Codable, Equatable, Sendable {
     }
 }
 
-/// 导入/导出的可配置限制。默认量级与解析层一致（2 MiB / 10,000 行）。
+/// 导入/导出的可配置限制。默认量级覆盖逐字时间轴备份（32 MiB / 10,000 行 / 每行 1,000 词 / 全库 500,000 词）。
 public struct BackupLimits: Equatable, Sendable {
     public var maxBytes: Int
     public var maxDocuments: Int
@@ -146,9 +149,13 @@ public struct BackupLimits: Equatable, Sendable {
     public var maxUnknownArrayLength: Int
     public var maxVocabularyEntries: Int
     public var maxVocabularyOccurrences: Int
+    /// 单行逐字时间片（`wordSpans`）条数上限。
+    public var maxWordSpansPerLine: Int
+    /// 整份备份跨文档累计逐字时间片（`wordSpans`）总数上限。
+    public var maxTotalWordSpans: Int
 
     public static let standard = BackupLimits(
-        maxBytes: 2 * 1024 * 1024,
+        maxBytes: 32 * 1024 * 1024,
         maxDocuments: 10_000,
         maxBindings: 10_000,
         maxTotalLines: 10_000,
@@ -156,7 +163,9 @@ public struct BackupLimits: Equatable, Sendable {
         maxDepth: 32,
         maxUnknownArrayLength: 10_000,
         maxVocabularyEntries: 20_000,
-        maxVocabularyOccurrences: 50_000
+        maxVocabularyOccurrences: 50_000,
+        maxWordSpansPerLine: 1_000,
+        maxTotalWordSpans: 500_000
     )
 
     public init(
@@ -168,7 +177,9 @@ public struct BackupLimits: Equatable, Sendable {
         maxDepth: Int,
         maxUnknownArrayLength: Int,
         maxVocabularyEntries: Int = 20_000,
-        maxVocabularyOccurrences: Int = 50_000
+        maxVocabularyOccurrences: Int = 50_000,
+        maxWordSpansPerLine: Int = 1_000,
+        maxTotalWordSpans: Int = 500_000
     ) {
         self.maxBytes = maxBytes
         self.maxDocuments = maxDocuments
@@ -179,6 +190,8 @@ public struct BackupLimits: Equatable, Sendable {
         self.maxUnknownArrayLength = maxUnknownArrayLength
         self.maxVocabularyEntries = maxVocabularyEntries
         self.maxVocabularyOccurrences = maxVocabularyOccurrences
+        self.maxWordSpansPerLine = maxWordSpansPerLine
+        self.maxTotalWordSpans = maxTotalWordSpans
     }
 }
 
