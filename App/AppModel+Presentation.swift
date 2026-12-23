@@ -119,23 +119,71 @@ extension AppModel {
         case failed(String)
     }
 
+    struct LibraryCacheBundle {
+        let browser: MusicLibraryBrowserModel
+        let storage: LibraryCacheStorageModel
+    }
+
+    static func makeLibraryCacheBundle(
+        isMock: Bool,
+        controller: PlaybackController,
+        resolved: MusicLibraryCacheLocation.ResolvedLocation?,
+        isolatesDiskCacheForTest: Bool = false
+    ) -> LibraryCacheBundle {
+        let location: MusicLibraryCacheLocation.ResolvedLocation
+        if let resolved {
+            location = resolved
+        } else if isolatesDiskCacheForTest {
+            let isolated = MusicLibraryCacheLocation.resolveStartupDirectory(isMock: true)
+            location = MusicLibraryCacheLocation.ResolvedLocation(
+                directory: isolated.directory,
+                usesCustomLocation: false,
+                isMock: isMock,
+                errorMessage: isolated.errorMessage
+            )
+        } else {
+            location = MusicLibraryCacheLocation.resolveStartupDirectory(isMock: isMock)
+        }
+        let diskCache = location.directory.map { MusicLibraryDiskCache(directory: $0) }
+        let browser = MusicLibraryBrowserModel(
+            service: controller as? MusicLibraryBrowsing,
+            diskCache: diskCache
+        )
+        let storage = LibraryCacheStorageModel(
+            resolved: location,
+            diskCache: diskCache,
+            controller: controller,
+            browser: browser
+        )
+        return LibraryCacheBundle(browser: browser, storage: storage)
+    }
+
     static func makeReal() -> AppModel {
         // v2 真实模式：Music 脚本适配器（ScriptingBridge 采样 + AppleScript 点播）。
+        let cacheLocation = MusicLibraryCacheLocation.resolveStartupDirectory(isMock: false)
         let controller = MusicScriptPlaybackController(
             executor: ScriptingBridgeExecutor(),
-            libraryLocator: AppleScriptExecutor()
+            libraryLocator: AppleScriptExecutor(),
+            playbackContextDirectory: cacheLocation.directory
         )
-        return AppModel(isMock: false, controller: controller, searchService: nil)
+        return AppModel(
+            isMock: false,
+            controller: controller,
+            searchService: nil,
+            cacheLocation: cacheLocation
+        )
     }
 
     static func makeMock() -> AppModel {
         // Mock 契约队列使用默认时长，保证进度条可用；标题回退到选中的结果行。
+        let cacheLocation = MusicLibraryCacheLocation.resolveStartupDirectory(isMock: true)
         let controller = MockPlaybackController(defaultDurationMs: 240_000)
         return AppModel(
             isMock: true,
             controller: controller,
             searchService: MockCatalogSearchService(),
-            drivesMockClock: true
+            drivesMockClock: true,
+            cacheLocation: cacheLocation
         )
     }
 

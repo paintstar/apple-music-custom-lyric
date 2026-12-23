@@ -190,10 +190,11 @@ struct SettingsPageView: View {
                     .foregroundStyle(.secondary)
             }
             Toggle("退出时清理应用临时播放清单", isOn: $cleanupManagedPlaylistsOnQuit)
-            Text("清理前会停止「音乐」播放；只删除应用创建且未被修改的临时清单，用户修改过的清单会保留。关闭窗口不会触发清理。")
+            Text("默认开启：退出应用时自动停止播放并删除未修改的应用临时清单（本地曲库缓存仍跨重启保留，用户修改过的清单会保留；关闭后重启可复用「音乐」中的排序缓存清单，关闭窗口不会触发清理）。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+            ManagedPlaylistCleanupControl(cacheStorage: model.libraryCacheStorage)
         }
     }
 
@@ -273,6 +274,7 @@ struct SettingsPageView: View {
                 Text("悬浮歌词字间距：\(formattedSetting(FloatingLyricsSettings.normalizedCharacterSpacing(floatingLyricsCharacterSpacing))) 点")
             }
             .help("调整字与字之间的距离，仅作用于悬浮歌词。")
+            FloatingLyricsReadabilityControls()
             Toggle("逐字高亮", isOn: $karaokeHighlightEnabled)
                 .help("歌词含逐字时间轴时，在主歌词面板与悬浮歌词随演唱进度逐字高亮；开启系统「减少动态效果」时自动切换为离散词段高亮")
             Text("同时作用于主歌词面板（侧栏、完整与紧凑播放器）与悬浮歌词，仅对含逐字时间轴的歌词生效；关闭后整行常亮显示。")
@@ -319,6 +321,34 @@ struct SettingsPageView: View {
                     .padding(.top, 4)
             }
         }
+    }
+}
+
+/// 手动清理空闲应用托管播放清单控件：直接观察缓存存储模型，独立于退出清理开关。
+private struct ManagedPlaylistCleanupControl: View {
+    @ObservedObject var cacheStorage: LibraryCacheStorageModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                Button(cacheStorage.isCleaningManagedPlaylists ? "正在清理…" : "立即清理空闲缓存清单") {
+                    Task { await cacheStorage.clearIdleManagedPlaylists() }
+                }
+                .disabled(cacheStorage.isMock || cacheStorage.isCleaningManagedPlaylists)
+                .help("立即删除「音乐」App 中未在播放的应用临时缓存清单，保留正在播放及用户修改过的清单")
+                if cacheStorage.isCleaningManagedPlaylists {
+                    ProgressView().controlSize(.small)
+                }
+            }
+            if let message = cacheStorage.managedPlaylistCleanupMessage {
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.top, 2)
     }
 }
 

@@ -19,13 +19,18 @@ private struct AppTerminationCheck {
         let defaults = UserDefaults(suiteName: name)!
         defer { defaults.removePersistentDomain(forName: name) }
         precondition(PlaybackCleanupSettings.isEnabled(defaults: defaults), "未设置应默认开启")
+        precondition(PlaybackCleanupSettings.shouldCleanup(isMock: false, defaults: defaults), "默认开启应触发清理")
+        precondition(!PlaybackCleanupSettings.shouldCleanup(isMock: true, defaults: defaults), "Mock 不触发 Music 清理")
         defaults.set(false, forKey: PlaybackCleanupSettings.preferenceKey)
         precondition(!PlaybackCleanupSettings.isEnabled(defaults: defaults), "不得覆盖显式关闭")
         let recreated = UserDefaults(suiteName: name)!
-        precondition(!PlaybackCleanupSettings.isEnabled(defaults: recreated), "重建后应尊重已保存偏好")
+        precondition(!PlaybackCleanupSettings.isEnabled(defaults: recreated), "重建后应尊重已保存关闭偏好")
+        precondition(!PlaybackCleanupSettings.shouldCleanup(isMock: false, defaults: recreated), "显式关闭不应触发清理")
+        precondition(!PlaybackCleanupSettings.shouldCleanup(isMock: true, defaults: recreated), "Mock 永不触发 Music 清理")
         defaults.set(true, forKey: PlaybackCleanupSettings.preferenceKey)
         precondition(PlaybackCleanupSettings.isEnabled(defaults: recreated), "重新开启应立即生效")
-        precondition(!PlaybackCleanupSettings.shouldCleanup(isMock: true, defaults: defaults), "Mock 不触发 Music 清理")
+        precondition(PlaybackCleanupSettings.shouldCleanup(isMock: false, defaults: recreated), "重新开启应触发清理")
+        precondition(!PlaybackCleanupSettings.shouldCleanup(isMock: true, defaults: recreated), "重新开启后 Mock 仍不触发清理")
     }
 
     @MainActor private static func checkSkippedCleanup() {

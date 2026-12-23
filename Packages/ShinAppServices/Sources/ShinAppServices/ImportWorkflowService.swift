@@ -62,7 +62,8 @@ public actor ImportWorkflowService {
     // 无损逐字时间轴合并状态（存在已绑定文档且新文件含 wordSpans 时自动计算预览）。
     public internal(set) var commitMode: ImportCommitMode = .replaceBinding
     var wordTimingMergeBaseline: WordTimingMergeBaseline?
-    var wordTimingMergePreview: WordTimingMergePreview?
+    var wordTimingMergeOutcome: (mergedDocument: LyricDocument, preview: WordTimingMergePreview)?
+    var wordTimingMergePreview: WordTimingMergePreview? { wordTimingMergeOutcome?.preview }
     var ingestGeneration = 0
 
     public init(store: GRDBLyricsStore) {
@@ -162,7 +163,8 @@ public actor ImportWorkflowService {
             let attached = YRCParser.attachAlignedAnnotations(
                 to: parsedDocument,
                 translatedLRC: alignedTranslatedLRC,
-                romanizedLRC: alignedRomanizedLRC
+                romanizedLRC: alignedRomanizedLRC,
+                headerStartMsByLineId: result.yrcHeaderStartMsByLineId
             )
             parsedDocument = attached.document
         }

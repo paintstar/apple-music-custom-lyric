@@ -20,7 +20,10 @@ final class AppModel: ObservableObject {
     let controller: PlaybackController
     @Published private(set) var isTerminating = false
     /// 官方音乐资料库与本机歌词库独立；首次打开浏览页时再加载。
-    lazy var musicLibraryBrowser = MusicLibraryBrowserModel(service: controller as? MusicLibraryBrowsing)
+    var musicLibraryBrowser: MusicLibraryBrowserModel {
+        didSet { libraryCacheStorage.attach(browser: musicLibraryBrowser) }
+    }
+    let libraryCacheStorage: LibraryCacheStorageModel
     lazy var playbackOptions: PlaybackOptionsModel = {
         let service: PlaybackOptionsControlling = (controller as? PlaybackOptionsControlling)
             ?? (isMock ? MockPlaybackOptionsController() : MusicScriptPlaybackOptionsService())
@@ -144,12 +147,19 @@ final class AppModel: ObservableObject {
         searchService: CatalogSearchService?,
         makeLyricsDatabase: (@MainActor () async throws -> LyricsDatabase.Database)? = nil,
         audioLinkImporter: (any AudioLinkImporting)? = nil,
-        drivesMockClock: Bool = false
+        drivesMockClock: Bool = false,
+        cacheLocation: MusicLibraryCacheLocation.ResolvedLocation? = nil
     ) {
         self.isMock = isMock
         self.drivesMockClock = drivesMockClock
         self.controller = controller
         self.searchService = searchService
+        let cacheBundle = Self.makeLibraryCacheBundle(
+            isMock: isMock, controller: controller, resolved: cacheLocation,
+            isolatesDiskCacheForTest: cacheLocation == nil
+        )
+        self.musicLibraryBrowser = cacheBundle.browser
+        self.libraryCacheStorage = cacheBundle.storage
         self.makeLyricsDatabase = makeLyricsDatabase ?? { try await LyricsDatabase.makeStore(isMock: isMock) }
         self.audioLinkImporter = audioLinkImporter
             ?? Self.makeDefaultAudioLinkImporter(isMock: isMock, controller: controller)
@@ -158,17 +168,10 @@ final class AppModel: ObservableObject {
     }
 
     deinit {
-        subscription?.cancel()
-        startupTask?.cancel()
-        mockClockTask?.cancel()
-        mockClockTask = nil
-        searchTask?.cancel()
-        debounceTask?.cancel()
-        transportTask?.cancel()
+        subscription?.cancel(); startupTask?.cancel(); mockClockTask?.cancel(); mockClockTask = nil
+        searchTask?.cancel(); debounceTask?.cancel(); transportTask?.cancel()
         playbackTasks.values.forEach { $0.cancel() }
-        lyricsRefreshTask?.cancel()
-        lyricsStoreChangesTask?.cancel()
-        importTask?.cancel()
+        lyricsRefreshTask?.cancel(); lyricsStoreChangesTask?.cancel(); importTask?.cancel()
     }
 
     // MARK: - 启动与权限
@@ -226,6 +229,7 @@ final class AppModel: ObservableObject {
             lyricsStudy?.dismissLinePopover(clearSelection: false)
         }
         self.snapshot = snapshot
+        musicLibraryBrowser.reconcilePlaybackSnapshot(snapshot)
         artworkStore.handleTrackChange(snapshot, controller: controller)
         applyAutomationState(snapshot: snapshot)
         lyricsCoordinator?.update(snapshot: snapshot)
@@ -461,22 +465,12 @@ extension AppModel {
     func prepareForTermination() {
         guard !isTerminating else { return }
         isTerminating = true
-        subscription?.cancel()
-        subscription = nil
-        startupTask?.cancel()
-        mockClockTask?.cancel()
-        mockClockTask = nil
-        searchSequence += 1
-        seekSequence += 1
-        transportSequence += 1
-        searchTask?.cancel()
-        debounceTask?.cancel()
-        transportTask?.cancel()
-        playbackTasks.values.forEach { $0.cancel() }
-        playbackTasks.removeAll()
-        lyricsRefreshTask?.cancel()
-        lyricsStoreChangesTask?.cancel()
-        importTask?.cancel()
+        subscription?.cancel(); subscription = nil
+        startupTask?.cancel(); mockClockTask?.cancel(); mockClockTask = nil
+        searchSequence += 1; seekSequence += 1; transportSequence += 1
+        searchTask?.cancel(); debounceTask?.cancel(); transportTask?.cancel()
+        playbackTasks.values.forEach { $0.cancel() }; playbackTasks.removeAll()
+        lyricsRefreshTask?.cancel(); lyricsStoreChangesTask?.cancel(); importTask?.cancel()
         pendingPostImportTapSyncDocumentId = nil
         autoFetch?.invalidateCurrentRun()
         lyricsFetchModel?.cancel()

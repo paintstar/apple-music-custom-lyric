@@ -42,13 +42,19 @@ struct ImportStatusPillBar: View {
     }
 
     private var hasTranslation: Bool {
-        (preview.bilingual?.translatedLineCount ?? 0) > 0
+        if preview.commitMode == .mergeWordTimings, let merge = preview.wordTimingMerge {
+            return merge.existingTranslationCount > 0
+        }
+        return (preview.bilingual?.translatedLineCount ?? 0) > 0
             || activeEmbeddedTranslationCount > 0
             || preview.aiTranslationLineCount > 0
     }
 
     private var hasPronunciation: Bool {
-        preview.pronunciationLineCount > 0 || activeEmbeddedPronunciationCount > 0
+        if preview.commitMode == .mergeWordTimings, let merge = preview.wordTimingMerge {
+            return merge.existingPronunciationCount > 0
+        }
+        return preview.pronunciationLineCount > 0 || activeEmbeddedPronunciationCount > 0
     }
 
     private var timingBadge: (text: String, tone: Tone) {
@@ -62,14 +68,14 @@ struct ImportStatusPillBar: View {
     }
 
     private var wordTimingBadge: (text: String, tone: Tone)? {
-        guard preview.nonBlankLineCount > 0 else { return nil }
-        if preview.wordTimedLineCount == preview.nonBlankLineCount {
-            return ("逐字完整（\(preview.wordTimedLineCount) 句）", .positive)
+        guard preview.vocalLineCount > 0 else { return nil }
+        if preview.vocalWordTimedLineCount == preview.vocalLineCount {
+            return ("逐字完整（\(preview.vocalWordTimedLineCount) 句）", .positive)
         }
-        if preview.wordTimedLineCount > 0 && preview.missingWordTimingLineCount > 0 {
-            return ("部分逐字（\(preview.wordTimedLineCount)/\(preview.nonBlankLineCount) 句）", .warning)
+        if preview.vocalWordTimedLineCount > 0 && preview.missingVocalWordTimingLineCount > 0 {
+            return ("部分逐字（\(preview.vocalWordTimedLineCount)/\(preview.vocalLineCount) 句）", .warning)
         }
-        if preview.expectsWordTimings && preview.wordTimedLineCount == 0 {
+        if preview.expectsWordTimings && preview.vocalWordTimedLineCount == 0 {
             return ("无逐字时间轴", .warning)
         }
         return nil
@@ -234,17 +240,32 @@ struct ImportWordTimingCoverageNotice: View {
     let preview: ImportPreview
 
     private var noticeContent: (title: String, detail: String)? {
-        guard preview.nonBlankLineCount > 0 else { return nil }
-        if preview.wordTimedLineCount > 0 && preview.missingWordTimingLineCount > 0 {
+        guard preview.vocalLineCount > 0 else { return nil }
+        // 合并模式且可应用时，上方 ImportWordTimingMergeCard 已呈现更细化的缺逐字引导，避免重复堆叠橙色警告框。
+        if preview.commitMode == .mergeWordTimings
+            && preview.wordTimingMerge?.canApply == true
+            && preview.vocalWordTimedLineCount > 0 {
+            return nil
+        }
+        if preview.vocalWordTimedLineCount > 0 && preview.missingVocalWordTimingLineCount > 0 {
+            if preview.commitMode == .mergeWordTimings {
+                return (
+                    title: "合并后部分歌词仍缺少逐字时间轴",
+                    detail: "合并后有效歌词共 \(preview.vocalLineCount) 句，"
+                        + "其中 \(preview.vocalWordTimedLineCount) 句含逐字时间轴，"
+                        + "另有 \(preview.missingVocalWordTimingLineCount) 句缺少逐字时间轴"
+                        + "（播放时将回退为逐行高亮，可点击「预览差异」核对，或改选「导入为新歌词并替换关联」）。"
+                )
+            }
             return (
                 title: "部分歌词缺少逐字时间轴",
-                detail: "有效歌词共 \(preview.nonBlankLineCount) 句，"
-                    + "其中 \(preview.wordTimedLineCount) 句含逐字时间轴，"
-                    + "另有 \(preview.missingWordTimingLineCount) 句缺少逐字时间轴"
+                detail: "有效歌词共 \(preview.vocalLineCount) 句，"
+                    + "其中 \(preview.vocalWordTimedLineCount) 句含逐字时间轴，"
+                    + "另有 \(preview.missingVocalWordTimingLineCount) 句缺少逐字时间轴"
                     + "（播放时将回退为逐行高亮，请在下方预览核对）。"
             )
         }
-        if preview.expectsWordTimings && preview.wordTimedLineCount == 0 {
+        if preview.expectsWordTimings && preview.vocalWordTimedLineCount == 0 {
             return (
                 title: "未检测到逐字时间轴",
                 detail: "该来源未检测到逐字时间轴（仅含逐行时间轴或纯文本），导入后不会呈现逐字高亮效果。"
@@ -289,12 +310,12 @@ struct ImportLyricsPreviewCard: View {
     }
 
     private var canFilterMissingWordTimings: Bool {
-        isWordTimingContext && preview.missingWordTimingLineCount > 0
+        isWordTimingContext && preview.missingVocalWordTimingLineCount > 0
     }
 
     private var filteredLines: [ImportPreviewLine] {
         if canFilterMissingWordTimings && onlyMissingWordTimings {
-            return preview.previewLines.filter { !$0.hasWordSpans }
+            return preview.previewLines.filter { !$0.hasWordSpans && !$0.isMetadataOrMarker }
         }
         return preview.previewLines
     }
@@ -331,6 +352,11 @@ struct ImportLyricsPreviewCard: View {
             onlyMissingWordTimings = false
             isExpanded = false
         }
+        .onChange(of: preview.commitMode) { _, _ in
+            if !canFilterMissingWordTimings {
+                onlyMissingWordTimings = false
+            }
+        }
         .onChange(of: canFilterMissingWordTimings) { _, available in
             if !available {
                 onlyMissingWordTimings = false
@@ -338,13 +364,18 @@ struct ImportLyricsPreviewCard: View {
         }
     }
 
+    private var previewTitle: String {
+        let prefix = preview.commitMode == .mergeWordTimings ? "合并后歌词预览" : "歌词预览"
+        return "\(prefix)（共 \(preview.nonBlankLineCount) 句）"
+    }
+
     private var headerBar: some View {
         HStack(spacing: 8) {
-            Label("歌词预览（共 \(preview.nonBlankLineCount) 句）", systemImage: "text.alignleft")
+            Label(previewTitle, systemImage: "text.alignleft")
                 .font(.callout.weight(.semibold))
             Spacer(minLength: 0)
             if canFilterMissingWordTimings {
-                Toggle("仅看缺少逐字（\(preview.missingWordTimingLineCount)）", isOn: $onlyMissingWordTimings)
+                Toggle("仅看缺少逐字（\(preview.missingVocalWordTimingLineCount)）", isOn: $onlyMissingWordTimings)
                     .toggleStyle(.checkbox)
                     .font(.caption)
                     .fixedSize()
@@ -369,7 +400,7 @@ struct ImportLyricsPreviewCard: View {
 
     private func previewRow(_ line: ImportPreviewLine) -> some View {
         let badge = lineStatusBadge(for: line)
-        let highlightMissing = isWordTimingContext && !line.hasWordSpans
+        let highlightMissing = isWordTimingContext && !line.hasWordSpans && !line.isMetadataOrMarker
         return HStack(alignment: .top, spacing: 8) {
             timestampLabel(for: line.startMs)
             VStack(alignment: .leading, spacing: 2) {
@@ -439,19 +470,16 @@ struct ImportLyricsPreviewCard: View {
     }
 
     private func lineStatusBadge(for line: ImportPreviewLine) -> (text: String, tint: Color)? {
+        if line.isMetadataOrMarker && !line.hasWordSpans {
+            return ("元信息", .secondary)
+        }
         if isWordTimingContext {
             if line.hasWordSpans {
                 return ("逐字", .purple)
             }
-            if line.startMs != nil {
-                return ("仅行级", .orange)
-            }
-            return ("未打轴", .orange)
+            return line.startMs != nil ? ("仅行级", .orange) : ("未打轴", .orange)
         }
-        if line.startMs == nil {
-            return ("未打轴", .orange)
-        }
-        return nil
+        return line.startMs == nil ? ("未打轴", .orange) : nil
     }
 
     private static func formatCompactTimestamp(_ ms: Int64) -> String {

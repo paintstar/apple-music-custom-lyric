@@ -5,6 +5,10 @@ import ShinAppleKit
 enum MusicLibraryScriptSources {
     /// 每次 Apple Event 最多等待 4 秒；列间由宿主检查取消，不长时间占用播放采样锁。
     static let eventTimeoutSeconds = 4
+    /// 整单/大歌单起播（play targetPlaylist）与重播超时，放宽至 10 秒避免大型歌单误报超时。
+    static let playbackStartTimeoutSeconds = 10
+    /// 批量引用复制（含 donor 连续区间整批复制）超时，放宽至 10 秒。
+    static let appendTimeoutSeconds = 10
     /// 本地音频导入至 Music 时可能涉及拷贝/元信息索引，单独使用 15 秒超时。
     static let importTimeoutSeconds = 15
 
@@ -35,6 +39,57 @@ enum MusicLibraryScriptSources {
 
     static func trackColumn(_ column: TrackColumn, in source: MusicLibrarySource) throws -> String {
         try wrap("\(selection(source))\nreturn get \(column.rawValue) of every track of targetPlaylist")
+    }
+
+    /// 按已校验 persistent ID 增量读取单批曲目的 8 个公开字段；缺失字段保留 missing value。
+    static func trackMetadata(persistentIDs: [String], in source: MusicLibrarySource) throws -> String {
+        guard !persistentIDs.isEmpty, persistentIDs.allSatisfy(SongBinding.isValidPersistentID) else {
+            throw MusicLibraryError.invalidRequest
+        }
+        let idList = "{" + persistentIDs.map { "\"\($0)\"" }.joined(separator: ", ") + "}"
+        return try wrap("""
+        \(selection(source))
+        set requestedIDs to \(idList)
+        set rows to {}
+        repeat with requestedID in requestedIDs
+            set targetID to contents of requestedID
+            set matchedTracks to (tracks of targetPlaylist whose persistent ID is targetID)
+            if (count of matchedTracks) > 0 then
+                set targetTrack to item 1 of matchedTracks
+                set pId to persistent ID of targetTrack
+                set tName to missing value
+                try
+                    set tName to name of targetTrack
+                end try
+                set tArtist to missing value
+                try
+                    set tArtist to artist of targetTrack
+                end try
+                set tAlbumArtist to missing value
+                try
+                    set tAlbumArtist to album artist of targetTrack
+                end try
+                set tAlbum to missing value
+                try
+                    set tAlbum to album of targetTrack
+                end try
+                set tDur to missing value
+                try
+                    set tDur to duration of targetTrack
+                end try
+                set tFav to missing value
+                try
+                    set tFav to favorited of targetTrack
+                end try
+                set tDateAdded to missing value
+                try
+                    set tDateAdded to date added of targetTrack
+                end try
+                set end of rows to {pId, tName, tArtist, tAlbumArtist, tAlbum, tDur, tFav, tDateAdded}
+            end if
+        end repeat
+        return rows
+        """)
     }
 
     static func playlistColumn(_ column: PlaylistColumn) -> String {

@@ -49,6 +49,7 @@ struct PlaylistPlaybackScopeTests {
             .replacingOccurrences(of: "(exists current playlist)", with: "true")
             .replacingOccurrences(of: "(exists current track)", with: "true")
             .replacingOccurrences(of: "(persistent ID of current playlist)", with: "\"\(sourceID)\"")
+            .replacingOccurrences(of: "(count of tracks of current playlist)", with: "(count of fixtureIDs)")
             .replacingOccurrences(of: "get persistent ID of every track of current playlist", with: "fixtureIDs")
             .replacingOccurrences(of: "(persistent ID of current track)", with: "\"\(selectedID)\"")
             .replacingOccurrences(of: "(shuffle enabled)", with: "false")

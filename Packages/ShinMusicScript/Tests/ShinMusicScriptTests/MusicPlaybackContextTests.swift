@@ -11,7 +11,7 @@ struct MusicPlaybackContextTests {
         let fixture = ContextFixture()
         let (defaults, domain) = isolatedDefaults()
         defer { defaults.removePersistentDomain(forName: domain) }
-        let context = MusicPlaybackContext(executor: fixture, defaults: defaults)
+        let context = MusicPlaybackContext(executor: fixture, defaults: defaults, retainedContextCount: 2)
         try context.play(ids, startingAt: ids[4], in: .library, shuffleEnabled: true) {}
         #expect(fixture.currentIDs == Array(ids[4...]) + ids[..<4])
         #expect(fixture.playedID == ids[4] && fixture.shuffleEnabled == true)
@@ -21,7 +21,7 @@ struct MusicPlaybackContextTests {
         #expect(fixture.currentIDs == [ids[49], ids[48]])
         #expect(fixture.playlists.count == 2 && fixture.shuffleEnabled == false)
         // App 重启仍只清理经本机记录和所有权重新核对的旧专用歌单。
-        let restarted = MusicPlaybackContext(executor: fixture, defaults: defaults)
+        let restarted = MusicPlaybackContext(executor: fixture, defaults: defaults, retainedContextCount: 2)
         try restarted.play([ids[0]], startingAt: ids[0], in: .library, shuffleEnabled: true) {}
         #expect(fixture.playlists.count == 2 && fixture.currentIDs == [ids[0]])
         #expect(fixture.removedIDs.count == 1, "成功后最多回收一份更旧清单")

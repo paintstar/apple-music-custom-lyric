@@ -58,7 +58,7 @@ extension MockPlaybackController: MusicLibraryBrowsing {
         try Task.checkCancellation()
         let context = mockLibraryState.withLock { $0.playbackContext }
         return MockMusicLibrary.playlists + (context.isEmpty ? [] : [
-            MusicLibraryPlaylist(id: MockMusicLibrary.playbackContextID, name: "ShinApple · 当前播放")
+            MusicLibraryPlaylist(id: MockMusicLibrary.playbackContextID, name: "ShinApple · 当前播放", isManaged: true)
         ])
     }
 
@@ -70,16 +70,49 @@ extension MockPlaybackController: MusicLibraryBrowsing {
     public func loadTracks(in source: MusicLibrarySource, offset: Int, limit: Int) async throws -> MusicLibraryTrackPage {
         try Task.checkCancellation()
         guard offset >= 0, (1...500).contains(limit) else { throw MusicLibraryError.invalidRequest }
-        let overrides = mockLibraryState.withLock { $0.favorites }
-        let tracks = try libraryTracks(in: source).map { track in
-            var copy = track
-            copy.isFavorite = overrides[track.trackRef] ?? track.isFavorite
-            return copy
-        }
+        let tracks = try resolvedLibraryTracks(in: source)
         let start = min(offset, tracks.count)
         let end = start + min(limit, tracks.count - start)
         return MusicLibraryTrackPage(tracks: Array(tracks[start..<end]), totalCount: tracks.count,
                                      nextOffset: end < tracks.count ? end : nil)
+    }
+
+    public func loadTrackPersistentIDs(in source: MusicLibrarySource) async throws -> [String]? {
+        try Task.checkCancellation()
+        return try libraryTracks(in: source).map(\.persistentID)
+    }
+
+    public func loadTracks(
+        byPersistentIDs persistentIDs: [String],
+        in source: MusicLibrarySource
+    ) async throws -> [MusicLibraryTrack] {
+        try Task.checkCancellation()
+        guard persistentIDs.allSatisfy(SongBinding.isValidPersistentID) else {
+            throw MusicLibraryError.invalidRequest
+        }
+        let tracks = try resolvedLibraryTracks(in: source)
+        guard !persistentIDs.isEmpty else { return [] }
+        let requested = Set(persistentIDs.map { $0.uppercased() })
+        return tracks.filter { requested.contains($0.persistentID.uppercased()) }
+    }
+
+    public func clearManagedPlaybackPlaylists() async throws -> MusicManagedPlaylistCleanupSummary {
+        try Task.checkCancellation()
+        let managedSource = MusicLibrarySource.playlist(id: MockMusicLibrary.playbackContextID)
+        let status = snapshot().status
+        let isManagedContextPlaying = mockPlaybackSource() == managedSource
+            && (status == .playing || status == .paused || status == .buffering
+                || status == .loading || status == .seeking)
+        return mockLibraryState.withLock { state in
+            guard !state.playbackContext.isEmpty else {
+                return MusicManagedPlaylistCleanupSummary(removedCount: 0, skippedPlayingCount: 0)
+            }
+            if isManagedContextPlaying {
+                return MusicManagedPlaylistCleanupSummary(removedCount: 0, skippedPlayingCount: 1)
+            }
+            state.playbackContext = []
+            return MusicManagedPlaylistCleanupSummary(removedCount: 1, skippedPlayingCount: 0)
+        }
     }
 
     public func playTrack(_ trackRef: String, in source: MusicLibrarySource) async throws {
@@ -121,6 +154,15 @@ extension MockPlaybackController: MusicLibraryBrowsing {
             _ = try await setShuffleEnabled(true)
         } else {
             try await playTracks(trackRefs, startingAt: trackRefs.randomElement()!, in: source, shuffleEnabled: true)
+        }
+    }
+
+    private func resolvedLibraryTracks(in source: MusicLibrarySource) throws -> [MusicLibraryTrack] {
+        let overrides = mockLibraryState.withLock { $0.favorites }
+        return try libraryTracks(in: source).map { track in
+            var copy = track
+            copy.isFavorite = overrides[track.trackRef] ?? track.isFavorite
+            return copy
         }
     }
 

@@ -62,9 +62,26 @@ public struct WordTimingMergePreview: Equatable, Sendable {
     public let existingTranslationCount: Int
     public let existingPronunciationCount: Int
     public let existingStudyNoteCount: Int
+    /// 合并后文档非空行中含非空 `wordSpans` 的总行数（含原本已有逐字的行）。
+    public let mergedWordTimedLineCount: Int
+    /// 合并后文档非空行中仍缺少逐字时间轴的行数（`max(0, totalTargetLines - mergedWordTimedLineCount)`）。
+    public let mergedMissingWordTimingLineCount: Int
+    /// 原文档当前已关联的生词本出处数（纯函数默认 0，工作流刷新基线时填充）。
+    public let existingVocabularyCount: Int
+    /// 待导入源文档是否包含未并入原文档的内置译文、内置注音或未消费的背景和声行。
+    public let incomingHasExtraAnnotationsOrBackgrounds: Bool
     public let lineResults: [WordTimingMergeLineResult]
 
     public var canApply: Bool { matchedExactCount > 0 }
+
+    /// 原文档是否存在需要重点保护的用户学习数据或同步延迟。
+    public var existingHasUserStudyData: Bool {
+        existingTranslationCount > 0
+            || existingPronunciationCount > 0
+            || existingStudyNoteCount > 0
+            || existingVocabularyCount > 0
+            || existingUserDelayMs != 0
+    }
 
     public init(
         existingDocumentId: UUID,
@@ -78,7 +95,11 @@ public struct WordTimingMergePreview: Equatable, Sendable {
         existingTranslationCount: Int,
         existingPronunciationCount: Int,
         existingStudyNoteCount: Int,
-        lineResults: [WordTimingMergeLineResult]
+        lineResults: [WordTimingMergeLineResult],
+        mergedWordTimedLineCount: Int? = nil,
+        mergedMissingWordTimingLineCount: Int? = nil,
+        existingVocabularyCount: Int = 0,
+        incomingHasExtraAnnotationsOrBackgrounds: Bool = false
     ) {
         self.existingDocumentId = existingDocumentId
         self.existingRevision = existingRevision
@@ -91,6 +112,33 @@ public struct WordTimingMergePreview: Equatable, Sendable {
         self.existingTranslationCount = existingTranslationCount
         self.existingPronunciationCount = existingPronunciationCount
         self.existingStudyNoteCount = existingStudyNoteCount
+        let resolvedWordTimed = mergedWordTimedLineCount ?? matchedExactCount
+        self.mergedWordTimedLineCount = resolvedWordTimed
+        self.mergedMissingWordTimingLineCount = mergedMissingWordTimingLineCount
+            ?? max(0, totalTargetLines - resolvedWordTimed)
+        self.existingVocabularyCount = existingVocabularyCount
+        self.incomingHasExtraAnnotationsOrBackgrounds = incomingHasExtraAnnotationsOrBackgrounds
         self.lineResults = lineResults
+    }
+
+    func withExistingVocabularyCount(_ count: Int) -> WordTimingMergePreview {
+        WordTimingMergePreview(
+            existingDocumentId: existingDocumentId,
+            existingRevision: existingRevision,
+            existingUserDelayMs: existingUserDelayMs,
+            totalTargetLines: totalTargetLines,
+            matchedExactCount: matchedExactCount,
+            textDiffCount: textDiffCount,
+            ambiguousCount: ambiguousCount,
+            unmatchedCount: unmatchedCount,
+            existingTranslationCount: existingTranslationCount,
+            existingPronunciationCount: existingPronunciationCount,
+            existingStudyNoteCount: existingStudyNoteCount,
+            lineResults: lineResults,
+            mergedWordTimedLineCount: mergedWordTimedLineCount,
+            mergedMissingWordTimingLineCount: mergedMissingWordTimingLineCount,
+            existingVocabularyCount: count,
+            incomingHasExtraAnnotationsOrBackgrounds: incomingHasExtraAnnotationsOrBackgrounds
+        )
     }
 }

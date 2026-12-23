@@ -6,6 +6,11 @@ import ShinAppleKit
 extension ImportWorkflowService {
 
     private struct PreviewAnnotationSummary {
+        let totalLineCount: Int
+        let timedLineCount: Int
+        let untimedLineCount: Int
+        let metadata: [String: [String]]
+        let sourceOffsetMs: Int64
         let pronunciationLineCount: Int
         let aiTranslationLineCount: Int
         let embeddedTranslationLineCount: Int
@@ -44,24 +49,44 @@ extension ImportWorkflowService {
         let studiedDocument = mergingStudyAnnotations(into: baseDocument)
         let aiTranslatedLineIDs = Set(studyTranslationsByLanguage.values.flatMap(\.keys))
         let aiTranslationCount = baseDocument.lines.filter { aiTranslatedLineIDs.contains($0.id) }.count
-        let pronunciationCount = studiedDocument.lines.filter { $0.pronunciation != nil }.count
         let embeddedTranslationCount = file.document.lines.filter { line in
             line.translations.values.contains { $0.source == .imported }
         }.count
         let embeddedPronunciationCount = file.document.lines.filter { line in
             line.pronunciation?.source.kind == .imported
         }.count
-        let previewLines = Self.buildPreviewLines(from: studiedDocument)
+
+        let displayDocument: LyricDocument
+        let lineCountSource: LyricDocument
+        let expectsWordTimings: Bool
+        if commitMode == .mergeWordTimings, let outcome = wordTimingMergeOutcome {
+            displayDocument = outcome.mergedDocument
+            lineCountSource = outcome.mergedDocument
+            expectsWordTimings = true
+        } else {
+            displayDocument = studiedDocument
+            lineCountSource = studiedDocument
+            expectsWordTimings = Self.expectsWordTimings(
+                sourceFormat: studiedDocument.sourceFormat,
+                provenance: sessionProvenance()
+            )
+        }
+
+        let totalLineCount = lineCountSource.lines.count
+        let timedLineCount = lineCountSource.lines.filter { $0.startMs != nil }.count
+        let pronunciationCount = displayDocument.lines.filter { $0.pronunciation != nil }.count
+        let previewLines = Self.buildPreviewLines(from: displayDocument)
         let nonBlankLineCount = previewLines.count
         let wordTimedCount = previewLines.filter(\.hasWordSpans).count
-        let expectsWordTimings = Self.expectsWordTimings(
-            sourceFormat: studiedDocument.sourceFormat,
-            provenance: sessionProvenance()
-        )
         return Self.makePreview(
             for: file,
             bilingualOutcome: bilingualOutcome,
             summary: PreviewAnnotationSummary(
+                totalLineCount: totalLineCount,
+                timedLineCount: timedLineCount,
+                untimedLineCount: totalLineCount - timedLineCount,
+                metadata: lineCountSource.metadata,
+                sourceOffsetMs: lineCountSource.sourceOffsetMs,
                 pronunciationLineCount: pronunciationCount,
                 aiTranslationLineCount: aiTranslationCount,
                 embeddedTranslationLineCount: embeddedTranslationCount,
@@ -85,6 +110,8 @@ extension ImportWorkflowService {
         let embeddedPronunciationCount = file.document.lines.filter { line in
             line.pronunciation?.source.kind == .imported
         }.count
+        let totalLineCount = file.document.lines.count
+        let timedLineCount = file.document.lines.filter { $0.startMs != nil }.count
         let previewLines = Self.buildPreviewLines(from: file.document)
         let nonBlankLineCount = previewLines.count
         let wordTimedCount = previewLines.filter(\.hasWordSpans).count
@@ -96,6 +123,11 @@ extension ImportWorkflowService {
             for: file,
             bilingualOutcome: nil,
             summary: PreviewAnnotationSummary(
+                totalLineCount: totalLineCount,
+                timedLineCount: timedLineCount,
+                untimedLineCount: totalLineCount - timedLineCount,
+                metadata: file.document.metadata,
+                sourceOffsetMs: file.document.sourceOffsetMs,
                 pronunciationLineCount: embeddedPronunciationCount,
                 aiTranslationLineCount: 0,
                 embeddedTranslationLineCount: embeddedTranslationCount,
@@ -120,7 +152,6 @@ extension ImportWorkflowService {
         summary: PreviewAnnotationSummary
     ) -> ImportPreview {
         let document = file.document
-        let timed = document.lines.filter { $0.startMs != nil }.count
         let bilingual = bilingualOutcome.map { outcome in
             BilingualPreviewInfo(
                 mode: outcome.mode,
@@ -135,11 +166,11 @@ extension ImportWorkflowService {
             filename: document.originalFilename,
             sourceFormat: document.sourceFormat,
             diagnostics: file.diagnostics,
-            totalLineCount: document.lines.count,
-            timedLineCount: timed,
-            untimedLineCount: document.lines.count - timed,
-            metadata: document.metadata,
-            sourceOffsetMs: document.sourceOffsetMs,
+            totalLineCount: summary.totalLineCount,
+            timedLineCount: summary.timedLineCount,
+            untimedLineCount: summary.untimedLineCount,
+            metadata: summary.metadata,
+            sourceOffsetMs: summary.sourceOffsetMs,
             pairedTimestampsAvailable: BilingualImportMapper.hasPairableGroups(document),
             bilingual: bilingual,
             pronunciationLineCount: summary.pronunciationLineCount,
@@ -158,8 +189,11 @@ extension ImportWorkflowService {
     }
 
     private static func buildPreviewLines(from document: LyricDocument) -> [ImportPreviewLine] {
-        document.lines.compactMap { line in
+        let skippedById = LyricMetadataLineClassifier.classifyLines(in: document)
+        return document.lines.compactMap { line in
             guard let cleanText = nonEmptyTrimmed(line.text) else { return nil }
+            let reason = skippedById[line.id]
+            let isMetadataOrMarker = reason == .creditMetadata || reason == .sectionOrNonVocalMarker
             return ImportPreviewLine(
                 id: line.id,
                 startMs: line.startMs,
@@ -167,7 +201,8 @@ extension ImportWorkflowService {
                 translationText: preferredTranslationText(in: line),
                 pronunciationText: nonEmptyTrimmed(line.pronunciation?.text),
                 hasWordSpans: line.wordSpans?.isEmpty == false,
-                isBackground: line.isBackground == true
+                isBackground: line.isBackground == true,
+                isMetadataOrMarker: isMetadataOrMarker
             )
         }
     }

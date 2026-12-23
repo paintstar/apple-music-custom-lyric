@@ -18,7 +18,7 @@ extension AutoFetchModel {
         let loadedAudit = Array(await repository.auditEntries().prefix(20))
         var loadedPlaylists = playlists
         if loadedPlaylists.isEmpty, let library {
-            loadedPlaylists = (try? await library.loadPlaylists()) ?? []
+            loadedPlaylists = ((try? await library.loadPlaylists()) ?? []).filter { !$0.isManaged }
         }
         guard revision == stateRevision, !isSuspended else { return }
         settings = loadedSettings

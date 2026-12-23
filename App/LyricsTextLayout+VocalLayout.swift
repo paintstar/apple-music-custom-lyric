@@ -102,8 +102,9 @@ extension LyricsTextLayout {
             let candidate = lines[nextIndex]
             let candidateBlank = candidate.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             if candidateBlank {
-                let hasTranslation = showTranslations
-                    && candidate.translations[LyricsSyncConstants.translationLanguage] != nil
+                let hasTranslation = LyricsDisplayTranslationFilter.visibleTranslation(
+                    for: candidate, showsTranslations: showTranslations
+                ) != nil
                 if waitingSlotLineIds.contains(candidate.id) || candidate.startMs == nil || hasTranslation {
                     return LyricsTypography.groupSpacing
                 }

@@ -14,47 +14,30 @@ struct FloatingLyricsView: View {
     var onPresentMainWindow: () -> Void = {}
     @AppStorage(LyricsPanelView.translationsSettingKey) private var showsTranslations = true
     @AppStorage(LyricsPanelView.pronunciationsSettingKey) private var showsPronunciations = true
+    @AppStorage(FloatingLyricsSettings.backdropOpacityPreferenceKey)
+    private var backdropOpacity = FloatingLyricsSettings.defaultBackdropOpacity
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
     @Environment(\.accessibilitySwitchControlEnabled) private var switchControlEnabled
     @State private var isHovered = false
     @State private var toolbarFrame = CGRect.zero
     @State private var showsSettings = false
-    private static let toolbarHeight: CGFloat = 34
-    private static let bottomInset: CGFloat = 16
-    /// 为上下行逐字上浮与强调光晕向内让渡 `>= 24pt` 未裁剪画布空间。
-    private static let scrollTopBleed: CGFloat = 20
-    private static let scrollBottomBleed: CGFloat = 16
-    private static let lyricsAnchor = "floating-current-lyrics"
     private static let coordinateSpace = "floating-lyrics-window"
 
+    private var reservesToolbarSpace: Bool { !isLocked && (voiceOverEnabled || switchControlEnabled) }
     private var showsToolbar: Bool { !isLocked && (isHovered || showsSettings || voiceOverEnabled || switchControlEnabled) }
+    private var normalizedBackdropOpacity: Double { FloatingLyricsSettings.normalizedBackdropOpacity(backdropOpacity) }
+    private var effectiveBackdropOpacity: Double { max(normalizedBackdropOpacity, showsToolbar ? 0.20 : 0) }
+    private var effectiveBorderOpacity: Double { showsToolbar ? 0.20 : (normalizedBackdropOpacity > 0 ? 0.12 : 0) }
 
     var body: some View {
         GeometryReader { geometry in
-            let scrollTop = max(0, Self.toolbarHeight - Self.scrollTopBleed)
-            let scrollBottom = max(0, Self.bottomInset - Self.scrollBottomBleed)
-            ScrollViewReader { proxy in
-                ScrollView(.vertical) {
-                    lyricsContent(onContentChange: { proxy.scrollTo(Self.lyricsAnchor, anchor: .top) })
-                        .transaction { $0.animation = nil }
-                        .frame(maxWidth: .infinity)
-                        .frame(minHeight: max(0, geometry.size.height - scrollTop - scrollBottom))
-                        .id(Self.lyricsAnchor)
-                }
-                .scrollIndicators(.hidden)
-                .padding(.top, scrollTop)
-                .padding(.bottom, scrollBottom)
-            }
+            lyricsContent(availableSize: geometry.size)
         }
-        .background {
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(.black.opacity(showsToolbar ? 0.20 : 0))
-        }
+        .background { RoundedRectangle(cornerRadius: 16, style: .continuous).fill(.black.opacity(effectiveBackdropOpacity)) }
         .overlay {
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(.white.opacity(showsToolbar ? 0.20 : 0), lineWidth: 0.75)
-                .allowsHitTesting(false)
+                .strokeBorder(.white.opacity(effectiveBorderOpacity), lineWidth: 0.75).allowsHitTesting(false)
         }
         .overlay {
             FloatingLyricsDragRegion(isEnabled: !isLocked, excludedRect: showsToolbar ? toolbarFrame : .zero,
@@ -74,9 +57,7 @@ struct FloatingLyricsView: View {
                                                value: geometry.frame(in: .named(Self.coordinateSpace)))
                     }
                 }
-                .opacity(showsToolbar ? 1 : 0)
-                .allowsHitTesting(showsToolbar)
-                .accessibilityHidden(!showsToolbar)
+                .opacity(showsToolbar ? 1 : 0).allowsHitTesting(showsToolbar).accessibilityHidden(!showsToolbar)
         }
         .coordinateSpace(name: Self.coordinateSpace)
         .onPreferenceChange(FloatingLyricsToolbarFramePreference.self) { toolbarFrame = $0 }
@@ -84,24 +65,21 @@ struct FloatingLyricsView: View {
         .onChange(of: isLocked) { _, locked in if locked { isHovered = false; showsSettings = false } }
         .animation(reduceMotion || isLocked ? nil : .easeOut(duration: 0.15), value: showsToolbar)
         .environment(\.colorScheme, .dark)
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("悬浮歌词")
+        .accessibilityElement(children: .contain).accessibilityLabel("悬浮歌词")
     }
 
     @ViewBuilder
-    private func lyricsContent(onContentChange: @escaping () -> Void) -> some View {
+    private func lyricsContent(availableSize: CGSize) -> some View {
         if let panel = model.lyricsPanel {
             ObservedFloatingLyricsContent(model: model, panel: panel, showsTranslations: showsTranslations,
-                                          showsPronunciations: showsPronunciations,
-                                          isScreenSleeping: isScreenSleeping,
-                                          onContentChange: onContentChange)
+                                          showsPronunciations: showsPronunciations, isScreenSleeping: isScreenSleeping,
+                                          reservesToolbarSpace: reservesToolbarSpace, availableSize: availableSize)
         } else {
-            FloatingLyricsText(presentation: FloatingLyricsPresentation.resolve(
-                snapshot: model.snapshot, panel: nil,
-                display: model.lyricsCoordinator?.currentDisplay() ?? .empty,
-                showsTranslations: showsTranslations,
-                showsPronunciations: showsPronunciations
-            ), onContentChange: onContentChange)
+            FloatingLyricsStage(presentation: FloatingLyricsPresentation.resolve(
+                snapshot: model.snapshot, panel: nil, display: model.lyricsCoordinator?.currentDisplay() ?? .empty,
+                showsTranslations: showsTranslations, showsPronunciations: showsPronunciations
+            ), availableSize: availableSize, reservesToolbarSpace: reservesToolbarSpace, isSeeking: model.pendingSeek != nil,
+               slotMemory: FloatingLyricsSlotMemory(), trackDocumentIdentity: "", playbackPositionMs: model.snapshot.positionMs)
         }
     }
 
@@ -165,14 +143,13 @@ private struct FloatingLyricsToolbarFramePreference: PreferenceKey {
 private struct ObservedFloatingLyricsContent: View {
     @ObservedObject var model: AppModel
     @ObservedObject var panel: LyricsPanelModel
-    let showsTranslations: Bool
-    let showsPronunciations: Bool
-    let isScreenSleeping: Bool
-    let onContentChange: () -> Void
+    let showsTranslations, showsPronunciations, isScreenSleeping, reservesToolbarSpace: Bool
+    let availableSize: CGSize
     @AppStorage(FloatingLyricsSettings.karaokeHighlightEnabledKey)
     private var karaokeHighlightEnabled = FloatingLyricsSettings.defaultKaraokeHighlightEnabled
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var cursorGuard = FloatingKaraokeCursorGuard()
+    @State private var slotMemory = FloatingLyricsSlotMemory()
     @State private var clockReportedStale = false
     @State private var waveSettled = false
 
@@ -188,7 +165,8 @@ private struct ObservedFloatingLyricsContent: View {
     }
 
     private var trackDocumentIdentity: String {
-        "\(model.snapshot.trackEpoch):\(model.snapshot.trackKey ?? ""):\(panel.currentDocumentId?.uuidString ?? "")"
+        let docPart = panel.currentDocument.map { "\($0.id.uuidString):\($0.revision)" } ?? ""
+        return "\(model.snapshot.trackEpoch):\(model.snapshot.trackKey ?? ""):\(docPart)"
     }
 
     private var shouldAnimate: Bool {
@@ -209,16 +187,22 @@ private struct ObservedFloatingLyricsContent: View {
 
     var body: some View {
         TimelineView(.animation(paused: !shouldAnimate)) { _ in
-            FloatingLyricsText(presentation: resolvePresentation(), onContentChange: onContentChange)
+            let frame = resolvePresentation()
+            FloatingLyricsStage(presentation: frame.presentation, availableSize: availableSize,
+                                reservesToolbarSpace: reservesToolbarSpace, isSeeking: model.pendingSeek != nil,
+                                slotMemory: slotMemory, trackDocumentIdentity: trackDocumentIdentity,
+                                playbackPositionMs: frame.playbackMs)
         }
-        .onChange(of: trackDocumentIdentity) { _, _ in cursorGuard.reset(); if waveSettled { waveSettled = false } }
+        .onChange(of: trackDocumentIdentity) { _, _ in
+            cursorGuard.reset(); slotMemory.reset(); if waveSettled { waveSettled = false }
+        }
         .onChange(of: model.snapshot) { _, _ in
             if clockReportedStale { clockReportedStale = false }
             if waveSettled { waveSettled = false }
         }
         .onChange(of: panel.syncDisplay) { _, _ in if waveSettled { waveSettled = false } }
         .onChange(of: model.pendingSeek != nil) { _, pending in
-            if pending { cursorGuard.reset(); if waveSettled { waveSettled = false } }
+            if pending { cursorGuard.reset(); slotMemory.reset(); if waveSettled { waveSettled = false } }
         }
         .onChange(of: isScreenSleeping) { _, sleeping in
             if sleeping { cursorGuard.reset() } else if waveSettled { waveSettled = false }
@@ -231,14 +215,14 @@ private struct ObservedFloatingLyricsContent: View {
         }
     }
 
-    private func resolvePresentation() -> FloatingLyricsPresentation {
+    private func resolvePresentation() -> (presentation: FloatingLyricsPresentation, playbackMs: Int64?) {
         let snapshot = model.snapshot
         guard let coordinator = model.lyricsCoordinator else {
             cursorGuard.reset()
-            return FloatingLyricsPresentation.resolve(
+            return (FloatingLyricsPresentation.resolve(
                 snapshot: snapshot, panel: panel, display: .empty,
                 showsTranslations: showsTranslations, showsPronunciations: showsPronunciations
-            )
+            ), snapshot.positionMs)
         }
 
         let nowMs = AppModel.monotonicNowMs()
@@ -273,12 +257,12 @@ private struct ObservedFloatingLyricsContent: View {
             }
         }
 
-        return FloatingLyricsPresentation.resolve(
+        return (FloatingLyricsPresentation.resolve(
             snapshot: snapshot, panel: panel, display: display,
             showsTranslations: showsTranslations, showsPronunciations: showsPronunciations,
             playbackPositionMs: queryPlaybackMs, wordProgressesByLine: progressesByLine,
             visualPositionMs: visualMs
-        )
+        ), queryPlaybackMs ?? snapshot.positionMs)
     }
 
     private func reportStaleClockIfNeeded(isPlaying: Bool, isStale: Bool) {
@@ -326,9 +310,13 @@ private struct ObservedFloatingLyricsContent: View {
     }
 }
 
-private struct FloatingLyricsText: View {
+private struct FloatingLyricsStage: View {
     let presentation: FloatingLyricsPresentation
-    let onContentChange: () -> Void
+    let availableSize: CGSize
+    let reservesToolbarSpace, isSeeking: Bool
+    let slotMemory: FloatingLyricsSlotMemory
+    let trackDocumentIdentity: String
+    let playbackPositionMs: Int64?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ScaledMetric(relativeTo: .title2) private var originalSize = CGFloat(FloatingLyricsSettings.defaultFontSize)
     @ScaledMetric(relativeTo: .body) private var pronunciationSize = CGFloat(FloatingLyricsSettings.defaultPronunciationFontSize)
@@ -341,6 +329,8 @@ private struct FloatingLyricsText: View {
     private var characterSpacing = FloatingLyricsSettings.defaultCharacterSpacing
     @AppStorage(FloatingLyricsSettings.karaokeHighlightEnabledKey)
     private var karaokeHighlightEnabled = FloatingLyricsSettings.defaultKaraokeHighlightEnabled
+    @AppStorage(FloatingLyricsSettings.overlapModePreferenceKey)
+    private var overlapModeRawValue = FloatingLyricsSettings.defaultOverlapMode.rawValue
     private var normalizedFontSize: CGFloat { CGFloat(FloatingLyricsSettings.normalizedFontSize(fontSize)) }
     private var fontScale: CGFloat { normalizedFontSize / CGFloat(FloatingLyricsSettings.defaultFontSize) }
     private var normalizedPronunciationSize: CGFloat {
@@ -348,140 +338,159 @@ private struct FloatingLyricsText: View {
         return pronunciationSize * (configured / CGFloat(FloatingLyricsSettings.defaultPronunciationFontSize)) * fontScale
     }
     private var normalizedCharacterSpacing: CGFloat { CGFloat(FloatingLyricsSettings.normalizedCharacterSpacing(characterSpacing)) }
-    private static let wrappedLineSpacing: CGFloat = 3
-    private static let translationSpacing: CGFloat = 4
-    private static let lyricGroupSpacing: CGFloat = 12
-    private static let backgroundVocalScale: CGFloat = 0.84
-    private static let contentHorizontalPadding: CGFloat = 24
-    private static let currentTopPadding: CGFloat = 24
-    private static let currentBottomPadding: CGFloat = 24
+    private var normalizedOverlapMode: FloatingLyricsOverlapMode { FloatingLyricsSettings.normalizedOverlapMode(overlapModeRawValue) }
+    private var layoutMetrics: FloatingLyricsLayoutPolicy.Metrics {
+        FloatingLyricsLayoutPolicy.Metrics(
+            availableSize: availableSize, originalFontSize: originalSize * fontScale,
+            pronunciationFontSize: normalizedPronunciationSize, translationFontSize: translationSize * fontScale,
+            characterSpacing: normalizedCharacterSpacing, wrappedLineSpacing: Self.wrappedLineSpacing,
+            translationSpacing: Self.translationSpacing, horizontalPadding: Self.contentHorizontalPadding,
+            overlapMode: normalizedOverlapMode, karaokeHighlightEnabled: karaokeHighlightEnabled,
+            reservesToolbarSpace: reservesToolbarSpace, defaultGroupSpacing: Self.lyricGroupSpacing
+        )
+    }
+    private static let lyricsAnchor = "floating-current-lyrics"
+    private static let wrappedLineSpacing: CGFloat = 3, translationSpacing: CGFloat = 4
+    private static let lyricGroupSpacing: CGFloat = 12, contentHorizontalPadding: CGFloat = 24
 
     var body: some View {
-        Group {
-            switch presentation {
-            case let .current(lines):
-                VStack(spacing: Self.lyricGroupSpacing) {
-                    ForEach(lines) { line in lyricLineView(line) }
-                }
-                .padding(.top, Self.currentTopPadding)
-                .padding(.bottom, Self.currentBottomPadding)
-            case let .waiting(interval):
-                message(interval.kind == .prelude ? "前奏中，等待歌词…" : "间奏中，等待下一句…")
-            case let .message(text):
-                message(text)
+        let (resolved, mainKey) = resolveStage()
+        let cornerOverlayItem = normalizedOverlapMode == .cornerCompanion ? resolved?.cornerLine : nil
+        ScrollViewReader { proxy in
+            let scrollTop = { proxy.scrollTo(Self.lyricsAnchor, anchor: .top) }
+            ScrollView(.vertical) {
+                mainStageContent(resolved: resolved)
+                    .padding(.horizontal, Self.contentHorizontalPadding)
+                    .foregroundStyle(.white)
+                    .multilineTextAlignment(.center)
+                    .lineSpacing(Self.wrappedLineSpacing)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .transaction { $0.animation = nil }
+                    .frame(maxWidth: .infinity)
+                    .frame(minHeight: max(0, availableSize.height))
+                    .id(Self.lyricsAnchor)
             }
+            .scrollIndicators(.hidden)
+            .onAppear(perform: scrollTop)
+            .onChange(of: mainKey) { _, _ in scrollTop() }
+            .onChange(of: normalizedCharacterSpacing) { _, _ in scrollTop() }
+            .onChange(of: normalizedFontSize) { _, _ in scrollTop() }
+            .onChange(of: pronunciationFontSize) { _, _ in scrollTop() }
+            .onChange(of: overlapModeRawValue) { _, _ in scrollTop() }
         }
-        .padding(.horizontal, Self.contentHorizontalPadding)
-        .foregroundStyle(.white)
-        .multilineTextAlignment(.center)
-        .lineSpacing(Self.wrappedLineSpacing)
-        .fixedSize(horizontal: false, vertical: true)
-        .frame(maxWidth: .infinity)
-        .onAppear(perform: onContentChange)
-        .onChange(of: presentation.contentKey) { _, _ in onContentChange() }
-        .onChange(of: normalizedCharacterSpacing) { _, _ in onContentChange() }
-        .onChange(of: normalizedFontSize) { _, _ in onContentChange() }
-        .onChange(of: pronunciationFontSize) { _, _ in onContentChange() }
+        .overlay(alignment: .bottomTrailing) {
+            ZStack(alignment: .bottomTrailing) {
+                if let corner = cornerOverlayItem {
+                    FloatingLyricsCornerOverlay(
+                        item: corner, originalFontSize: originalSize * fontScale, translationFontSize: translationSize * fontScale,
+                        characterSpacing: normalizedCharacterSpacing, karaokeHighlightEnabled: karaokeHighlightEnabled,
+                        maxWidth: min(availableSize.width * 0.48, 360), reduceMotion: reduceMotion
+                    )
+                    .id(corner.id).padding(.trailing, 18).padding(.bottom, 10).transition(.opacity)
+                }
+            }
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: cornerOverlayItem?.id)
+            .allowsHitTesting(false)
+        }
+    }
+
+    private func resolveStage() -> (FloatingLyricsResolvedLayout?, FloatingLyricsPresentation.ContentKey) {
+        switch presentation {
+        case let .current(lines):
+            let slotState = slotMemory.step(lines: lines, mode: normalizedOverlapMode, identity: trackDocumentIdentity,
+                                            playbackMs: playbackPositionMs, isSeeking: isSeeking)
+            let resolved = FloatingLyricsLayoutPolicy.resolve(lines: lines, slotState: slotState, metrics: layoutMetrics)
+            return (resolved, .current(resolved.mainLines.map(\.line.contentLineKey)))
+        case let .waiting(interval):
+            slotMemory.reset()
+            return (nil, .waiting(interval))
+        case let .message(text):
+            slotMemory.reset()
+            return (nil, .message(text))
+        }
     }
 
     @ViewBuilder
-    private func lyricLineView(_ line: FloatingLyricsPresentation.Line) -> some View {
-        let lineFontSize = originalSize * fontScale * (line.isBackground ? Self.backgroundVocalScale : 1.0)
-        VStack(spacing: Self.translationSpacing) {
+    private func mainStageContent(resolved: FloatingLyricsResolvedLayout?) -> some View {
+        switch presentation {
+        case .current:
+            if let resolved {
+                currentLyricsView(resolved).padding(.top, resolved.topPadding).padding(.bottom, resolved.bottomPadding)
+            }
+        case let .waiting(interval):
+            message(interval.kind == .prelude ? "前奏中，等待歌词…" : "间奏中，等待下一句…")
+                .padding(.top, reservesToolbarSpace ? 36 : 24).padding(.bottom, 24)
+        case let .message(text):
+            message(text).padding(.top, reservesToolbarSpace ? 36 : 24).padding(.bottom, 24)
+        }
+    }
+
+    @ViewBuilder
+    private func currentLyricsView(_ resolved: FloatingLyricsResolvedLayout) -> some View {
+        if case let .fixedSplit(leftWidth, rightWidth, columnGap) = resolved.arrangement {
+            HStack(alignment: .center, spacing: columnGap) {
+                VStack(alignment: .leading, spacing: resolved.groupSpacing) {
+                    ForEach(resolved.mainLines) { lyricLineView($0, contentScale: resolved.contentScale, alignment: .leading) }
+                }.frame(width: leftWidth, alignment: .leading)
+                Group {
+                    if let corner = resolved.cornerLine {
+                        lyricLineView(corner, contentScale: resolved.contentScale, alignment: .trailing)
+                    } else { Color.clear.frame(height: 1) }
+                }.frame(width: rightWidth, alignment: .trailing)
+            }
+        } else {
+            VStack(spacing: resolved.groupSpacing) {
+                ForEach(resolved.mainLines) { lyricLineView($0, contentScale: resolved.contentScale, alignment: .center) }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func lyricLineView(
+        _ item: FloatingLyricsResolvedLayout.DisplayedLine, contentScale: CGFloat, alignment: HorizontalAlignment
+    ) -> some View {
+        let line = item.line, isBg = item.isVisualBackground
+        let lineFontSize = originalSize * fontScale * item.fontScaleMultiplier * contentScale
+        let subScale = contentScale * (item.isCompactSecondary ? FloatingLyricsLayoutPolicy.secondaryAnnotationScale : 1.0)
+        let textAlign: TextAlignment = alignment == .leading ? .leading : (alignment == .trailing ? .trailing : .center)
+        let nsAlign: NSTextAlignment = alignment == .leading ? .left : (alignment == .trailing ? .right : .center)
+        VStack(alignment: alignment, spacing: Self.translationSpacing) {
             if karaokeHighlightEnabled, line.hasWordSpans, let progresses = line.wordProgresses {
                 let style = KaraokeLineStyle.floatingLyrics(
-                    fontSize: lineFontSize, weight: line.isBackground ? .medium : .semibold,
-                    characterSpacing: normalizedCharacterSpacing, lineSpacing: Self.wrappedLineSpacing,
-                    isBackground: line.isBackground
+                    fontSize: lineFontSize, weight: isBg ? .medium : .semibold, characterSpacing: normalizedCharacterSpacing,
+                    lineSpacing: Self.wrappedLineSpacing, isBackground: isBg, alignment: nsAlign
                 )
-                KaraokeLineView(
-                    text: line.text, style: style, wordProgresses: progresses,
-                    visualPositionMs: line.visualPositionMs, reduceMotion: reduceMotion
-                )
-                .padding(.horizontal, -style.shadowPadding)
-                .padding(.vertical, -style.shadowPadding)
+                KaraokeLineView(text: line.text, style: style, wordProgresses: progresses,
+                                visualPositionMs: line.visualPositionMs, reduceMotion: reduceMotion)
+                    .padding(.horizontal, -style.shadowPadding).padding(.vertical, -style.shadowPadding)
             } else {
-                Text(line.text)
-                    .tracking(normalizedCharacterSpacing)
-                    .font(.system(size: lineFontSize, weight: line.isBackground ? .medium : .semibold))
-                    .foregroundStyle(.white.opacity(line.isBackground ? 0.84 : 1.0))
-                    .modifier(FloatingLyricsTextShadow())
+                Text(line.text).tracking(normalizedCharacterSpacing)
+                    .font(.system(size: lineFontSize, weight: isBg ? .medium : .semibold))
+                    .foregroundStyle(.white.opacity(isBg ? 0.86 : 1.0)).modifier(FloatingLyricsTextShadow())
             }
             if let pronunciation = line.pronunciation {
-                Text(pronunciation).tracking(normalizedCharacterSpacing)
-                    .font(.system(size: normalizedPronunciationSize, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.76))
-                    .modifier(FloatingLyricsTextShadow())
-                if line.pronunciationNeedsReview {
-                    Text("注音待复核").font(.caption2).foregroundStyle(.orange)
-                        .modifier(FloatingLyricsTextShadow())
-                }
+                annotationView(pronunciation, size: normalizedPronunciationSize * subScale, opacity: 0.76,
+                               reviewLabel: line.pronunciationNeedsReview ? "注音待复核" : nil)
             }
             if let translation = line.translation {
-                Text(translation).tracking(normalizedCharacterSpacing)
-                    .font(.system(size: translationSize * fontScale, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.86))
-                    .modifier(FloatingLyricsTextShadow())
-                if line.translationNeedsReview {
-                    Text("译文待复核").font(.caption2).foregroundStyle(.orange)
-                        .modifier(FloatingLyricsTextShadow())
-                }
+                annotationView(translation, size: translationSize * fontScale * subScale, opacity: 0.86,
+                               reviewLabel: line.translationNeedsReview ? "译文待复核" : nil)
             }
+        }
+        .multilineTextAlignment(textAlign)
+    }
+
+    @ViewBuilder
+    private func annotationView(_ text: String, size: CGFloat, opacity: Double, reviewLabel: String?) -> some View {
+        Text(text).tracking(normalizedCharacterSpacing).font(.system(size: size, weight: .medium))
+            .foregroundStyle(.white.opacity(opacity)).modifier(FloatingLyricsTextShadow())
+        if let reviewLabel {
+            Text(reviewLabel).font(.caption2).foregroundStyle(.orange).modifier(FloatingLyricsTextShadow())
         }
     }
 
     private func message(_ text: String) -> some View {
-        Text(text)
-            .font(.system(size: 16, weight: .medium))
-            .foregroundStyle(.white.opacity(0.85))
-            .modifier(FloatingLyricsTextShadow())
-    }
-}
-
-private struct FloatingLyricsTextShadow: ViewModifier {
-    func body(content: Content) -> some View {
-        content
-            .shadow(color: .black.opacity(0.96), radius: 1)
-            .shadow(color: .black.opacity(0.88), radius: 4, x: 0, y: 1)
-    }
-}
-
-struct FloatingLyricsToggleButton: View {
-    @ObservedObject var controller: FloatingLyricsWindowController
-    let model: AppModel
-
-    private var isPresentedAndLocked: Bool { controller.isPresented && controller.isLocked }
-    private var label: String {
-        if isPresentedAndLocked { return "解锁悬浮歌词" }
-        return controller.isPresented ? "关闭悬浮歌词" : "显示悬浮歌词"
-    }
-    private var symbol: String {
-        if isPresentedAndLocked { return "lock.fill" }
-        return controller.isPresented ? "rectangle.on.rectangle.fill" : "rectangle.on.rectangle"
-    }
-
-    var body: some View {
-        Button(action: toggleFloatingLyrics) {
-            Image(systemName: symbol)
-                .font(.system(size: PlaybackControlSizing.iconSize, weight: .medium))
-                .foregroundStyle(controller.isPresented ? Color.appleMusicPink : .secondary)
-                .frame(width: PlaybackControlSizing.optionSide, height: PlaybackControlSizing.optionSide)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(PlaybackButtonStyle(isSelected: controller.isPresented))
-        .accessibilityLabel(label)
-        .help(isPresentedAndLocked ? "解锁悬浮歌词并保持显示" : label)
-        .contextMenu {
-            if controller.isPresented {
-                Button(controller.isLocked ? "解锁悬浮歌词" : "锁定悬浮歌词") { controller.toggleLock() }
-                Button("关闭悬浮歌词") { controller.close() }
-            } else {
-                Button("显示悬浮歌词") { controller.show(model: model) }
-            }
-        }
-    }
-
-    private func toggleFloatingLyrics() {
-        if isPresentedAndLocked { controller.setLocked(false) } else { controller.toggle(model: model) }
+        Text(text).font(.system(size: 16, weight: .medium))
+            .foregroundStyle(.white.opacity(0.85)).modifier(FloatingLyricsTextShadow())
     }
 }

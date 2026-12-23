@@ -7,6 +7,8 @@ import ShinLyricsEngine
 enum FloatingLyricsPresentation: Equatable {
     struct Line: Identifiable, Equatable {
         let id: UUID
+        let startMs: Int64?
+        let endMs: Int64?
         let text: String
         let pronunciation: String?
         let pronunciationNeedsReview: Bool
@@ -16,9 +18,12 @@ enum FloatingLyricsPresentation: Equatable {
         let visualPositionMs: Double?
         let hasWordSpans: Bool
         let isBackground: Bool
+        let parentLineId: UUID?
 
         init(
             id: UUID,
+            startMs: Int64? = nil,
+            endMs: Int64? = nil,
             text: String,
             pronunciation: String? = nil,
             pronunciationNeedsReview: Bool = false,
@@ -27,9 +32,12 @@ enum FloatingLyricsPresentation: Equatable {
             wordProgresses: [LyricsWordProgress]? = nil,
             visualPositionMs: Double? = nil,
             hasWordSpans: Bool = false,
-            isBackground: Bool = false
+            isBackground: Bool = false,
+            parentLineId: UUID? = nil
         ) {
             self.id = id
+            self.startMs = startMs
+            self.endMs = endMs
             self.text = text
             self.pronunciation = pronunciation
             self.pronunciationNeedsReview = pronunciationNeedsReview
@@ -39,11 +47,30 @@ enum FloatingLyricsPresentation: Equatable {
             self.visualPositionMs = visualPositionMs
             self.hasWordSpans = hasWordSpans
             self.isBackground = isBackground
+            self.parentLineId = parentLineId
+        }
+
+        var contentLineKey: ContentLineKey {
+            ContentLineKey(
+                id: id,
+                startMs: startMs,
+                endMs: endMs,
+                text: text,
+                pronunciation: pronunciation,
+                pronunciationNeedsReview: pronunciationNeedsReview,
+                translation: translation,
+                translationNeedsReview: translationNeedsReview,
+                hasWordSpans: hasWordSpans,
+                isBackground: isBackground,
+                parentLineId: parentLineId
+            )
         }
     }
 
-    struct ContentLineKey: Equatable {
+    struct ContentLineKey: Equatable, Hashable {
         let id: UUID
+        let startMs: Int64?
+        let endMs: Int64?
         let text: String
         let pronunciation: String?
         let pronunciationNeedsReview: Bool
@@ -51,6 +78,7 @@ enum FloatingLyricsPresentation: Equatable {
         let translationNeedsReview: Bool
         let hasWordSpans: Bool
         let isBackground: Bool
+        let parentLineId: UUID?
     }
 
     /// 忽略 `wordProgresses` 与 `visualPositionMs` 的内容标识，避免 60/120Hz 逐字刷新反复触发外层 ScrollView 回顶。
@@ -67,18 +95,7 @@ enum FloatingLyricsPresentation: Equatable {
     var contentKey: ContentKey {
         switch self {
         case let .current(lines):
-            return .current(lines.map {
-                ContentLineKey(
-                    id: $0.id,
-                    text: $0.text,
-                    pronunciation: $0.pronunciation,
-                    pronunciationNeedsReview: $0.pronunciationNeedsReview,
-                    translation: $0.translation,
-                    translationNeedsReview: $0.translationNeedsReview,
-                    hasWordSpans: $0.hasWordSpans,
-                    isBackground: $0.isBackground
-                )
-            })
+            return .current(lines.map(\.contentLineKey))
         case let .waiting(interval):
             return .waiting(interval)
         case let .message(text):
@@ -162,13 +179,16 @@ enum FloatingLyricsPresentation: Equatable {
                 let pronunciation = options.showsPronunciations ? line.pronunciation : nil
                 let pronunciationText = pronunciation?.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
                     ? pronunciation?.text : nil
-                let translation = options.showsTranslations ? line.translations[LyricsSyncConstants.translationLanguage] : nil
-                let translationText = translation?.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-                    ? translation?.text : nil
+                let translation = LyricsDisplayTranslationFilter.visibleTranslation(
+                    for: line, showsTranslations: options.showsTranslations
+                )
+                let translationText = translation?.text
                 let hasWordSpans = line.wordSpans?.isEmpty == false
                 let progresses = hasWordSpans ? options.wordProgressesByLine[id] : nil
                 lines.append(Line(
                     id: id,
+                    startMs: line.startMs,
+                    endMs: line.endMs,
                     text: line.text,
                     pronunciation: pronunciationText,
                     pronunciationNeedsReview: pronunciationText != nil && pronunciation?.needsReview == true,
@@ -177,7 +197,8 @@ enum FloatingLyricsPresentation: Equatable {
                     wordProgresses: progresses,
                     visualPositionMs: progresses != nil ? options.visualPositionMs : nil,
                     hasWordSpans: hasWordSpans,
-                    isBackground: line.isBackground == true
+                    isBackground: line.isBackground == true,
+                    parentLineId: line.parentLineId
                 ))
             }
             return .current(lines: lines)

@@ -8,12 +8,12 @@ import ShinAppleKit
 //   originalFilename、metadata、createdAt、updatedAt 原样保留（确认落库时由工作流递增 revision）；
 // - 原文档每一行的 id、text、translations、pronunciation、studyNote、agentId、isBackground、
 //   parentLineId 100% 原样保留，绝不改写原行正文或稳定 UUID；
-// - 仅对通过单调对齐、UTF-16 安全投影、时间基线校验与最终 Schema 守门的匹配行写入
-//   startMs、endMs 与 wordSpans；任何风险或歧义均跳过以保护原句。
+// - 仅对通过单调对齐（含锚点间隙 DP、复合拆并、括号投影与局部邻域逆序恢复）、UTF-16 安全投影、
+//   时间基线校验与最终 Schema 守门的匹配行写入 startMs、endMs 与 wordSpans；任何风险或歧义均跳过以保护原句。
 
 public enum WordTimingMergeService {
 
-    /// 同音源基线判定阈值（毫秒）；超过时按原行起点做相对平移，避免破坏既有时间轴与 userDelayMs。
+    /// 同音源基线判定阈值（毫秒）；超过时结合文档级中位数或原行起点做相对平移，避免破坏既有时间轴与 userDelayMs。
     static let sameBaselineThresholdMs: Int64 = 2_500
 
     /// 邻近未匹配行归类为 `.textDiff` 的最低字符重叠率阈值。
@@ -32,10 +32,18 @@ public enum WordTimingMergeService {
 
     struct MergePassContext {
         let targets: [TargetLineEntry]
-        let sources: [SourceLineEntry]
-        let ambiguousPositions: Set<Int>
-        let matchedSourceByTarget: [Int: Int]
+        let preparedByTarget: [Int: PreparedMatch]
         let offsets: TimingOffsets
+        let globalBaselineShiftMs: Int64?
+    }
+
+    private struct PreviewBuildInput {
+        let existingDocument: LyricDocument
+        let mergedLines: [LyricLine]
+        let existingUserDelayMs: Int64
+        let targets: [TargetLineEntry]
+        let statuses: [WordTimingMergeLineStatus]
+        let incomingHasExtraAnnotationsOrBackgrounds: Bool
     }
 
     /// 纯函数：将 `incomingDocument` 的逐字时间轴无损合并到 `existingDocument`。
@@ -44,82 +52,181 @@ public enum WordTimingMergeService {
         existingUserDelayMs: Int64,
         incomingDocument: LyricDocument
     ) -> (mergedDocument: LyricDocument, preview: WordTimingMergePreview) {
-        let targets = collectTargets(
-            from: existingDocument,
-            existingUserDelayMs: existingUserDelayMs
-        )
+        let targets = collectTargets(from: existingDocument, existingUserDelayMs: existingUserDelayMs)
         let sources = collectSources(from: incomingDocument)
         guard !targets.isEmpty, !sources.isEmpty else {
             return makeUnmatchedResult(
                 existingDocument: existingDocument,
+                incomingDocument: incomingDocument,
                 existingUserDelayMs: existingUserDelayMs,
                 targets: targets
             )
         }
 
+        let coarseBaselineShiftMs = computeCoarseBaselineShiftMs(targets: targets, sources: sources)
         let ambiguousPositions = findAmbiguousUntimedTargets(targets: targets, sources: sources)
-        let matchedSourceByTarget = alignMonotonically(
-            targets: targets,
-            sources: sources,
-            ambiguousPositions: ambiguousPositions
-        )
-        let context = MergePassContext(
+        let primaryMatched = alignMonotonically(
             targets: targets,
             sources: sources,
             ambiguousPositions: ambiguousPositions,
-            matchedSourceByTarget: matchedSourceByTarget,
-            offsets: TimingOffsets(
-                existingOffsetMs: existingDocument.sourceOffsetMs,
-                incomingOffsetMs: incomingDocument.sourceOffsetMs
+            coarseBaselineShiftMs: coarseBaselineShiftMs
+        )
+        var statuses = Array(repeating: WordTimingMergeLineStatus.unmatched, count: targets.count)
+        let (preparedByTarget, composite) = collectAllPreparedMatches(
+            AlignmentInputs(
+                targets: targets,
+                sources: sources,
+                ambiguousPositions: ambiguousPositions,
+                primaryMatched: primaryMatched,
+                coarseBaselineShiftMs: coarseBaselineShiftMs
+            ),
+            statuses: &statuses
+        )
+        for tPos in composite.ambiguousTargets where preparedByTarget[tPos] == nil {
+            statuses[tPos] = .ambiguous
+        }
+
+        let offsets = TimingOffsets(
+            existingOffsetMs: existingDocument.sourceOffsetMs,
+            incomingOffsetMs: incomingDocument.sourceOffsetMs
+        )
+        let context = MergePassContext(
+            targets: targets,
+            preparedByTarget: preparedByTarget,
+            offsets: offsets,
+            globalBaselineShiftMs: computeGlobalBaselineShiftMs(
+                matches: Array(preparedByTarget.values), targets: targets, offsets: offsets
             )
         )
 
         var mergedLines = existingDocument.lines
-        var statuses = Array(repeating: WordTimingMergeLineStatus.unmatched, count: targets.count)
-        let modifiedPositions = applyAlignedTimings(
+        let modifiedPositions = applyAlignedTimings(context: context, mergedLines: &mergedLines, statuses: &statuses)
+        enforceUnmatchedNeighborOrder(
+            existingDocument: existingDocument,
             context: context,
-            mergedLines: &mergedLines,
-            statuses: &statuses
+            modifiedTargetPositions: modifiedPositions,
+            mergedLines: &mergedLines
         )
-        let gapDiffs = findGapTextDiffs(
-            targets: targets,
-            sources: sources,
-            matchedSourceByTarget: matchedSourceByTarget,
-            statuses: statuses
-        )
-        for (tPos, sourceText) in gapDiffs {
+        for (tPos, sourceText) in findGapTextDiffs(
+            input: GapTextDiffInput(
+                targets: targets, sources: sources, anchors: composite.anchors,
+                consumedSources: composite.consumedSources, statuses: statuses,
+                coarseBaselineShiftMs: coarseBaselineShiftMs
+            )
+        ) {
             statuses[tPos] = .textDiff(sourceLineText: sourceText)
         }
 
         let mergedDocument = applySchemaGatekeeper(
-            existingDocument: existingDocument,
-            mergedLines: &mergedLines,
-            targets: targets,
-            modifiedTargetPositions: modifiedPositions,
-            statuses: &statuses
+            existingDocument: existingDocument, mergedLines: &mergedLines,
+            targets: targets, modifiedTargetPositions: modifiedPositions, statuses: &statuses
+        )
+        let hasExtra = hasIncomingExtraAnnotationsOrBackgrounds(
+            incomingDocument: incomingDocument, sources: sources, consumedSources: composite.consumedSources
         )
         let preview = buildPreview(
-            existingDocument: existingDocument,
-            existingUserDelayMs: existingUserDelayMs,
-            targets: targets,
-            statuses: statuses
+            PreviewBuildInput(
+                existingDocument: existingDocument, mergedLines: mergedDocument.lines,
+                existingUserDelayMs: existingUserDelayMs, targets: targets,
+                statuses: statuses, incomingHasExtraAnnotationsOrBackgrounds: hasExtra
+            )
         )
         return (mergedDocument, preview)
     }
 
+    private struct AlignmentInputs {
+        let targets: [TargetLineEntry]
+        let sources: [SourceLineEntry]
+        let ambiguousPositions: Set<Int>
+        let primaryMatched: [Int: Int]
+        let coarseBaselineShiftMs: Int64?
+    }
+
+    private static func collectAllPreparedMatches(
+        _ inputs: AlignmentInputs,
+        statuses: inout [WordTimingMergeLineStatus]
+    ) -> (preparedByTarget: [Int: PreparedMatch], composite: GapCompositeResult) {
+        let (primaryPrepared, primaryAnchors) = preparePrimaryMatches(
+            targets: inputs.targets,
+            sources: inputs.sources,
+            ambiguousPositions: inputs.ambiguousPositions,
+            matchedSourceByTarget: inputs.primaryMatched,
+            statuses: &statuses
+        )
+        let composite = resolveGapCompositeMatches(
+            targets: inputs.targets,
+            sources: inputs.sources,
+            primaryAnchors: primaryAnchors,
+            ambiguousPositions: inputs.ambiguousPositions,
+            coarseBaselineShiftMs: inputs.coarseBaselineShiftMs
+        )
+        var preparedByTarget = primaryPrepared
+        for (tPos, match) in composite.matchesByTarget {
+            preparedByTarget[tPos] = match
+        }
+        return (preparedByTarget, composite)
+    }
+
     private static func makeUnmatchedResult(
         existingDocument: LyricDocument,
+        incomingDocument: LyricDocument,
         existingUserDelayMs: Int64,
         targets: [TargetLineEntry]
     ) -> (mergedDocument: LyricDocument, preview: WordTimingMergePreview) {
         let statuses = Array(repeating: WordTimingMergeLineStatus.unmatched, count: targets.count)
+        let hasExtra = hasIncomingExtraAnnotationsOrBackgrounds(
+            incomingDocument: incomingDocument,
+            sources: [],
+            consumedSources: []
+        )
         let preview = buildPreview(
-            existingDocument: existingDocument,
-            existingUserDelayMs: existingUserDelayMs,
-            targets: targets,
-            statuses: statuses
+            PreviewBuildInput(
+                existingDocument: existingDocument,
+                mergedLines: existingDocument.lines,
+                existingUserDelayMs: existingUserDelayMs,
+                targets: targets,
+                statuses: statuses,
+                incomingHasExtraAnnotationsOrBackgrounds: hasExtra
+            )
         )
         return (existingDocument, preview)
+    }
+
+    private static func preparePrimaryMatches(
+        targets: [TargetLineEntry],
+        sources: [SourceLineEntry],
+        ambiguousPositions: Set<Int>,
+        matchedSourceByTarget: [Int: Int],
+        statuses: inout [WordTimingMergeLineStatus]
+    ) -> (prepared: [Int: PreparedMatch], anchors: [AlignmentAnchor]) {
+        var prepared: [Int: PreparedMatch] = [:]
+        var anchors: [AlignmentAnchor] = []
+        anchors.reserveCapacity(matchedSourceByTarget.count)
+        for tPos in targets.indices {
+            if ambiguousPositions.contains(tPos) {
+                statuses[tPos] = .ambiguous
+                continue
+            }
+            guard let sPos = matchedSourceByTarget[tPos] else { continue }
+            anchors.append(AlignmentAnchor(targetPos: tPos, minSourcePos: sPos, maxSourcePos: sPos))
+            let target = targets[tPos]
+            let source = sources[sPos]
+            guard let projectedSpans = projectWordSpans(from: source, onto: target) else {
+                statuses[tPos] = .textDiff(sourceLineText: source.line.text)
+                continue
+            }
+            prepared[tPos] = PreparedMatch(
+                targetPos: tPos,
+                sourceStartMs: source.startMs,
+                sourceEndMs: source.line.endMs,
+                projectedSpans: projectedSpans,
+                sourceLineText: source.line.text,
+                anchorMinSourcePos: sPos,
+                anchorMaxSourcePos: sPos,
+                consumedSourcePositions: [sPos]
+            )
+        }
+        return (prepared, anchors)
     }
 
     private static func applyAlignedTimings(
@@ -130,24 +237,13 @@ public enum WordTimingMergeService {
         var modifiedPositions: [Int] = []
         var previousMergedStartMs: Int64?
         for tPos in context.targets.indices {
-            if context.ambiguousPositions.contains(tPos) {
-                statuses[tPos] = .ambiguous
-                continue
-            }
-            guard let sPos = context.matchedSourceByTarget[tPos] else {
-                continue
-            }
+            guard let match = context.preparedByTarget[tPos] else { continue }
             let target = context.targets[tPos]
-            let source = context.sources[sPos]
-            guard let projectedSpans = projectWordSpans(from: source, onto: target) else {
-                statuses[tPos] = .textDiff(sourceLineText: source.line.text)
-                continue
-            }
             guard let aligned = alignTiming(
-                from: source,
-                projectedSpans: projectedSpans,
+                match: match,
                 onto: target,
                 offsets: context.offsets,
+                globalBaselineShiftMs: context.globalBaselineShiftMs,
                 previousMergedStartMs: previousMergedStartMs
             ) else {
                 statuses[tPos] = .unmatched
@@ -156,10 +252,10 @@ public enum WordTimingMergeService {
             mergedLines[target.lineIndex].startMs = aligned.startMs
             mergedLines[target.lineIndex].endMs = aligned.endMs
             mergedLines[target.lineIndex].wordSpans = aligned.wordSpans
-            previousMergedStartMs = aligned.startMs
+            previousMergedStartMs = max(previousMergedStartMs ?? aligned.startMs, aligned.startMs)
             modifiedPositions.append(tPos)
             statuses[tPos] = .matched(
-                sourceLineText: source.line.text,
+                sourceLineText: match.sourceLineText,
                 spanCount: aligned.wordSpans.count
             )
         }
@@ -193,26 +289,54 @@ public enum WordTimingMergeService {
         return merged
     }
 
-    private static func buildPreview(
-        existingDocument: LyricDocument,
-        existingUserDelayMs: Int64,
-        targets: [TargetLineEntry],
-        statuses: [WordTimingMergeLineStatus]
-    ) -> WordTimingMergePreview {
+    private static func hasIncomingExtraAnnotationsOrBackgrounds(
+        incomingDocument: LyricDocument,
+        sources: [SourceLineEntry],
+        consumedSources: Set<Int>
+    ) -> Bool {
+        let hasImportedAnnotations = incomingDocument.lines.contains { line in
+            line.translations.values.contains { $0.source == .imported }
+                || line.pronunciation?.source.kind == .imported
+        }
+        if hasImportedAnnotations { return true }
+
+        let consumedLineIndices = Set(consumedSources.map { sources[$0].lineIndex })
+        return incomingDocument.lines.enumerated().contains { idx, line in
+            line.isBackground == true
+                && !line.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && !consumedLineIndices.contains(idx)
+        }
+    }
+
+    private static func buildPreview(_ input: PreviewBuildInput) -> WordTimingMergePreview {
+        let skippedById = LyricMetadataLineClassifier.classifyLines(in: input.existingDocument)
         var matchedCount = 0
         var textDiffCount = 0
         var ambiguousCount = 0
         var unmatchedCount = 0
+        var mergedWordTimedCount = 0
+        var mergedMissingVocalCount = 0
         var lineResults: [WordTimingMergeLineResult] = []
-        lineResults.reserveCapacity(targets.count)
-        for tPos in targets.indices {
-            let target = targets[tPos]
-            let status = statuses[tPos]
+        lineResults.reserveCapacity(input.targets.count)
+
+        for tPos in input.targets.indices {
+            let target = input.targets[tPos]
+            let status = input.statuses[tPos]
             switch status {
             case .matched: matchedCount += 1
             case .textDiff: textDiffCount += 1
             case .ambiguous: ambiguousCount += 1
             case .unmatched: unmatchedCount += 1
+            }
+            let hasWordSpans = input.mergedLines[target.lineIndex].wordSpans?.isEmpty == false
+            if hasWordSpans {
+                mergedWordTimedCount += 1
+            } else {
+                let reason = skippedById[target.line.id]
+                let isNonVocal = reason == .creditMetadata || reason == .sectionOrNonVocalMarker
+                if !isNonVocal {
+                    mergedMissingVocalCount += 1
+                }
             }
             lineResults.append(
                 WordTimingMergeLineResult(
@@ -225,18 +349,21 @@ public enum WordTimingMergeService {
             )
         }
         return WordTimingMergePreview(
-            existingDocumentId: existingDocument.id,
-            existingRevision: existingDocument.revision,
-            existingUserDelayMs: existingUserDelayMs,
+            existingDocumentId: input.existingDocument.id,
+            existingRevision: input.existingDocument.revision,
+            existingUserDelayMs: input.existingUserDelayMs,
             totalTargetLines: lineResults.count,
             matchedExactCount: matchedCount,
             textDiffCount: textDiffCount,
             ambiguousCount: ambiguousCount,
             unmatchedCount: unmatchedCount,
-            existingTranslationCount: existingDocument.lines.filter { !$0.translations.isEmpty }.count,
-            existingPronunciationCount: existingDocument.lines.filter { $0.pronunciation != nil }.count,
-            existingStudyNoteCount: existingDocument.lines.filter { $0.studyNote != nil }.count,
-            lineResults: lineResults
+            existingTranslationCount: input.existingDocument.lines.filter { !$0.translations.isEmpty }.count,
+            existingPronunciationCount: input.existingDocument.lines.filter { $0.pronunciation != nil }.count,
+            existingStudyNoteCount: input.existingDocument.lines.filter { $0.studyNote != nil }.count,
+            lineResults: lineResults,
+            mergedWordTimedLineCount: mergedWordTimedCount,
+            mergedMissingWordTimingLineCount: mergedMissingVocalCount,
+            incomingHasExtraAnnotationsOrBackgrounds: input.incomingHasExtraAnnotationsOrBackgrounds
         )
     }
 }

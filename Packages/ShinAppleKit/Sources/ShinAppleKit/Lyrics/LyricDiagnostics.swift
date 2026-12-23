@@ -177,6 +177,9 @@ public struct LyricParseOptions: Equatable, Sendable {
 public struct LyricParseResult: Equatable, Sendable {
     public var document: LyricDocument
     public var diagnostics: [LyricDiagnostic]
+    /// 仅 YRC 解析器填充：当某行因词起点早于行头 `[lineStartMs, dur]` 而前扩 `line.startMs` 时，
+    /// 保留 `line.id -> 原始行头 startMs` 映射，供 `YRCParser.attachAlignedAnnotations` 对齐配套译注。
+    public let yrcHeaderStartMsByLineId: [UUID: Int64]
 
     /// 诊断中存在 error（不可保存）。
     public var hasErrors: Bool {
@@ -188,8 +191,13 @@ public struct LyricParseResult: Equatable, Sendable {
         !hasErrors
     }
 
-    init(document: LyricDocument, diagnostics: [LyricDiagnostic]) {
+    init(
+        document: LyricDocument,
+        diagnostics: [LyricDiagnostic],
+        yrcHeaderStartMsByLineId: [UUID: Int64] = [:]
+    ) {
         self.document = document
         self.diagnostics = diagnostics
+        self.yrcHeaderStartMsByLineId = yrcHeaderStartMsByLineId
     }
 }

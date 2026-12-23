@@ -1,7 +1,8 @@
 import Foundation
 import ShinAppleKit
 
-// 无损逐字时间轴合并的第二步（UTF-16 安全投影）与第三步（时间基线换算与相对平移）。
+// 无损逐字时间轴合并的第二步（UTF-16 安全投影）与第三步（时间基线换算、全局中位数偏移、
+// 相对平移及未匹配邻行保序守卫）。
 
 extension WordTimingMergeService {
 
@@ -10,6 +11,9 @@ extension WordTimingMergeService {
         let endMs: Int64?
         let wordSpans: [LyricWordSpan]
     }
+
+    /// 文档级中位数基线偏移所需的最小有效样本行数。
+    private static let minGlobalBaselineSamples = 3
 
     // MARK: - 第二步：UTF-16 安全投影
 
@@ -21,7 +25,6 @@ extension WordTimingMergeService {
             return validateProjectedSpans(source.wordSpans, against: target.utf16Units)
         }
         guard !target.trimmedUTF16.isEmpty, target.trimmedUTF16 == source.trimmedUTF16 else {
-            // 原文仅差标点、大小写、全半角或空白时，按有效字符逐一投影；否则返回 nil 保护原句。
             return projectWordSpansByMatchKey(from: source, onto: target)
                 .flatMap { validateProjectedSpans($0, against: target.utf16Units) }
         }
@@ -47,7 +50,7 @@ extension WordTimingMergeService {
         return validateProjectedSpans(projected, against: target.utf16Units)
     }
 
-    private static func validateProjectedSpans(
+    static func validateProjectedSpans(
         _ spans: [LyricWordSpan],
         against utf16Units: [UInt16]
     ) -> [LyricWordSpan]? {
@@ -75,24 +78,96 @@ extension WordTimingMergeService {
         (0xDC00...0xDFFF).contains(unit)
     }
 
-    // MARK: - 第三步：时间基线对齐
+    // MARK: - 第三步：文档级全局基线偏移与单行时间对齐
+
+    /// 当已匹配打轴样本 ≥ 3 且时间差中位数绝对值大于 2.5s 时，返回全局大剪辑偏移（`existing - converted`）。
+    static func computeGlobalBaselineShiftMs(
+        matches: [PreparedMatch],
+        targets: [TargetLineEntry],
+        offsets: TimingOffsets
+    ) -> Int64? {
+        var diffs: [Int64] = []
+        diffs.reserveCapacity(matches.count)
+        for match in matches {
+            guard let existingStartMs = targets[match.targetPos].line.startMs,
+                  let convertedStartMs = convertToExistingRawMs(match.sourceStartMs, offsets: offsets)
+            else {
+                continue
+            }
+            let (diff, overflow) = existingStartMs.subtractingReportingOverflow(convertedStartMs)
+            if !overflow {
+                diffs.append(diff)
+            }
+        }
+        guard diffs.count >= minGlobalBaselineSamples else { return nil }
+        diffs.sort()
+        let mid = diffs.count / 2
+        let median: Int64
+        if diffs.count.isMultiple(of: 2) {
+            let lower = diffs[mid - 1]
+            let upper = diffs[mid]
+            median = lower + (upper - lower) / 2
+        } else {
+            median = diffs[mid]
+        }
+        return clampedAbsoluteDifference(median, 0) > sameBaselineThresholdMs ? median : nil
+    }
 
     static func alignTiming(
-        from source: SourceLineEntry,
-        projectedSpans: [LyricWordSpan],
+        match: PreparedMatch,
         onto target: TargetLineEntry,
         offsets: TimingOffsets,
+        globalBaselineShiftMs: Int64?,
         previousMergedStartMs: Int64?
     ) -> AlignedLineTiming? {
-        guard let convertedStartMs = convertToExistingRawMs(
-            source.startMs,
-            offsets: offsets
+        guard let converted = convertPreparedTiming(match: match, offsets: offsets) else {
+            return nil
+        }
+        let monotonicFloorMs: Int64? = match.allowsOverlapWithPrevious ? nil : previousMergedStartMs
+        guard var shiftDelta = resolveShiftDelta(
+            convertedStartMs: converted.startMs,
+            existingStartMs: target.line.startMs,
+            globalBaselineShiftMs: globalBaselineShiftMs,
+            previousMergedStartMs: monotonicFloorMs
         ) else {
             return nil
         }
+        let (candidateStart, startOverflow) = converted.startMs.addingReportingOverflow(shiftDelta)
+        guard !startOverflow else { return nil }
+        if let prev = monotonicFloorMs, candidateStart < prev {
+            let shortfall = clampedAbsoluteDifference(prev, candidateStart)
+            guard shortfall <= sameBaselineThresholdMs else { return nil }
+            let (adjustedDelta, adjustOverflow) = shiftDelta.addingReportingOverflow(shortfall)
+            guard !adjustOverflow else { return nil }
+            shiftDelta = adjustedDelta
+        }
+        return applyShiftDelta(
+            shiftDelta,
+            startMs: converted.startMs,
+            endMs: converted.endMs,
+            spans: converted.spans,
+            previousMergedStartMs: monotonicFloorMs
+        )
+    }
+
+    // MARK: - 内部时间换算与平移辅助
+
+    struct ConvertedTiming {
+        let startMs: Int64
+        let endMs: Int64?
+        let spans: [LyricWordSpan]
+    }
+
+    static func convertPreparedTiming(
+        match: PreparedMatch,
+        offsets: TimingOffsets
+    ) -> ConvertedTiming? {
+        guard let convertedStartMs = convertToExistingRawMs(match.sourceStartMs, offsets: offsets) else {
+            return nil
+        }
         let convertedEndMs: Int64?
-        if let rawEndMs = source.line.endMs {
-            guard let converted = convertToExistingRawMs(rawEndMs, offsets: offsets) else {
+        if let rawEndMs = match.sourceEndMs {
+            guard let converted = convertToExistingRawMsAllowingNegative(rawEndMs, offsets: offsets) else {
                 return nil
             }
             convertedEndMs = converted
@@ -101,10 +176,10 @@ extension WordTimingMergeService {
         }
 
         var convertedSpans: [LyricWordSpan] = []
-        convertedSpans.reserveCapacity(projectedSpans.count)
-        for span in projectedSpans {
-            guard let spanStart = convertToExistingRawMs(span.startMs, offsets: offsets),
-                  let spanEnd = convertToExistingRawMs(span.endMs, offsets: offsets),
+        convertedSpans.reserveCapacity(match.projectedSpans.count)
+        for span in match.projectedSpans {
+            guard let spanStart = convertToExistingRawMsAllowingNegative(span.startMs, offsets: offsets),
+                  let spanEnd = convertToExistingRawMsAllowingNegative(span.endMs, offsets: offsets),
                   spanEnd >= spanStart
             else {
                 return nil
@@ -118,43 +193,65 @@ extension WordTimingMergeService {
                 )
             )
         }
-
-        guard let shiftDelta = resolveShiftDelta(
-            convertedStartMs: convertedStartMs,
-            existingStartMs: target.line.startMs,
-            previousMergedStartMs: previousMergedStartMs
-        ) else {
-            return nil
-        }
-
-        return applyShiftDelta(
-            shiftDelta,
-            startMs: convertedStartMs,
-            endMs: convertedEndMs,
-            spans: convertedSpans,
-            previousMergedStartMs: previousMergedStartMs
-        )
+        return ConvertedTiming(startMs: convertedStartMs, endMs: convertedEndMs, spans: convertedSpans)
     }
 
     private static func resolveShiftDelta(
         convertedStartMs: Int64,
         existingStartMs: Int64?,
+        globalBaselineShiftMs: Int64?,
         previousMergedStartMs: Int64?
     ) -> Int64? {
+        if let medianDiff = globalBaselineShiftMs {
+            return resolveGlobalShiftDelta(
+                convertedStartMs: convertedStartMs,
+                existingStartMs: existingStartMs,
+                medianDiff: medianDiff,
+                previousMergedStartMs: previousMergedStartMs
+            )
+        }
         guard let existingStartMs else {
             return 0
         }
         let distance = clampedAbsoluteDifference(convertedStartMs, existingStartMs)
         let needsBaselineSnap = distance > sameBaselineThresholdMs
+        if needsBaselineSnap {
+            if let prev = previousMergedStartMs, existingStartMs < prev, convertedStartMs >= prev {
+                return 0
+            }
+            let (delta, overflow) = existingStartMs.subtractingReportingOverflow(convertedStartMs)
+            return overflow ? nil : delta
+        }
         let breaksOrder = previousMergedStartMs.map { convertedStartMs < $0 && existingStartMs >= $0 } ?? false
-        guard needsBaselineSnap || breaksOrder else {
+        guard breaksOrder else {
             return 0
         }
         let (delta, overflow) = existingStartMs.subtractingReportingOverflow(convertedStartMs)
         return overflow ? nil : delta
     }
 
-    private static func applyShiftDelta(
+    private static func resolveGlobalShiftDelta(
+        convertedStartMs: Int64,
+        existingStartMs: Int64?,
+        medianDiff: Int64,
+        previousMergedStartMs: Int64?
+    ) -> Int64? {
+        guard let existingStartMs else {
+            return medianDiff
+        }
+        let (diff, overflow) = existingStartMs.subtractingReportingOverflow(convertedStartMs)
+        guard !overflow else { return nil }
+        let (medianStart, mOverflow) = convertedStartMs.addingReportingOverflow(medianDiff)
+        if clampedAbsoluteDifference(diff, medianDiff) <= sameBaselineThresholdMs {
+            return (!mOverflow && medianStart >= 0) ? medianDiff : diff
+        }
+        if let prev = previousMergedStartMs, existingStartMs < prev, !mOverflow, medianStart >= prev {
+            return medianDiff
+        }
+        return diff
+    }
+
+    static func applyShiftDelta(
         _ delta: Int64,
         startMs: Int64,
         endMs: Int64?,
@@ -167,7 +264,7 @@ extension WordTimingMergeService {
             return nil
         }
 
-        let finalEndMs: Int64?
+        var finalEndMs: Int64?
         if let endMs {
             let (shiftedEnd, endOverflow) = endMs.addingReportingOverflow(delta)
             guard !endOverflow, shiftedEnd >= finalStartMs else { return nil }
@@ -178,20 +275,16 @@ extension WordTimingMergeService {
 
         var finalSpans: [LyricWordSpan] = []
         finalSpans.reserveCapacity(spans.count)
-        var previousSpanStartMs: Int64?
+        var maxSpanEndMs: Int64?
         for span in spans {
-            let (shiftedStart, sOverflow) = span.startMs.addingReportingOverflow(delta)
-            let (shiftedEnd, eOverflow) = span.endMs.addingReportingOverflow(delta)
-            guard !sOverflow, !eOverflow,
-                  shiftedStart >= 0,
-                  shiftedEnd >= shiftedStart
-            else {
+            let (rawStart, sOverflow) = span.startMs.addingReportingOverflow(delta)
+            let (rawEnd, eOverflow) = span.endMs.addingReportingOverflow(delta)
+            guard !sOverflow, !eOverflow, rawEnd >= rawStart else {
                 return nil
             }
-            if let prevSpan = previousSpanStartMs, shiftedStart < prevSpan {
-                return nil
-            }
-            previousSpanStartMs = shiftedStart
+            let shiftedStart = max(0, rawStart)
+            let shiftedEnd = max(shiftedStart, rawEnd)
+            maxSpanEndMs = maxSpanEndMs.map { max($0, shiftedEnd) } ?? shiftedEnd
             finalSpans.append(
                 LyricWordSpan(
                     utf16Location: span.utf16Location,
@@ -201,6 +294,9 @@ extension WordTimingMergeService {
                 )
             )
         }
+        if let currentEndMs = finalEndMs, let maxSpanEndMs, maxSpanEndMs > currentEndMs {
+            finalEndMs = maxSpanEndMs
+        }
         return AlignedLineTiming(startMs: finalStartMs, endMs: finalEndMs, wordSpans: finalSpans)
     }
 
@@ -208,10 +304,22 @@ extension WordTimingMergeService {
         _ incomingMs: Int64,
         offsets: TimingOffsets
     ) -> Int64? {
+        guard let converted = convertToExistingRawMsAllowingNegative(incomingMs, offsets: offsets),
+              converted >= 0
+        else {
+            return nil
+        }
+        return converted
+    }
+
+    private static func convertToExistingRawMsAllowingNegative(
+        _ incomingMs: Int64,
+        offsets: TimingOffsets
+    ) -> Int64? {
         let (effective, overflow1) = incomingMs.subtractingReportingOverflow(offsets.incomingOffsetMs)
         guard !overflow1 else { return nil }
         let (converted, overflow2) = effective.addingReportingOverflow(offsets.existingOffsetMs)
-        guard !overflow2, converted >= 0 else { return nil }
+        guard !overflow2 else { return nil }
         return converted
     }
 }

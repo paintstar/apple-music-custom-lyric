@@ -118,8 +118,48 @@ struct MusicLibraryDescriptorTests {
                                                                 expectedIDs: [Fixtures.pidA], at: Fixtures.pidA)
         #expect(source.contains("user playlists whose persistent ID"))
         #expect(source.contains("play targetPlaylist without once"))
-        #expect(source.contains("with timeout of 4 seconds"))
+        #expect(source.contains("with timeout of 10 seconds"))
         #expect(!source.contains("activate"))
+        let columnScript = try MusicLibraryScriptSources.trackColumn(.title, in: .library)
+        #expect(columnScript.contains("with timeout of 4 seconds"))
+    }
+
+    @Test("托管歌单仅在 ID 命中且精确匹配唯一托管名时标记 isManaged，用户改名与同名歌单均保持 false")
+    func playlistMappingDistinguishesManagedFromUserPlaylists() {
+        let token = UUID()
+        let ownership = MusicPlaybackContextOwnership(
+            playlistID: Fixtures.pidA,
+            token: token,
+            trackIDs: [Fixtures.pidA],
+            usesUniqueName: true
+        )
+        let uniqueName = MusicPlaybackContextScripts.expectedName(for: ownership)
+        let ownedNames = MusicPlaybackContextStore.playlistNames(from: [ownership])
+
+        // 1. 本机托管记录 ID 命中且唯一名称精确一致 → isManaged == true 且展示名收起为固定标题。
+        let managed = AppleScriptMusicLibraryReader.makePlaylist(
+            id: Fixtures.pidA, rawName: uniqueName, ownedNames: ownedNames
+        )
+        #expect(managed.isManaged)
+        #expect(managed.name == MusicPlaybackContextScripts.playlistName)
+
+        // 2. 用户改名（改成普通名、固定短名或大小写变化）→ isManaged == false 且保留用户名称。
+        for renamedName in ["原创自建学习歌单", MusicPlaybackContextScripts.playlistName, uniqueName.lowercased()] {
+            let renamed = AppleScriptMusicLibraryReader.makePlaylist(
+                id: Fixtures.pidA, rawName: renamedName, ownedNames: ownedNames
+            )
+            #expect(!renamed.isManaged)
+            #expect(renamed.name == renamedName)
+        }
+
+        // 3. 不同 ID 的同名或同唯一名自建歌单 → isManaged == false 且保留原名。
+        for userName in [MusicPlaybackContextScripts.playlistName, uniqueName, "普通原创歌单"] {
+            let userPlaylist = AppleScriptMusicLibraryReader.makePlaylist(
+                id: Fixtures.pidB, rawName: userName, ownedNames: ownedNames
+            )
+            #expect(!userPlaylist.isManaged)
+            #expect(userPlaylist.name == userName)
+        }
     }
 }
 

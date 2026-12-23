@@ -18,6 +18,16 @@ actor MusicLibraryCache {
         artworkCache = LibraryArtworkCache(now: artworkNow)
     }
 
+    init(
+        ownedPlaylistNames: @escaping @Sendable () -> [String: String],
+        artworkNow: @escaping @Sendable () -> ContinuousClock.Instant = { .now }
+    ) {
+        self.init(
+            reader: AppleScriptMusicLibraryReader(ownedPlaylistNames: ownedPlaylistNames),
+            artworkNow: artworkNow
+        )
+    }
+
     func loadPlaylists() async throws -> [MusicLibraryPlaylist] {
         let reader = reader
         return try await runCancellable { try reader.readPlaylists(cancellation: $0) }
@@ -151,6 +161,23 @@ actor MusicLibraryCache {
         let reader = reader
         return try await runCancellable { cancellation in
             try reader.readTrackPersistentIDs(in: source, cancellation: cancellation)
+        }
+    }
+
+    func loadTracks(
+        byPersistentIDs persistentIDs: [String],
+        in source: MusicLibrarySource
+    ) async throws -> [MusicLibraryTrack] {
+        guard persistentIDs.allSatisfy(SongBinding.isValidPersistentID) else {
+            throw MusicLibraryError.invalidRequest
+        }
+        if case let .playlist(id) = source, !SongBinding.isValidPersistentID(id) {
+            throw MusicLibraryError.invalidRequest
+        }
+        guard !persistentIDs.isEmpty else { return [] }
+        let reader = reader
+        return try await runCancellable { cancellation in
+            try reader.readTracks(byPersistentIDs: persistentIDs, in: source, cancellation: cancellation)
         }
     }
 
@@ -295,6 +322,77 @@ extension MusicScriptPlaybackController: MusicLibraryBrowsing {
         } catch let failure as MusicScriptFailure {
             throw MusicScriptMapping.playbackError(for: failure)
         }
+    }
+
+    public func loadTrackPersistentIDs(in source: MusicLibrarySource) async throws -> [String]? {
+        do {
+            return try await libraryCache.trackPersistentIDs(in: source)
+        } catch let failure as MusicScriptFailure {
+            throw MusicScriptMapping.playbackError(for: failure)
+        }
+    }
+
+    public func loadTracks(
+        byPersistentIDs persistentIDs: [String],
+        in source: MusicLibrarySource
+    ) async throws -> [MusicLibraryTrack] {
+        do {
+            return try await libraryCache.loadTracks(byPersistentIDs: persistentIDs, in: source)
+        } catch let failure as MusicScriptFailure {
+            throw MusicScriptMapping.playbackError(for: failure)
+        }
+    }
+
+    /// 串行清理空闲的托管播放列表，不 dispose 控制器且不中断正在播放的上下文。
+    public func clearManagedPlaybackPlaylists() async throws -> MusicManagedPlaylistCleanupSummary {
+        try Task.checkCancellation()
+        let cancellation = MusicLibraryCancellation()
+        do {
+            return try await withTaskCancellationHandler {
+                let summary: MusicManagedPlaylistCleanupSummary = try await withCheckedThrowingContinuation { continuation in
+                    playbackCommandQueue.async(cancellation: cancellation) { [self] in
+                        do {
+                            let check: () throws -> Void = { [self] in
+                                try cancellation.check()
+                                guard !state.withLock({ $0.disposed }) else { throw CancellationError() }
+                            }
+                            try check()
+                            let result = try playbackContext.clearIdleManagedPlaylists(checkCancellation: check)
+                            try check()
+                            continuation.resume(returning: result)
+                        } catch {
+                            continuation.resume(throwing: error)
+                        }
+                    }
+                }
+                try Task.checkCancellation()
+                return summary
+            } onCancel: { cancellation.cancel() }
+        } catch let failure as MusicScriptFailure {
+            throw MusicScriptMapping.playbackError(for: failure)
+        }
+    }
+
+    /// 在播放命令串行队列内将 playback-contexts.json 迁移至新目录。
+    public func relocatePlaybackContextStorage(to directory: URL) async throws {
+        try Task.checkCancellation()
+        guard directory.isFileURL else { throw MusicLibraryError.invalidRequest }
+        let cancellation = MusicLibraryCancellation()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                playbackCommandQueue.async(cancellation: cancellation) { [self] in
+                    do {
+                        try cancellation.check()
+                        guard !state.withLock({ $0.disposed }) else { throw CancellationError() }
+                        try playbackContext.relocateStorage(to: directory)
+                        continuation.resume()
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
+                }
+            }
+            try Task.checkCancellation()
+        } onCancel: { cancellation.cancel() }
     }
 
     public func playTrack(_ trackRef: String, in source: MusicLibrarySource) async throws {

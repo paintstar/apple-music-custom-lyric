@@ -16,6 +16,9 @@ protocol MusicPlaybackContextExecuting: Sendable {
     func create(token: UUID, checkCancellation: () throws -> Void) throws -> String
     func append(_ ids: [String], to ownership: MusicPlaybackContextOwnership, from source: MusicLibrarySource,
                 checkCancellation: () throws -> Void) throws -> [String]
+    /// 从已有托管歌单按 1-based 闭区间整批复制；返回 nil 表示 donor 不可用且未修改目标，可无缝回退主来源。
+    func appendFromDonor(_ ids: [String], donorRange: ClosedRange<Int>, from donor: MusicPlaybackContextOwnership,
+                         to ownership: MusicPlaybackContextOwnership, checkCancellation: () throws -> Void) throws -> [String]?
     func start(_ ownership: MusicPlaybackContextOwnership, at persistentID: String, shuffleEnabled: Bool?,
                checkCancellation: () throws -> Void) throws
     /// false 只表示 play 尚未发送且完整顺序或所有权已失效。
@@ -36,34 +39,51 @@ protocol MusicPlaybackContextExecuting: Sendable {
 
 /// 只在控制器的播放命令串行队列访问；重启后的清理也必须重新验证所有权及成员。
 final class MusicPlaybackContext {
-    private let executor: any MusicPlaybackContextExecuting
-    private let defaults: UserDefaults
-    private var owned: [MusicPlaybackContextOwnership]
-    private static let storageKey = "ShinApple.musicPlaybackContexts"
+    let executor: any MusicPlaybackContextExecuting
+    let store: MusicPlaybackContextStore
+    var owned: [MusicPlaybackContextOwnership]
+    private let retainedContextCount: Int
+    private let nowNanos: @Sendable () -> UInt64
+    private var recentPlaybackRequestNanos: [UUID: UInt64] = [:]
     /// 连续区间整批复制，限制单次脚本工作量；常见歌单可用两段区间完成旋转。
-    private static let copyBatchSize = 256
-    /// 当前与最近一个已确认上下文可复用；每次成功在短预算内最多处理两个更旧清单。
-    private static let retainedContextCount = 2
+    static let copyBatchSize = 256
+    /// 默认保留当前与最近一个共 2 个上下文供会话内复用与 donor 复制；每次成功在短预算内最多处理两个更旧清单。
+    static let defaultRetainedContextCount = 2
+    /// 进程内刚发起但尚未确认的播放请求在宽限期内免于空闲清理；跨重启或超期后由 Music 真实播放状态判定。
+    static let idleCleanupGraceNanos: UInt64 = 15_000_000_000
     /// 清理只做少量尝试，批次之间检查时间，不把历史积累带入切歌关键路径。
     private static let reclamationBudgetNanos: UInt64 = 500_000_000
     private static let reclamationAttempts = 2
 
-    init(executor: any MusicPlaybackContextExecuting = AppleScriptMusicPlaybackContextExecutor(),
-         defaults: UserDefaults = .standard) {
+    convenience init(
+        executor: any MusicPlaybackContextExecuting = AppleScriptMusicPlaybackContextExecutor(),
+        defaults: UserDefaults = .standard,
+        retainedContextCount: Int = MusicPlaybackContext.defaultRetainedContextCount,
+        nowNanos: @escaping @Sendable () -> UInt64 = { DispatchTime.now().uptimeNanoseconds }
+    ) {
+        self.init(executor: executor, store: MusicPlaybackContextStore(defaults: defaults),
+                  retainedContextCount: retainedContextCount, nowNanos: nowNanos)
+    }
+
+    init(
+        executor: any MusicPlaybackContextExecuting = AppleScriptMusicPlaybackContextExecutor(),
+        store: MusicPlaybackContextStore,
+        retainedContextCount: Int = MusicPlaybackContext.defaultRetainedContextCount,
+        nowNanos: @escaping @Sendable () -> UInt64 = { DispatchTime.now().uptimeNanoseconds }
+    ) {
         self.executor = executor
-        self.defaults = defaults
-        owned = defaults.data(forKey: Self.storageKey)
-            .flatMap { try? JSONDecoder().decode([MusicPlaybackContextOwnership].self, from: $0) } ?? []
+        self.store = store
+        self.retainedContextCount = max(1, retainedContextCount)
+        self.nowNanos = nowNanos
+        self.owned = store.load()
     }
 
     /// 显示层只收起本机所有权记录对应的准确名称；Music 内保留唯一名，用户同名歌单不变。
     static func ownedPlaylistNames(defaults: UserDefaults = .standard) -> [String: String] {
-        let records = defaults.data(forKey: storageKey)
-            .flatMap { try? JSONDecoder().decode([MusicPlaybackContextOwnership].self, from: $0) } ?? []
-        return records.reduce(into: [:]) { names, ownership in
-            names[ownership.playlistID] = MusicPlaybackContextScripts.expectedName(for: ownership)
-        }
+        MusicPlaybackContextStore.ownedPlaylistNames(defaults: defaults)
     }
+
+    func ownedPlaylistNames() -> [String: String] { store.ownedPlaylistNames() }
 
     func shuffle(_ ids: [String], in source: MusicLibrarySource, checkCancellation: () throws -> Void) throws {
         guard !ids.isEmpty, Set(ids).count == ids.count, ids.allSatisfy(SongBinding.isValidPersistentID) else {
@@ -78,18 +98,16 @@ final class MusicPlaybackContext {
             try checkCancellation()
             return
         }
-        for index in owned.indices.reversed() where owned[index].playbackRequested != true
-            && owned[index].trackIDs.count == ids.count && Set(owned[index].trackIDs) == Set(ids) {
-            owned[index].playbackRequested = true
-            save()
+        for index in owned.indices.reversed() where owned[index].trackIDs.count == ids.count
+            && Set(owned[index].trackIDs) == Set(ids) {
+            let previous = beginPlaybackRequest(at: index)
             if try executor.shuffleManaged(owned[index], checkCancellation: checkCancellation) {
                 finishConfirmedPlayback(keeping: .playlist(id: owned[index].playlistID), checkCancellation: checkCancellation)
                 try checkCancellation()
                 return
             }
-            // 校验在发送 play 前失败，释放本次保护；用户修改的歌单仍由精确清理规则保留。
-            owned[index].playbackRequested = false
-            save()
+            // 校验在发送 play 前失败，恢复原保护状态；用户修改的歌单仍由精确清理规则保留。
+            restorePlaybackRequest(at: index, previous: previous)
         }
         try checkCancellation()
         let ownership = try build(ids, in: source, checkCancellation: checkCancellation)
@@ -120,17 +138,15 @@ final class MusicPlaybackContext {
             return
         }
         // 所选曲成为完整列表起点，整单播放才能保留 Music 的真实连续播放范围。
-        for index in owned.indices.reversed() where owned[index].playbackRequested != true && owned[index].trackIDs == playbackIDs {
-            owned[index].playbackRequested = true
-            save()
+        for index in owned.indices.reversed() where owned[index].trackIDs == playbackIDs {
+            let previous = beginPlaybackRequest(at: index)
             if try executor.reuse(owned[index], at: id, shuffleEnabled: shuffleEnabled, checkCancellation: checkCancellation) {
                 finishConfirmedPlayback(keeping: .playlist(id: owned[index].playlistID), checkCancellation: checkCancellation)
                 try checkCancellation()
                 return
             }
-            // 只有 play 前明确校验失效才允许新建，已发请求失败仍由 pending 记录保护。
-            owned[index].playbackRequested = false
-            save()
+            // 只有 play 前明确校验失效才恢复原保护状态并允许新建，已发请求失败仍由 pending 记录保护。
+            restorePlaybackRequest(at: index, previous: previous)
         }
         try checkCancellation()
         let ownership = try build(playbackIDs, in: source, checkCancellation: checkCancellation)
@@ -151,6 +167,7 @@ final class MusicPlaybackContext {
         }
         try checkCancellation()
         for index in owned.indices { owned[index].playbackRequested = false }
+        recentPlaybackRequestNanos.removeAll()
         save()
         var firstError: (any Error)?
         for ownership in owned {
@@ -170,33 +187,34 @@ final class MusicPlaybackContext {
         if let firstError { throw firstError }
     }
 
-    private func build(_ ids: [String], in source: MusicLibrarySource,
-                       checkCancellation: () throws -> Void) throws -> MusicPlaybackContextOwnership {
-        let token = UUID()
-        let playlistID = try executor.create(token: token, checkCancellation: checkCancellation)
-        guard SongBinding.isValidPersistentID(playlistID) else { throw MusicPlaybackContextError(stage: .create) }
-        var ownership = MusicPlaybackContextOwnership(playlistID: playlistID, token: token, trackIDs: [], usesUniqueName: true)
-        owned.append(ownership)
+    private func beginPlaybackRequest(at index: Int) -> (Bool?, UInt64?) {
+        let token = owned[index].token
+        let previous = (owned[index].playbackRequested, recentPlaybackRequestNanos[token])
+        owned[index].playbackRequested = true
+        recentPlaybackRequestNanos[token] = nowNanos()
         save()
-        while ownership.trackIDs.count < ids.count {
-            try checkCancellation()
-            let offset = ownership.trackIDs.count
-            let batch = Array(ids[offset..<min(offset + Self.copyBatchSize, ids.count)])
-            let confirmedIDs = try executor.append(batch, to: ownership, from: source, checkCancellation: checkCancellation)
-            guard confirmedIDs.count > offset, confirmedIDs.count <= offset + batch.count,
-                  confirmedIDs == Array(ids.prefix(confirmedIDs.count)) else { throw MusicLibraryError.contentsChanged }
-            ownership.trackIDs = confirmedIDs
-            owned[owned.count - 1] = ownership
-            save()
-        }
-        return ownership
+        return previous
+    }
+
+    private func restorePlaybackRequest(at index: Int, previous: (Bool?, UInt64?)) {
+        owned[index].playbackRequested = previous.0
+        recentPlaybackRequestNanos[owned[index].token] = previous.1
+        save()
     }
 
     private func markPlaybackRequested(_ ownership: MusicPlaybackContextOwnership) {
-        guard let index = owned.firstIndex(where: { $0.playlistID == ownership.playlistID }) else { return }
-        owned[index].playbackRequested = true
-        save()
+        guard let index = owned.firstIndex(where: { $0.playlistID == ownership.playlistID && $0.token == ownership.token }) else { return }
+        _ = beginPlaybackRequest(at: index)
     }
+
+    func isWithinRecentPlaybackGraceWindow(_ ownership: MusicPlaybackContextOwnership) -> Bool {
+        guard ownership.playbackRequested == true,
+              let requestedAt = recentPlaybackRequestNanos[ownership.token] else { return false }
+        let now = nowNanos()
+        return now < requestedAt || now - requestedAt < Self.idleCleanupGraceNanos
+    }
+
+    func clearRecentPlaybackRequest(for token: UUID) { recentPlaybackRequestNanos.removeValue(forKey: token) }
 
     private func finishConfirmedPlayback(keeping source: MusicLibrarySource, checkCancellation: () throws -> Void) {
         // 新上下文已真实确认，旧的未确认请求才能释放清理保护。
@@ -204,11 +222,12 @@ final class MusicPlaybackContext {
             owned.append(owned.remove(at: index))
         }
         for index in owned.indices { owned[index].playbackRequested = false }
+        recentPlaybackRequestNanos.removeAll()
         save()
         let deadline = DispatchTime.now().uptimeNanoseconds + Self.reclamationBudgetNanos
         var attempted = Set<UUID>()
         for _ in 0..<Self.reclamationAttempts {
-            guard owned.count > Self.retainedContextCount, DispatchTime.now().uptimeNanoseconds < deadline,
+            guard owned.count > retainedContextCount, DispatchTime.now().uptimeNanoseconds < deadline,
                   let index = owned.firstIndex(where: {
                       source != .playlist(id: $0.playlistID) && !attempted.contains($0.token)
                   }) else { break }
@@ -230,39 +249,32 @@ final class MusicPlaybackContext {
         }
     }
 
-    private func save() {
-        if let data = try? JSONEncoder().encode(owned) { defaults.set(data, forKey: Self.storageKey) }
-    }
+    func save() { store.save(owned) }
 }
 
 struct AppleScriptMusicPlaybackContextExecutor: MusicPlaybackContextExecuting {
     typealias ScriptExecution = @Sendable (String, () throws -> Void) throws -> NSAppleEventDescriptor
     private let scriptExecution: ScriptExecution
     /// Music 异步切换的有界确认策略；每次等待都释放 OSA 锁，未确认的已发请求不会被清理。
-    private static let confirmationTimeoutNanos: UInt64 = 5_000_000_000
-    private static let confirmationPollInterval: TimeInterval = 0.08
+    private static let confirmationTimeoutNanos: UInt64 = 10_000_000_000
+    private static let confirmationPollInterval: TimeInterval = 0.18
     /// 退出总预算为 10 秒；停止确认只短等，给后续严格删除与取消留下时间。
     private static let cleanupStopTimeoutNanos: UInt64 = 2_000_000_000
 
-    init(scriptExecution: @escaping ScriptExecution = { source, cancellation in
-        try MusicLibraryScriptExecution.execute(source, checkCancellation: cancellation)
-    }) {
+    init(scriptExecution: @escaping ScriptExecution = { try MusicLibraryScriptExecution.execute($0, checkCancellation: $1) }) {
         self.scriptExecution = scriptExecution
     }
 
     func create(token: UUID, checkCancellation: () throws -> Void) throws -> String {
-        let result = try execute(MusicPlaybackContextScripts.create(token: token), stage: .create,
-                                 checkCancellation: checkCancellation)
-        guard let id = result.stringValue, SongBinding.isValidPersistentID(id) else {
-            throw MusicPlaybackContextError(stage: .create)
-        }
+        let result = try execute(MusicPlaybackContextScripts.create(token: token), stage: .create, checkCancellation: checkCancellation)
+        guard let id = result.stringValue, SongBinding.isValidPersistentID(id) else { throw MusicPlaybackContextError(stage: .create) }
         return id
     }
 
     func append(_ ids: [String], to ownership: MusicPlaybackContextOwnership, from source: MusicLibrarySource,
                 checkCancellation: () throws -> Void) throws -> [String] {
-        let result = try execute(MusicPlaybackContextScripts.append(ids, to: ownership, from: source), stage: .append,
-                                 checkCancellation: checkCancellation)
+        let result = try execute(MusicPlaybackContextScripts.append(ids, to: ownership, from: source),
+                                 stage: .append, checkCancellation: checkCancellation)
         return try MusicLibraryDescriptorParser.list(result).map { descriptor in
             guard let id = descriptor.stringValue, SongBinding.isValidPersistentID(id) else {
                 throw MusicPlaybackContextError(stage: .readback)
@@ -273,18 +285,16 @@ struct AppleScriptMusicPlaybackContextExecutor: MusicPlaybackContextExecuting {
 
     func start(_ ownership: MusicPlaybackContextOwnership, at persistentID: String, shuffleEnabled: Bool?,
                checkCancellation: () throws -> Void) throws {
-        let result = try execute(
-            MusicPlaybackContextScripts.start(ownership, at: persistentID, shuffleEnabled: shuffleEnabled),
-            stage: .start, checkCancellation: checkCancellation)
+        let script = try MusicPlaybackContextScripts.start(ownership, at: persistentID, shuffleEnabled: shuffleEnabled)
+        let result = try execute(script, stage: .start, checkCancellation: checkCancellation)
         try finishStart(result, ownership: ownership, persistentID: persistentID,
                         shuffleEnabled: shuffleEnabled, checkCancellation: checkCancellation)
     }
 
     func reuse(_ ownership: MusicPlaybackContextOwnership, at persistentID: String, shuffleEnabled: Bool?,
                checkCancellation: () throws -> Void) throws -> Bool {
-        let result = try execute(
-            MusicPlaybackContextScripts.start(ownership, at: persistentID, shuffleEnabled: shuffleEnabled, reuse: true),
-            stage: .start, checkCancellation: checkCancellation)
+        let script = try MusicPlaybackContextScripts.start(ownership, at: persistentID, shuffleEnabled: shuffleEnabled, reuse: true)
+        let result = try execute(script, stage: .start, checkCancellation: checkCancellation)
         if result.stringValue == "different" { return false }
         try finishStart(result, ownership: ownership, persistentID: persistentID,
                         shuffleEnabled: shuffleEnabled, checkCancellation: checkCancellation)
@@ -296,12 +306,7 @@ struct AppleScriptMusicPlaybackContextExecutor: MusicPlaybackContextExecuting {
         guard result.numberOfItems == 2, result.atIndex(1)?.stringValue == "ok" else {
             throw MusicPlaybackContextError(stage: .start)
         }
-        let previousShuffle: Bool?
-        switch result.atIndex(2)?.stringValue {
-        case "true": previousShuffle = true
-        case "false": previousShuffle = false
-        default: previousShuffle = nil
-        }
+        let previousShuffle = Self.parseShuffle(result.atIndex(2))
         let desiredShuffle = shuffleEnabled ?? previousShuffle
         try preservingShuffle(previousShuffle) {
             try confirm(ownership, selectedID: persistentID, shuffleEnabled: nil,
@@ -329,12 +334,7 @@ struct AppleScriptMusicPlaybackContextExecutor: MusicPlaybackContextExecuting {
               let playlistID = result.atIndex(3)?.stringValue, SongBinding.isValidPersistentID(playlistID) else {
             throw MusicPlaybackContextError(stage: .start)
         }
-        let previousShuffle: Bool?
-        switch result.atIndex(2)?.stringValue {
-        case "true": previousShuffle = true
-        case "false": previousShuffle = false
-        default: previousShuffle = nil
-        }
+        let previousShuffle = Self.parseShuffle(result.atIndex(2))
         let desiredShuffle = shuffleEnabled ?? previousShuffle
         try preservingShuffle(previousShuffle) {
             let initial = try MusicPlaybackContextScripts.confirm(playlistID: playlistID, expectedIDs: ids,
@@ -448,9 +448,11 @@ struct AppleScriptMusicPlaybackContextExecutor: MusicPlaybackContextExecuting {
         throw MusicPlaybackContextError(stage: pendingStage, appleEventCode: -1712)
     }
 
-    func remove(_ ownership: MusicPlaybackContextOwnership) throws -> Bool {
-        try remove(ownership, allowStoppedCurrent: false) {}
+    private static func parseShuffle(_ descriptor: NSAppleEventDescriptor?) -> Bool? {
+        descriptor?.stringValue == "true" ? true : descriptor?.stringValue == "false" ? false : nil
     }
+
+    func remove(_ ownership: MusicPlaybackContextOwnership) throws -> Bool { try remove(ownership, allowStoppedCurrent: false) {} }
 
     func stopForCleanup(checkCancellation: () throws -> Void) throws -> Bool {
         let deadline = DispatchTime.now().uptimeNanoseconds + Self.cleanupStopTimeoutNanos
@@ -478,8 +480,8 @@ struct AppleScriptMusicPlaybackContextExecutor: MusicPlaybackContextExecuting {
         }
     }
 
-    private func execute(_ source: String, stage: MusicPlaybackContextError.Stage,
-                         checkCancellation: () throws -> Void = {}) throws -> NSAppleEventDescriptor {
+    func execute(_ source: String, stage: MusicPlaybackContextError.Stage,
+                 checkCancellation: () throws -> Void = {}) throws -> NSAppleEventDescriptor {
         try checkCancellation()
         let result = try scriptExecution(source, checkCancellation)
         if result.numberOfItems == 3, result.atIndex(1)?.stringValue == "context-error" {

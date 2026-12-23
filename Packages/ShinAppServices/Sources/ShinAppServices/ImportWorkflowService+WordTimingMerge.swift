@@ -7,6 +7,7 @@ import ShinAppleData
 struct WordTimingMergeBaseline: Sendable {
     let binding: SongBinding
     let document: LyricDocument
+    let existingVocabularyCount: Int
 }
 
 extension ImportWorkflowService {
@@ -34,7 +35,7 @@ extension ImportWorkflowService {
     func resetWordTimingMergeState() {
         commitMode = .replaceBinding
         wordTimingMergeBaseline = nil
-        wordTimingMergePreview = nil
+        wordTimingMergeOutcome = nil
     }
 
     /// 当新导入文档含逐字时间轴且目标曲目已有绑定文档时，读取基线并自动计算无损合并预览。
@@ -48,12 +49,14 @@ extension ImportWorkflowService {
         else {
             return
         }
+        let vocabularyCount = (try? await store.vocabularyOccurrences(forDocumentId: existingDocument.id).count) ?? 0
         guard generation == ingestGeneration, phase == .open else {
             return
         }
         wordTimingMergeBaseline = WordTimingMergeBaseline(
             binding: binding,
-            document: existingDocument
+            document: existingDocument,
+            existingVocabularyCount: vocabularyCount
         )
         recomputeWordTimingMerge(for: file, resetCommitModeToDefault: true)
     }
@@ -64,25 +67,26 @@ extension ImportWorkflowService {
         resetCommitModeToDefault: Bool
     ) {
         guard let baseline = wordTimingMergeBaseline else {
-            wordTimingMergePreview = nil
+            wordTimingMergeOutcome = nil
             commitMode = .replaceBinding
             return
         }
         let incoming = projectedBaseDocument(for: file)
         guard incoming.lines.contains(where: { $0.wordSpans?.isEmpty == false }) else {
-            wordTimingMergePreview = nil
+            wordTimingMergeOutcome = nil
             commitMode = .replaceBinding
             return
         }
-        let outcome = WordTimingMergeService.merge(
+        let rawOutcome = WordTimingMergeService.merge(
             existingDocument: baseline.document,
             existingUserDelayMs: baseline.binding.userDelayMs,
             incomingDocument: incoming
         )
-        wordTimingMergePreview = outcome.preview
+        let enrichedPreview = rawOutcome.preview.withExistingVocabularyCount(baseline.existingVocabularyCount)
+        wordTimingMergeOutcome = (mergedDocument: rawOutcome.mergedDocument, preview: enrichedPreview)
         if resetCommitModeToDefault {
-            commitMode = outcome.preview.canApply ? .mergeWordTimings : .replaceBinding
-        } else if !outcome.preview.canApply {
+            commitMode = enrichedPreview.canApply ? .mergeWordTimings : .replaceBinding
+        } else if !enrichedPreview.canApply {
             commitMode = .replaceBinding
         }
     }

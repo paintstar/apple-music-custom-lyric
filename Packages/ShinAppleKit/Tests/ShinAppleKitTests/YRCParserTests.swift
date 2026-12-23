@@ -374,3 +374,118 @@ struct YRCParserTests {
         #expect(noop.matchedPronunciationCount == 0)
     }
 }
+
+extension YRCParserTests {
+
+    @Test("YRC 词起点早于行头 startMs 时同步前扩 lineStartMs，满足 startMs <= minWordStart <= maxWordEnd <= endMs")
+    func wordStartEarlierThanLineHeaderExpandsLineStartMs() throws {
+        let yrc = """
+        [10000,2000](9940,560,0)星(10500,700,0)光(11200,800,0)船
+        [15000,1500](14920,600,0)纸(15520,1200,0)帆
+        [20000,1500](20000,500,0)风(19960,600,0)起
+        """
+
+        let result = try LyricFixture.parse(yrc, filename: "early-word.yrc")
+        #expect(result.isImportable)
+        #expect(LyricSchemaValidator.issues(in: result.document).isEmpty)
+        #expect(result.document.lines.count == 3)
+
+        let line1 = result.document.lines[0]
+        #expect(line1.startMs == 9_940)
+        #expect(line1.endMs == 12_000)
+        #expect(line1.text == "星光船")
+
+        // 首词早于行头且末词晚于行尾：两端均扩展，仅末词超界产出 lineEndAdjustedToWordSpan 警告
+        let line2 = result.document.lines[1]
+        #expect(line2.startMs == 14_920)
+        #expect(line2.endMs == 16_720)
+        #expect(line2.text == "纸帆")
+        #expect(result.diagnostics.map(\.code) == [.lineEndAdjustedToWordSpan])
+
+        // 非首词出现更早的 minWordStart 时同样前扩行起点
+        let line3 = result.document.lines[2]
+        #expect(line3.startMs == 19_960)
+        #expect(line3.endMs == 21_500)
+        #expect(line3.text == "风起")
+
+        for line in result.document.lines {
+            let start = try #require(line.startMs)
+            let end = try #require(line.endMs)
+            let spans = try #require(line.wordSpans)
+            let minWordStart = try #require(spans.map(\.startMs).min())
+            let maxWordEnd = try #require(spans.map(\.endMs).max())
+            #expect(start <= minWordStart)
+            #expect(minWordStart <= maxWordEnd)
+            #expect(maxWordEnd <= end)
+        }
+    }
+
+    @Test("attachAlignedAnnotations 透传 yrcHeaderStartMsByLineId：首词早于行头 60ms 精确/容差挂载且不重复、不改 startMs/wordSpans")
+    func attachAlignedAnnotationsWithExpandedLineStartUsesHeaderTimestamps() throws {
+        let yrc = """
+        [10000,2000](9940,560,0)星(10500,700,0)光(11200,800,0)船
+        [15000,2000](14940,560,0)海(15500,1500,0)风
+        [20000,1500](19995,505,0)灯(20500,1000,0)塔
+        [25000,1500](25000,700,0)纸(25700,800,0)帆
+        """
+
+        let parsed = try LyricFixture.parse(yrc, filename: "early-header-align.yrc")
+        let baseDoc = parsed.document
+        #expect(baseDoc.lines.count == 4)
+        #expect(baseDoc.lines[0].startMs == 9_940)
+        #expect(baseDoc.lines[1].startMs == 14_940)
+        #expect(baseDoc.lines[2].startMs == 19_995)
+        #expect(parsed.yrcHeaderStartMsByLineId[baseDoc.lines[0].id] == 10_000)
+        #expect(parsed.yrcHeaderStartMsByLineId[baseDoc.lines[1].id] == 15_000)
+        #expect(parsed.yrcHeaderStartMsByLineId[baseDoc.lines[2].id] == 20_000)
+        #expect(parsed.yrcHeaderStartMsByLineId[baseDoc.lines[3].id] == nil)
+
+        let ytlrc = """
+        [00:10.000]星光小船译文
+        [00:10.000]多余同时间戳不应重复挂载
+        [00:15.006]海风容差译文
+        [00:20.004]灯塔双锚点去重容差译文
+        """
+        let yromalrc = """
+        [00:10.000]xing guang chuan
+        [00:15.006]hai feng
+        [00:20.004]deng ta
+        """
+
+        let attached = YRCParser.attachAlignedAnnotations(
+            to: baseDoc,
+            translatedLRC: ytlrc,
+            romanizedLRC: yromalrc,
+            headerStartMsByLineId: parsed.yrcHeaderStartMsByLineId
+        )
+
+        #expect(attached.matchedTranslationCount == 3)
+        #expect(attached.matchedPronunciationCount == 3)
+        #expect(attached.document.lines.map(\.id) == baseDoc.lines.map(\.id))
+        #expect(attached.document.lines.map(\.startMs) == [9_940, 14_940, 19_995, 25_000])
+        #expect(attached.document.lines.map(\.wordSpans) == baseDoc.lines.map(\.wordSpans))
+        #expect(LyricSchemaValidator.issues(in: attached.document).isEmpty)
+
+        #expect(attached.document.lines[0].translations["zh-Hans"]?.text == "星光小船译文")
+        #expect(attached.document.lines[0].pronunciation?.text == "xing guang chuan")
+        #expect(attached.document.lines[1].translations["zh-Hans"]?.text == "海风容差译文")
+        #expect(attached.document.lines[1].pronunciation?.text == "hai feng")
+        #expect(attached.document.lines[2].translations["zh-Hans"]?.text == "灯塔双锚点去重容差译文")
+        #expect(attached.document.lines[2].pronunciation?.text == "deng ta")
+        #expect(attached.document.lines[3].translations.isEmpty)
+
+        // 同时出现展开后 startMs 与原始 headerStartMs 两条译文时，同一行只被消费一次、不重复挂载
+        let dualTimestampLRC = """
+        [00:09.940]首词时间译文
+        [00:10.000]行头时间译文
+        """
+        let deduped = YRCParser.attachAlignedAnnotations(
+            to: baseDoc,
+            translatedLRC: dualTimestampLRC,
+            romanizedLRC: nil,
+            headerStartMsByLineId: parsed.yrcHeaderStartMsByLineId
+        )
+        #expect(deduped.matchedTranslationCount == 1)
+        #expect(deduped.document.lines[0].translations["zh-Hans"]?.text == "首词时间译文")
+    }
+}

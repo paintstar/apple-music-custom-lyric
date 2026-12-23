@@ -192,13 +192,15 @@ final class AutoFetchModel: ObservableObject {
         run: AutoFetchRun
     ) async throws -> MembershipScan {
         var scan = MembershipScan()
-        let allPlaylists = (try? await library.loadPlaylists()) ?? []
+        let rawPlaylists = (try? await library.loadPlaylists()) ?? []
         try run.check()
+        let managedPlaylistIDs = Set(rawPlaylists.filter(\.isManaged).map(\.id))
+        let allPlaylists = rawPlaylists.filter { !$0.isManaged }
         var playlistNames: [String: String] = [:]
         for playlist in allPlaylists {
             playlistNames[playlist.id] = playlist.name
         }
-        for playlistID in settings.playlistIDs {
+        for playlistID in settings.playlistIDs where !managedPlaylistIDs.contains(playlistID) {
             var members: [MusicLibraryTrack] = []
             do {
                 var offset = 0

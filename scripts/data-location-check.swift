@@ -3,6 +3,7 @@ import Foundation
 import ShinAppleKit
 import ShinAppleData
 import ShinAppServices
+import ShinMusicScript
 
 // 保存位置切换回归（ADR-0008）：经 makeLyricsDatabase 注入驱动真实 AppModel。
 // 覆盖：切换立即生效且数据完整搬运 / 偏好持久化并影响下次启动 / 服务全家
@@ -42,6 +43,72 @@ private final class CheckController: PlaybackController, @unchecked Sendable {
     func next() async throws {}
     func previous() async throws {}
     func dispose() {}
+}
+
+private final class StubMusicExecutor: MusicScriptExecutor, @unchecked Sendable {
+    func readSnapshot() -> MusicSnapshotOutcome { .musicNotRunning }
+    func play() throws {}
+    func pause() throws {}
+    func nextTrack() throws {}
+    func previousTrack() throws {}
+    func seek(toSeconds seconds: Double) throws {}
+    func playPersistentID(_ persistentID: String) throws {}
+}
+
+private final class CacheCleanupBrowsingController: PlaybackController, MusicLibraryBrowsing, @unchecked Sendable {
+    private let lock = NSLock()
+    private var playlists: [MusicLibraryPlaylist]
+    private var cleanupSummary = MusicManagedPlaylistCleanupSummary(removedCount: 0, skippedPlayingCount: 0)
+    private var playlistsAfterCleanup: [MusicLibraryPlaylist]?
+    private var playlistReads = 0
+
+    init(playlists: [MusicLibraryPlaylist]) {
+        self.playlists = playlists
+    }
+
+    var loadPlaylistsCount: Int { lock.withLock { playlistReads } }
+
+    func configureCleanup(
+        summary: MusicManagedPlaylistCleanupSummary,
+        remainingPlaylists: [MusicLibraryPlaylist]? = nil
+    ) {
+        lock.withLock {
+            cleanupSummary = summary
+            playlistsAfterCleanup = remainingPlaylists
+        }
+    }
+
+    func snapshot() -> PlaybackSnapshot { PlaybackSnapshot() }
+    func subscribe(_ handler: @escaping @Sendable (PlaybackSnapshot) -> Void) -> PlaybackSubscriptionHandle {
+        CheckSubscription {}
+    }
+    func seek(positionMs: Int64) async throws {}
+    func setQueue(_ items: [CatalogIdentity], startAt: CatalogIdentity?) async throws {}
+    func play() async throws {}
+    func pause() async throws {}
+    func next() async throws {}
+    func previous() async throws {}
+    func dispose() {}
+
+    func prepareMusicInBackground() async throws {}
+    func loadPlaylists() async throws -> [MusicLibraryPlaylist] {
+        lock.withLock {
+            playlistReads += 1
+            return playlists
+        }
+    }
+    func loadTracks(in source: MusicLibrarySource, offset: Int, limit: Int) async throws -> MusicLibraryTrackPage {
+        MusicLibraryTrackPage(tracks: [], totalCount: 0, nextOffset: nil)
+    }
+    func playTrack(_ trackRef: String, in source: MusicLibrarySource) async throws {}
+    func clearManagedPlaybackPlaylists() async throws -> MusicManagedPlaylistCleanupSummary {
+        lock.withLock {
+            if let remaining = playlistsAfterCleanup {
+                playlists = remaining
+            }
+            return cleanupSummary
+        }
+    }
 }
 
 @main
@@ -139,6 +206,11 @@ private struct DataLocationCheck {
                      "启动应尊重已保存的自定义目录：\(model2.lyricsDatabaseNote)")
         let reopenedAtB = try await model2.lyricsStore?.document(forTrackKey: bindingA.trackKey)
         precondition(reopenedAtB == documentA, "重启路径打开的库应含原数据")
+        let defaultLibraryCacheDir = try MusicLibraryCacheLocation.defaultRealDirectory()
+        precondition(
+            model2.libraryCacheStorage.directory?.path != defaultLibraryCacheDir.path,
+            "未传 cacheLocation 的测试 AppModel 必须隔离磁盘缓存，不得触碰默认 LibraryCache"
+        )
 
         // 4) 失败原子性：目标目录不可写时旧库照常工作、偏好不被改写。
         let dirC = root.appendingPathComponent("location-c", isDirectory: true)
@@ -203,7 +275,223 @@ private struct DataLocationCheck {
         precondition(emptyModel.lyricsStore === emptyStore && LyricsDatabase.storedOverrideDirectory() == nil,
                      "打开失败应保留源库和保存位置偏好")
 
-        print("PASS 保存位置切换：立即生效/数据完整/偏好持久化/重启尊重/失败原子性/打开失败保留目标/恢复默认/粘贴导入可用")
+        try await runLibraryCacheChecks(root: root, snapshot: snapshot)
+
+        print("PASS 保存位置切换与真实缓存组件：歌词库切换/磁盘缓存/位置校验/迁移回滚/空目录清空保护/空闲清单清理刷新")
+    }
+
+    @MainActor private static func runLibraryCacheChecks(root: URL, snapshot: PlaybackSnapshot) async throws {
+        let suiteName = "com.shinapple.library-cache-check.\(UUID().uuidString)"
+        guard let testDefaults = UserDefaults(suiteName: suiteName) else {
+            preconditionFailure("无法创建测试隔离 UserDefaults")
+        }
+        defer { testDefaults.removePersistentDomain(forName: suiteName) }
+
+        // A) MusicLibraryDiskCache：ISO-8601 JSON 读写往返、非法 schemaVersion 返回 nil、relocate 搬迁并清理旧文件
+        let cacheDirA = root.appendingPathComponent("disk-cache-a", isDirectory: true)
+        let cacheDirB = root.appendingPathComponent("disk-cache-b", isDirectory: true)
+        let track = MusicLibraryTrack(
+            persistentID: "ABCD1234EF567890",
+            title: "磁盘往返曲目",
+            artist: "海风合唱",
+            album: "缓存原创集",
+            durationMs: 195_000,
+            isFavorite: true,
+            dateAdded: Date(timeIntervalSince1970: 1_700_000_000)
+        )
+        let playlist = MusicLibraryPlaylist(id: "PL-CACHE", name: "磁盘缓存歌单")
+        let diskSnapshot = MusicLibraryDiskSnapshot(
+            schemaVersion: MusicLibraryDiskSnapshot.currentSchemaVersion,
+            updatedAt: Date(timeIntervalSince1970: 1_700_000_123),
+            playlists: [playlist],
+            sources: [
+                MusicLibraryDiskSnapshot.sourceKey(for: .library): [track],
+                MusicLibraryDiskSnapshot.sourceKey(for: .playlist(id: "PL-CACHE")): [track]
+            ]
+        )
+        let diskCache = MusicLibraryDiskCache(directory: cacheDirA)
+        try await diskCache.saveSnapshot(diskSnapshot)
+        let fileA = cacheDirA.appendingPathComponent(MusicLibraryCacheLocation.libraryCacheFileName)
+        let rawJSON = try String(contentsOf: fileA, encoding: .utf8)
+        precondition(rawJSON.contains("2023-11-14T22:15:23Z"), "应以 ISO-8601 格式落盘 updatedAt")
+        let loaded = await diskCache.loadSnapshot()
+        precondition(loaded == diskSnapshot, "MusicLibraryDiskCache JSON 读写往返应完全一致")
+
+        let invalidDir = root.appendingPathComponent("disk-cache-invalid", isDirectory: true)
+        try FileManager.default.createDirectory(at: invalidDir, withIntermediateDirectories: true)
+        let invalidSnapshot = MusicLibraryDiskSnapshot(
+            schemaVersion: MusicLibraryDiskSnapshot.currentSchemaVersion + 99,
+            updatedAt: Date(timeIntervalSince1970: 1_700_000_123),
+            playlists: [],
+            sources: [:]
+        )
+        let invalidEncoder = JSONEncoder()
+        invalidEncoder.dateEncodingStrategy = .iso8601
+        let invalidFile = invalidDir.appendingPathComponent(MusicLibraryCacheLocation.libraryCacheFileName)
+        try invalidEncoder.encode(invalidSnapshot).write(to: invalidFile, options: .atomic)
+        let invalidCache = MusicLibraryDiskCache(directory: invalidDir)
+        let invalidLoaded = await invalidCache.loadSnapshot()
+        precondition(invalidLoaded == nil, "非法 schemaVersion 必须返回 nil")
+
+        try await diskCache.relocate(to: cacheDirB)
+        let fileB = cacheDirB.appendingPathComponent(MusicLibraryCacheLocation.libraryCacheFileName)
+        let relocatedDir = await diskCache.currentDirectory
+        let relocatedSnapshot = await diskCache.loadSnapshot()
+        precondition(relocatedDir.path == cacheDirB.standardizedFileURL.path,
+                     "relocate 后 currentDirectory 应指向新目录")
+        precondition(FileManager.default.fileExists(atPath: fileB.path), "relocate 后新目录应存在缓存文件")
+        precondition(!FileManager.default.fileExists(atPath: fileA.path), "relocate 后旧目录缓存文件应被清理")
+        precondition(relocatedSnapshot == diskSnapshot, "relocate 后新目录快照应完整可读")
+
+        // B) MusicLibraryCacheLocation：指向文件而非目录或只读目录时返回错误且不静默回退默认目录
+        let notADirectory = root.appendingPathComponent("cache-file-not-dir", isDirectory: false)
+        try Data("not-a-dir".utf8).write(to: notADirectory)
+        MusicLibraryCacheLocation.storeOverride(notADirectory, defaults: testDefaults)
+        let fileResolved = MusicLibraryCacheLocation.resolveStartupDirectory(isMock: false, defaults: testDefaults)
+        precondition(fileResolved.directory == nil && fileResolved.usesCustomLocation
+                     && fileResolved.errorMessage?.contains("不是文件夹") == true,
+                     "缓存覆盖路径为文件时必须返回错误且绝不静默回退默认目录：\(fileResolved.errorMessage ?? "nil")")
+
+        let readOnlyDir = root.appendingPathComponent("cache-readonly-dir", isDirectory: true)
+        try FileManager.default.createDirectory(at: readOnlyDir, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: readOnlyDir.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: readOnlyDir.path) }
+        MusicLibraryCacheLocation.storeOverride(readOnlyDir, defaults: testDefaults)
+        let roResolved = MusicLibraryCacheLocation.resolveStartupDirectory(isMock: false, defaults: testDefaults)
+        precondition(roResolved.directory == nil && roResolved.usesCustomLocation
+                     && roResolved.errorMessage?.contains("不可写") == true,
+                     "只读缓存目录必须返回错误且绝不静默回退默认目录：\(roResolved.errorMessage ?? "nil")")
+
+        // C) LibraryCacheStorageModel：switchDirectory 迁移与失败回滚
+        let storageDir1 = root.appendingPathComponent("storage-dir-1", isDirectory: true)
+        let storageDir2 = root.appendingPathComponent("storage-dir-2", isDirectory: true)
+        let storageDirRollback = root.appendingPathComponent("storage-dir-rollback", isDirectory: true)
+        try FileManager.default.createDirectory(at: storageDir1, withIntermediateDirectories: true)
+        let storageDiskCache = MusicLibraryDiskCache(directory: storageDir1)
+        try await storageDiskCache.saveSnapshot(diskSnapshot)
+        let contextsFile1 = storageDir1.appendingPathComponent(MusicLibraryCacheLocation.playbackContextsFileName)
+        try Data("[]".utf8).write(to: contextsFile1, options: .atomic)
+        let scriptController = MusicScriptPlaybackController(
+            executor: StubMusicExecutor(),
+            startsSampler: false,
+            playbackContextDirectory: storageDir1
+        )
+        defer { scriptController.dispose() }
+        let storageModel = LibraryCacheStorageModel(
+            resolved: .init(directory: storageDir1.standardizedFileURL, usesCustomLocation: false, isMock: false, errorMessage: nil),
+            diskCache: storageDiskCache,
+            controller: scriptController,
+            browser: nil,
+            defaults: testDefaults
+        )
+        await storageModel.switchDirectory(to: storageDir2)
+        let movedCache2 = storageDir2.appendingPathComponent(MusicLibraryCacheLocation.libraryCacheFileName)
+        let movedContexts2 = storageDir2.appendingPathComponent(MusicLibraryCacheLocation.playbackContextsFileName)
+        precondition(storageModel.directory?.path == storageDir2.standardizedFileURL.path
+                     && storageModel.usesCustomLocation
+                     && storageModel.statusMessage?.contains("已切换缓存位置") == true,
+                     "switchDirectory 应成功切换并更新状态：\(storageModel.statusMessage ?? "nil")")
+        precondition(FileManager.default.fileExists(atPath: movedCache2.path)
+                     && FileManager.default.fileExists(atPath: movedContexts2.path),
+                     "switchDirectory 应迁移 library-cache.json 与 playback-contexts.json")
+        precondition(!FileManager.default.fileExists(atPath: storageDir1.appendingPathComponent(MusicLibraryCacheLocation.libraryCacheFileName).path)
+                     && !FileManager.default.fileExists(atPath: contextsFile1.path),
+                     "switchDirectory 迁移后应清理原目录缓存文件")
+
+        // 构造回滚场景：目标目录本身可写，但 playback-contexts.json 位置被非空目录占据导致第二步迁移失败
+        let blockingDir = storageDirRollback.appendingPathComponent(
+            MusicLibraryCacheLocation.playbackContextsFileName,
+            isDirectory: true
+        )
+        try FileManager.default.createDirectory(at: blockingDir, withIntermediateDirectories: true)
+        try Data("block".utf8).write(to: blockingDir.appendingPathComponent("keep"))
+        await storageModel.switchDirectory(to: storageDirRollback)
+        let rolledBackCache = storageDir2.appendingPathComponent(MusicLibraryCacheLocation.libraryCacheFileName)
+        let leftoverRollbackCache = storageDirRollback.appendingPathComponent(MusicLibraryCacheLocation.libraryCacheFileName)
+        precondition(storageModel.directory?.path == storageDir2.standardizedFileURL.path
+                     && storageModel.statusMessage?.contains("迁移播放清单索引失败") == true,
+                     "playback-contexts.json 迁移失败时应回滚并保留原目录：\(storageModel.statusMessage ?? "nil")")
+        precondition(FileManager.default.fileExists(atPath: rolledBackCache.path)
+                     && !FileManager.default.fileExists(atPath: leftoverRollbackCache.path),
+                     "回滚后 library-cache.json 应回到原目录且目标目录无残留")
+        let rolledBackDir = await storageDiskCache.currentDirectory
+        let rolledBackSnapshot = await storageDiskCache.loadSnapshot()
+        precondition(rolledBackDir.path == storageDir2.standardizedFileURL.path
+                     && rolledBackSnapshot == diskSnapshot,
+                     "回滚后 diskCache 应继续可读原快照")
+
+        // D) directory == nil 时 clearLocalCache 不覆盖目录不可用错误消息
+        let unavailableMessage = "资料库与播放缓存目录不可用：测试目录损坏"
+        let brokenStorage = LibraryCacheStorageModel(
+            resolved: .init(directory: nil, usesCustomLocation: true, isMock: false, errorMessage: unavailableMessage),
+            diskCache: nil,
+            controller: CheckController(snapshot),
+            browser: nil,
+            defaults: testDefaults
+        )
+        await brokenStorage.clearLocalCache()
+        precondition(brokenStorage.statusMessage == unavailableMessage,
+                     "directory == nil 时调用 clearLocalCache 不得覆盖不可用错误提示：\(brokenStorage.statusMessage ?? "nil")")
+
+        // E) 侧栏自动隐藏托管临时清单（保留非托管同名用户歌单），且 clearIdleManagedPlaylists 清理后触发歌单刷新
+        let keptPlaylist = MusicLibraryPlaylist(id: "PL-USER", name: "用户普通歌单")
+        let sameNameUserPlaylist = MusicLibraryPlaylist(
+            id: "PL-USER-SAMENAME",
+            name: "ShinApple · 当前播放",
+            isManaged: false
+        )
+        let managedPlaylist = MusicLibraryPlaylist(
+            id: "PL-MANAGED",
+            name: "ShinApple · 当前播放",
+            isManaged: true
+        )
+        let cleanupController = CacheCleanupBrowsingController(
+            playlists: [keptPlaylist, sameNameUserPlaylist, managedPlaylist]
+        )
+        let cleanupBrowser = MusicLibraryBrowserModel(service: cleanupController)
+        defer { cleanupBrowser.cancelForTermination() }
+        cleanupBrowser.startIfNeeded()
+        for _ in 0..<100 where cleanupBrowser.isLoading || cleanupController.loadPlaylistsCount < 1 {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        precondition(cleanupController.loadPlaylistsCount == 1
+                     && cleanupBrowser.playlists.map(\.id) == ["PL-USER", "PL-USER-SAMENAME"],
+                     "应自动隐藏托管清单并保留非托管用户歌单（含同名普通歌单）：\(cleanupBrowser.playlists.map(\.id))")
+        let cleanupStorage = LibraryCacheStorageModel(
+            resolved: .init(directory: storageDir2.standardizedFileURL, usesCustomLocation: true, isMock: false, errorMessage: nil),
+            diskCache: nil,
+            controller: cleanupController,
+            browser: cleanupBrowser,
+            defaults: testDefaults
+        )
+        cleanupController.configureCleanup(
+            summary: MusicManagedPlaylistCleanupSummary(removedCount: 0, skippedPlayingCount: 1)
+        )
+        await cleanupStorage.clearIdleManagedPlaylists()
+        precondition(cleanupStorage.managedPlaylistCleanupMessage?.contains("正在播放") == true
+                     && cleanupController.loadPlaylistsCount == 1,
+                     "未删除任何清单时不应冗余刷新歌单")
+
+        cleanupController.configureCleanup(
+            summary: MusicManagedPlaylistCleanupSummary(removedCount: 1, skippedPlayingCount: 0),
+            remainingPlaylists: [keptPlaylist, sameNameUserPlaylist]
+        )
+        await cleanupStorage.clearIdleManagedPlaylists()
+        await cleanupBrowser.playlistTask?.value
+        precondition(cleanupStorage.managedPlaylistCleanupMessage?.contains("已清理 1 个空闲缓存播放清单") == true,
+                     "清理消息应准确反映已清理数量：\(cleanupStorage.managedPlaylistCleanupMessage ?? "nil")")
+        precondition(cleanupController.loadPlaylistsCount == 2
+                     && cleanupBrowser.playlists.map(\.id) == ["PL-USER", "PL-USER-SAMENAME"],
+                     "清理出空闲托管清单后应立即触发 browser.refreshPlaylists() 刷新侧栏")
+
+        // 若当前恰好停留在托管清单页，同步歌单目录识别到 isManaged 后自动切回 .recent
+        cleanupBrowser.select(.playlist("PL-MANAGED"))
+        cleanupBrowser.applyPlaylists(
+            [keptPlaylist, sameNameUserPlaylist, managedPlaylist],
+            sequence: cleanupBrowser.playlistSequence
+        )
+        precondition(cleanupBrowser.destination == .recent,
+                     "同步识别当前页为托管临时清单时应自动切回 .recent")
     }
 
     static func main() {

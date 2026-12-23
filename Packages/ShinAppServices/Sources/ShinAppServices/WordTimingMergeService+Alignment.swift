@@ -24,6 +24,8 @@ extension WordTimingMergeService {
         let line: LyricLine
         let startMs: Int64
         let wordSpans: [LyricWordSpan]
+        let isBackground: Bool
+        let parentLineId: UUID?
         let normalized: String
         let utf16Units: [UInt16]
         let leadingUTF16: Int
@@ -32,16 +34,19 @@ extension WordTimingMergeService {
         let effectiveStartMs: Int64
         let matchKey: String
         let keyUnits: [MatchKeyUnit]
+        let graphemes: [GraphemeSlot]
     }
 
     private struct AlignmentScore: Comparable {
         var matchCount: Int
+        var primarySourceScore: Int
         var totalTimePenaltyMs: Int64
         var exactProjectableScore: Int
         var tieBreakPenalty: Int64
 
         static let zero = AlignmentScore(
             matchCount: 0,
+            primarySourceScore: 0,
             totalTimePenaltyMs: 0,
             exactProjectableScore: 0,
             tieBreakPenalty: 0
@@ -50,6 +55,9 @@ extension WordTimingMergeService {
         static func < (lhs: AlignmentScore, rhs: AlignmentScore) -> Bool {
             if lhs.matchCount != rhs.matchCount {
                 return lhs.matchCount < rhs.matchCount
+            }
+            if lhs.primarySourceScore != rhs.primarySourceScore {
+                return lhs.primarySourceScore < rhs.primarySourceScore
             }
             if lhs.totalTimePenaltyMs != rhs.totalTimePenaltyMs {
                 return lhs.totalTimePenaltyMs > rhs.totalTimePenaltyMs
@@ -65,6 +73,7 @@ extension WordTimingMergeService {
             let (tieSum, tieOverflow) = tieBreakPenalty.addingReportingOverflow(other.tieBreakPenalty)
             return AlignmentScore(
                 matchCount: matchCount + other.matchCount,
+                primarySourceScore: primarySourceScore + other.primarySourceScore,
                 totalTimePenaltyMs: timeOverflow ? Int64.max : timeSum,
                 exactProjectableScore: exactProjectableScore + other.exactProjectableScore,
                 tieBreakPenalty: tieOverflow ? Int64.max : tieSum
@@ -193,8 +202,7 @@ extension WordTimingMergeService {
         var result: [SourceLineEntry] = []
         result.reserveCapacity(document.lines.count)
         for (index, line) in document.lines.enumerated() {
-            guard line.isBackground != true,
-                  let startMs = line.startMs,
+            guard let startMs = line.startMs,
                   let wordSpans = line.wordSpans,
                   !wordSpans.isEmpty
             else {
@@ -217,6 +225,8 @@ extension WordTimingMergeService {
                     line: line,
                     startMs: startMs,
                     wordSpans: wordSpans,
+                    isBackground: line.isBackground == true,
+                    parentLineId: line.parentLineId,
                     normalized: normalized,
                     utf16Units: slice.utf16Units,
                     leadingUTF16: slice.leadingUTF16,
@@ -224,7 +234,8 @@ extension WordTimingMergeService {
                     trimmedUTF16: slice.trimmedUTF16,
                     effectiveStartMs: effectiveStartMs,
                     matchKey: profile.matchKey,
-                    keyUnits: profile.units
+                    keyUnits: profile.units,
+                    graphemes: profile.graphemes
                 )
             )
         }
@@ -241,16 +252,23 @@ extension WordTimingMergeService {
         for target in targets {
             targetCounts[target.matchKey, default: 0] += 1
         }
-        var sourceCounts: [String: Int] = [:]
+        var primarySourceCounts: [String: Int] = [:]
+        var totalSourceCounts: [String: Int] = [:]
         for source in sources {
-            sourceCounts[source.matchKey, default: 0] += 1
+            totalSourceCounts[source.matchKey, default: 0] += 1
+            if !source.isBackground {
+                primarySourceCounts[source.matchKey, default: 0] += 1
+            }
         }
         var ambiguous = Set<Int>()
         for (tPos, target) in targets.enumerated() {
             guard target.line.startMs == nil else { continue }
-            let srcCount = sourceCounts[target.matchKey, default: 0]
+            let primaryCount = primarySourceCounts[target.matchKey, default: 0]
+            let referenceCount = primaryCount > 0
+                ? primaryCount
+                : totalSourceCounts[target.matchKey, default: 0]
             let tgtCount = targetCounts[target.matchKey, default: 0]
-            if srcCount > 0, tgtCount != srcCount {
+            if referenceCount > 0, tgtCount != referenceCount {
                 ambiguous.insert(tPos)
             }
         }
@@ -260,12 +278,19 @@ extension WordTimingMergeService {
     static func alignMonotonically(
         targets: [TargetLineEntry],
         sources: [SourceLineEntry],
-        ambiguousPositions: Set<Int>
+        ambiguousPositions: Set<Int>,
+        coarseBaselineShiftMs: Int64?
     ) -> [Int: Int] {
         var sourceIndicesByNorm: [String: [Int]] = [:]
         for (sPos, source) in sources.enumerated() {
             sourceIndicesByNorm[source.matchKey, default: []].append(sPos)
         }
+        let pairGuard = makePrimaryPairGuard(
+            targets: targets,
+            sources: sources,
+            sourceIndicesByNorm: sourceIndicesByNorm,
+            coarseBaselineShiftMs: coarseBaselineShiftMs
+        )
 
         var candidatePairCount = 0
         for (tPos, target) in targets.enumerated() where !ambiguousPositions.contains(tPos) {
@@ -273,8 +298,10 @@ extension WordTimingMergeService {
             if candidatePairCount > maxSparsePairCount {
                 return greedyMonotonicAlign(
                     targets: targets,
+                    sources: sources,
                     ambiguousPositions: ambiguousPositions,
-                    sourceIndicesByNorm: sourceIndicesByNorm
+                    sourceIndicesByNorm: sourceIndicesByNorm,
+                    pairGuard: pairGuard
                 )
             }
         }
@@ -289,32 +316,27 @@ extension WordTimingMergeService {
             guard let sourcePositions = sourceIndicesByNorm[target.matchKey] else { continue }
             // 按 sPos 降序遍历，保证同一 target 行不会在同一轮互相串用。
             for sPos in sourcePositions.reversed() {
+                let source = sources[sPos]
+                guard pairGuard.isAllowed(target: target, targetPos: tPos, source: source, sourcePos: sPos) else {
+                    continue
+                }
                 let prev = fenwick.queryMax(upToZeroBased: sPos - 1)
                 let pairContribution = scoreForPair(
                     target: target,
                     targetPos: tPos,
-                    source: sources[sPos],
-                    sourcePos: sPos
+                    source: source,
+                    sourcePos: sPos,
+                    baselineShiftMs: coarseBaselineShiftMs ?? 0
                 )
                 let totalScore = prev.score.adding(pairContribution)
                 let nodeIndex = nodes.count
                 nodes.append(
                     MatchNode(
-                        targetPos: tPos,
-                        sourcePos: sPos,
-                        score: totalScore,
-                        previousNodeIndex: prev.nodeIndex
+                        targetPos: tPos, sourcePos: sPos, score: totalScore, previousNodeIndex: prev.nodeIndex
                     )
                 )
-                fenwick.updateMax(
-                    atZeroBased: sPos,
-                    entry: FenwickEntry(score: totalScore, nodeIndex: nodeIndex)
-                )
-                if let bestIdx = bestOverallIndex {
-                    if nodes[bestIdx].score < totalScore {
-                        bestOverallIndex = nodeIndex
-                    }
-                } else {
+                fenwick.updateMax(atZeroBased: sPos, entry: FenwickEntry(score: totalScore, nodeIndex: nodeIndex))
+                if bestOverallIndex == nil || nodes[bestOverallIndex!].score < totalScore {
                     bestOverallIndex = nodeIndex
                 }
             }
@@ -323,23 +345,27 @@ extension WordTimingMergeService {
         var matched: [Int: Int] = [:]
         var cursor = bestOverallIndex
         while let idx = cursor {
-            let node = nodes[idx]
-            matched[node.targetPos] = node.sourcePos
-            cursor = node.previousNodeIndex
+            matched[nodes[idx].targetPos] = nodes[idx].sourcePos
+            cursor = nodes[idx].previousNodeIndex
         }
         return matched
     }
 
     private static func greedyMonotonicAlign(
         targets: [TargetLineEntry],
+        sources: [SourceLineEntry],
         ambiguousPositions: Set<Int>,
-        sourceIndicesByNorm: [String: [Int]]
+        sourceIndicesByNorm: [String: [Int]],
+        pairGuard: PrimaryPairGuard
     ) -> [Int: Int] {
         var matched: [Int: Int] = [:]
         var minSourcePos = 0
         for (tPos, target) in targets.enumerated() where !ambiguousPositions.contains(tPos) {
             guard let candidates = sourceIndicesByNorm[target.matchKey] else { continue }
-            if let chosen = candidates.first(where: { $0 >= minSourcePos }) {
+            if let chosen = candidates.first(where: { sPos in
+                sPos >= minSourcePos
+                    && pairGuard.isAllowed(target: target, targetPos: tPos, source: sources[sPos], sourcePos: sPos)
+            }) {
                 matched[tPos] = chosen
                 minSourcePos = chosen + 1
             }
@@ -351,12 +377,17 @@ extension WordTimingMergeService {
         target: TargetLineEntry,
         targetPos: Int,
         source: SourceLineEntry,
-        sourcePos: Int
+        sourcePos: Int,
+        baselineShiftMs: Int64
     ) -> AlignmentScore {
         let timePenalty: Int64
         if let targetEffective = target.effectiveStartMs {
             timePenalty = min(
-                clampedAbsoluteDifference(targetEffective, source.effectiveStartMs),
+                adjustedTimeDifference(
+                    targetEffective: targetEffective,
+                    sourceEffective: source.effectiveStartMs,
+                    baselineShiftMs: baselineShiftMs
+                ),
                 maxPairTimePenaltyMs
             )
         } else {
@@ -375,6 +406,7 @@ extension WordTimingMergeService {
         let indexDelta = Int64(abs(targetPos - sourcePos))
         return AlignmentScore(
             matchCount: 1,
+            primarySourceScore: source.isBackground ? 0 : 1,
             totalTimePenaltyMs: timePenalty,
             exactProjectableScore: exactScore,
             tieBreakPenalty: indexDelta

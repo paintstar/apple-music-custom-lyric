@@ -210,8 +210,11 @@ enum TTMLParser {
             : LyricRichFormatSupport.trimTextAndSpans(builder.text, spans: rawSpans)
         let spans = normalized.spans
 
-        var startMs = builder.beginMs ?? (context.isBackground ? context.inheritedStartMs : nil)
-        var endMs = builder.endMs ?? (context.isBackground && builder.beginMs == nil ? context.inheritedEndMs : nil)
+        // 背景和声未写 begin 时：若有逐字 spans，优先由 spans 回填，避免被主句 startMs 拉早；
+        // 仅无逐字时间片的纯行级背景和声才回退继承主句起止时间。
+        let shouldInheritBackgroundTiming = context.isBackground && builder.beginMs == nil && spans == nil
+        var startMs = builder.beginMs ?? (shouldInheritBackgroundTiming ? context.inheritedStartMs : nil)
+        var endMs = builder.endMs ?? (shouldInheritBackgroundTiming ? context.inheritedEndMs : nil)
 
         if let spans,
            let minWordStart = spans.map(\.startMs).min(),

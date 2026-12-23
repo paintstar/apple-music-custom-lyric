@@ -317,6 +317,9 @@ private struct LibraryUICheck {
         try await checkPlaybackListConfirmationLifecycle()
         try await checkPlaybackListReturnToPreviousTrack()
         try await checkPlaybackListSafeErrors()
+        try await checkDiskCacheHydrationAndIncrementalSync()
+        try await checkPlaybackDeduplicationAndTimeoutReconciliation()
+        try await checkQuickSwitchReloadAndCachePreservation()
         let fixture = LibraryFixture()
         let model = MusicLibraryBrowserModel(service: fixture)
         model.startIfNeeded()
@@ -705,7 +708,537 @@ private struct LibraryUICheck {
         throw CheckFailure.failed("被取消的后端确认未清理")
     }
 
+    @MainActor private static func waitAsync(_ predicate: @escaping @MainActor () async -> Bool) async throws {
+        for _ in 0..<250 {
+            if await predicate() { return }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        throw CheckFailure.failed("等待异步状态超时")
+    }
+
     private static func require(_ condition: Bool, _ message: String) throws {
         if !condition { throw CheckFailure.failed(message) }
+    }
+
+    @MainActor private static func checkDiskCacheHydrationAndIncrementalSync() async throws {
+        let initialLibrary = (0..<10).map { index in
+            MusicLibraryTrack(
+                persistentID: String(format: "C000000000000%03X", index + 1),
+                title: "缓存曲目\(index)",
+                artist: "星港组合",
+                album: "磁盘快照辑",
+                durationMs: 200_000,
+                dateAdded: Date(timeIntervalSince1970: Double(index + 10))
+            )
+        }
+        let playlistTracks = (0..<5).map { index in
+            MusicLibraryTrack(
+                persistentID: String(format: "D000000000000%03X", index + 1),
+                title: "歌单曲目\(index)",
+                artist: "风筝乐队",
+                durationMs: 180_000
+            )
+        }
+        let playlist = MusicLibraryPlaylist(id: "S", name: "增量测试歌单")
+        let diskCache = InMemoryDiskCache(
+            snapshot: MusicLibraryDiskSnapshot(
+                updatedAt: Date(timeIntervalSince1970: 1_700_000_000),
+                playlists: [playlist],
+                sources: [
+                    MusicLibraryDiskSnapshot.sourceKey(for: .library): initialLibrary,
+                    MusicLibraryDiskSnapshot.sourceKey(for: .playlist(id: "S")): playlistTracks
+                ]
+            )
+        )
+        let fixture = IncrementalSyncFixture(
+            playlists: [playlist],
+            libraryTracks: initialLibrary,
+            playlistTracks: ["S": playlistTracks]
+        )
+        await fixture.holdPrepare()
+
+        let hydrated = MusicLibraryBrowserModel(service: fixture, diskCache: diskCache)
+        hydrated.startIfNeeded()
+        try await wait { hydrated.tracks.count == 10 && hydrated.filteredTracks.count == 10 && hydrated.playlists.count == 1 }
+        try require(hydrated.isLoading, "磁盘秒开展示的同时应在后台继续增量核对")
+        await fixture.releasePrepare()
+        try await wait { !hydrated.isLoading }
+        let initialFullReads = await fixture.fullPageReads
+        let initialIncrementalCalls = await fixture.incrementalFetchCalls
+        try require(initialFullReads == 0 && initialIncrementalCalls.isEmpty,
+                    "无变更核对不得触发全量元数据拉取")
+        try require(await fixture.persistentIDReads == 1 && hydrated.syncStatusNote == "已与「音乐」核对，无新增或删除",
+                    "无变更核对应给出清晰状态说明")
+        await hydrated.waitForDiskPersistence()
+        hydrated.cancelForTermination()
+
+        // 模拟 Music 中移除 2 首并新增 1 首曲目
+        let addedTrack = MusicLibraryTrack(
+            persistentID: "E000000000000001",
+            title: "新增晨风",
+            artist: "星港组合",
+            durationMs: 210_000,
+            dateAdded: Date(timeIntervalSince1970: 999)
+        )
+        let updatedLibrary = Array(initialLibrary.dropFirst(2)) + [addedTrack]
+        let updatedPlaylist = Array(playlistTracks.prefix(3))
+        await fixture.updateData(libraryTracks: updatedLibrary, playlistTracks: ["S": updatedPlaylist])
+        await fixture.resetCounters()
+
+        let incremental = MusicLibraryBrowserModel(service: fixture, diskCache: diskCache)
+        incremental.startIfNeeded()
+        try await wait { !incremental.isLoading && incremental.tracks.count == 9 }
+        try require(await fixture.fullPageReads == 0, "小批量新增与删除不得触发全量分页拉取")
+        try require(await fixture.incrementalFetchCalls == [["E000000000000001"]],
+                    "应仅按 persistent ID 拉取新增曲目元数据")
+        try require(incremental.tracks.contains(where: { $0.persistentID == "E000000000000001" })
+                    && !incremental.tracks.contains(where: { $0.persistentID == initialLibrary[0].persistentID }),
+                    "增量合并后应包含新增曲目并移除已删曲目")
+        try require(incremental.syncStatusNote == "已增量同步（新增 1 首，移除 2 首）",
+                    "增量同步说明应同时统计新增与移除数量")
+        await incremental.waitForDiskPersistence()
+
+        // 切换到磁盘缓存过的歌单：立即展示并后台增量核对移除 2 首
+        await fixture.resetCounters()
+        incremental.select(.playlist("S"))
+        try await wait { !incremental.isLoading && incremental.tracks.count == 3 }
+        let playlistFullReads = await fixture.fullPageReads
+        let playlistIncrementalCalls = await fixture.incrementalFetchCalls
+        try require(playlistFullReads == 0 && playlistIncrementalCalls.isEmpty,
+                    "仅删除曲目的歌单增量核对不得触发元数据拉取")
+        try require(incremental.syncStatusNote == "已增量同步（移除 2 首）",
+                    "仅删除同步说明应准确报告移除数量")
+        await incremental.waitForDiskPersistence()
+        let persisted = await diskCache.loadSnapshot()
+        try require(persisted?.sources[MusicLibraryDiskSnapshot.sourceKey(for: .library)]?.count == 9
+                    && persisted?.sources[MusicLibraryDiskSnapshot.sourceKey(for: .playlist(id: "S"))]?.count == 3,
+                    "增量同步结果应持久化回磁盘快照")
+        incremental.cancelForTermination()
+
+        // 后台同步失败时保留磁盘已展示曲目，手动全量刷新可恢复
+        await fixture.setFailing(true)
+        await fixture.resetCounters()
+        let resilient = MusicLibraryBrowserModel(service: fixture, diskCache: diskCache)
+        resilient.startIfNeeded()
+        try await wait { !resilient.isLoading && resilient.errorMessage != nil }
+        try require(resilient.tracks.count == 9 && resilient.filteredTracks.count == 9,
+                    "后台同步遇错时必须保留磁盘缓存已展示曲目，不能清空列表")
+        await fixture.setFailing(false)
+        resilient.reload()
+        try await wait { !resilient.isLoading && resilient.errorMessage == nil }
+        try require(await fixture.fullPageReads > 0 && resilient.tracks.count == 9,
+                    "手动点击刷新应走全量同步并清除错误状态")
+        resilient.cancelForTermination()
+        print("AUTOMATED_PASS: disk-cache instant hydration / incremental add-remove sync / failure preservation")
+    }
+
+    @MainActor private static func checkPlaybackDeduplicationAndTimeoutReconciliation() async throws {
+        let tracks = (0..<4).map { index in
+            MusicLibraryTrack(
+                persistentID: String(format: "F000000000000%03X", index + 1),
+                title: "防重曲目\(index)",
+                artist: "海风小组",
+                durationMs: 190_000,
+                dateAdded: Date(timeIntervalSince1970: Double(index + 1))
+            )
+        }
+        let fixture = IncrementalSyncFixture(playlists: [], libraryTracks: tracks, playlistTracks: [:])
+        let model = MusicLibraryBrowserModel(service: fixture)
+        model.startIfNeeded()
+        try await wait { !model.isLoading && model.displayedTracks.count == 4 }
+
+        let first = model.displayedTracks[0]
+        let second = model.displayedTracks[1]
+        let third = model.displayedTracks[2]
+
+        // 重复点击同一首在途曲目：忽略重复请求，不取消正在建立的播放任务
+        await fixture.holdPlayback()
+        model.play(first)
+        try await wait { model.isPlayingRequest && model.pendingPlayTrackID == first.id }
+        model.play(first)
+        model.play(first)
+        try await waitAsync { await fixture.isHoldingPlayback }
+        await fixture.releasePlayback()
+        try await wait { !model.isPlayingRequest }
+        try require(await fixture.playAttempts == [first.trackRef] && model.pendingPlayTrackID == nil,
+                    "重复点击同一首准备中的曲目不得取消重来")
+
+        // 改点另一首歌：仍正常取消旧任务切换目标
+        await fixture.resetPlayAttempts()
+        await fixture.holdPlayback()
+        model.play(first)
+        try await waitAsync { await fixture.isHoldingPlayback }
+        model.play(second)
+        try require(model.pendingPlayTrackID == second.id, "改点其他曲目应立即切换待播标识")
+        await fixture.releasePlayback()
+        try await wait { !model.isPlayingRequest }
+        try require(await fixture.completedPlayTargets == [second.trackRef], "改点其他曲目应取消旧任务并完成新曲目")
+
+        // 顶部「播放」与「随机播放」均不设置单行 pendingPlayTrackID，避免首行封面误转圈
+        for shuffle in [false, true] {
+            await fixture.holdPlayback()
+            model.playFromStart(shuffleEnabled: shuffle)
+            try await waitAsync { await fixture.isHoldingPlayback }
+            try require(model.isPlayingRequest && model.pendingPlayTrackID == nil,
+                        "顶部播放/随机播放不得绑定首行 pendingPlayTrackID")
+            await fixture.releasePlayback()
+            try await wait { !model.isPlayingRequest }
+        }
+
+        // 非 -1712 错误（.create / .append / -1743 / playbackModeUnconfirmed）不得被同曲 playing 快照误清
+        let nonTimeoutErrors: [any Error] = [
+            MusicPlaybackContextError(stage: .create, appleEventCode: -1728),
+            MusicPlaybackContextError(stage: .append),
+            MusicPlaybackContextError(stage: .create, appleEventCode: -1743),
+            MusicLibraryError.playbackModeUnconfirmed
+        ]
+        for (index, nonTimeoutError) in nonTimeoutErrors.enumerated() {
+            await fixture.setPlaybackError(nonTimeoutError)
+            model.play(first)
+            try await wait { !model.isPlayingRequest && model.playbackError != nil }
+            model.reconcilePlaybackSnapshot(
+                PlaybackSnapshot(trackEpoch: index + 1, status: .playing, sessionEpoch: 1, trackRef: first.trackRef)
+            )
+            try require(model.playbackError != nil, "非 -1712 真实错误不得被常规 playing 快照误清")
+        }
+
+        // -1712 超时告警：非目标曲与 paused 快照不得清除；切到目标曲且 playing 才清除
+        model.reconcilePlaybackSnapshot(
+            PlaybackSnapshot(trackEpoch: 10, status: .playing, sessionEpoch: 1, trackRef: second.trackRef)
+        )
+        await fixture.setPlaybackError(MusicPlaybackContextError(stage: .start, appleEventCode: -1712))
+        model.play(first)
+        try await wait { !model.isPlayingRequest && model.playbackError != nil }
+        try require(model.playbackError?.contains("超时") == true, "应展示响应超时告警")
+        model.reconcilePlaybackSnapshot(
+            PlaybackSnapshot(trackEpoch: 10, status: .playing, sessionEpoch: 1, trackRef: second.trackRef)
+        )
+        try require(model.playbackError != nil, "快照为非目标曲目时不得误清超时告警")
+        model.reconcilePlaybackSnapshot(
+            PlaybackSnapshot(trackEpoch: 11, status: .paused, sessionEpoch: 1, trackRef: first.trackRef)
+        )
+        try require(model.playbackError != nil, "paused 快照不得误清 -1712 超时告警")
+        model.reconcilePlaybackSnapshot(
+            PlaybackSnapshot(trackEpoch: 11, status: .playing, sessionEpoch: 1, trackRef: first.trackRef)
+        )
+        try require(model.playbackError == nil, "快照切到目标曲目并处于 playing 时应自动清除过期超时告警")
+
+        // 同曲已在播放时发生 -1712 超时：同 epoch 快照不得清除，需 trackEpoch 推进才清除
+        await fixture.setPlaybackError(MusicPlaybackContextError(stage: .start, appleEventCode: -1712))
+        model.play(first)
+        try await wait { !model.isPlayingRequest && model.playbackError != nil }
+        model.reconcilePlaybackSnapshot(
+            PlaybackSnapshot(trackEpoch: 11, status: .playing, sessionEpoch: 1, trackRef: first.trackRef)
+        )
+        try require(model.playbackError != nil, "同曲重播超时在 trackEpoch 未推进时不得误清告警")
+        model.reconcilePlaybackSnapshot(
+            PlaybackSnapshot(trackEpoch: 12, status: .playing, sessionEpoch: 1, trackRef: first.trackRef)
+        )
+        try require(model.playbackError == nil, "同曲重播超时在 trackEpoch 推进且 playing 后应自动清除告警")
+
+        // 「随机播放」-1712 超时：需 epoch 推进且切到目标集合内任意一首（不限于首曲）且 playing 才清除
+        await fixture.setPlaybackError(MusicPlaybackContextError(stage: .start, appleEventCode: -1712))
+        model.playFromStart(shuffleEnabled: true)
+        try await wait { !model.isPlayingRequest && model.playbackError != nil }
+        try require(model.pendingPlayTrackID == nil, "随机播放失败后也不得残留 pendingPlayTrackID")
+        model.reconcilePlaybackSnapshot(
+            PlaybackSnapshot(trackEpoch: 12, status: .playing, sessionEpoch: 1, trackRef: third.trackRef)
+        )
+        try require(model.playbackError != nil, "随机播放超时在 epoch 未推进时不得误清告警")
+        model.reconcilePlaybackSnapshot(
+            PlaybackSnapshot(
+                trackEpoch: 13, status: .playing, sessionEpoch: 1,
+                trackRef: "music-script:persistent:9999999999999999"
+            )
+        )
+        try require(model.playbackError != nil, "随机播放超时切到目标集合外曲目时不得误清告警")
+        model.reconcilePlaybackSnapshot(
+            PlaybackSnapshot(trackEpoch: 14, status: .paused, sessionEpoch: 1, trackRef: third.trackRef)
+        )
+        try require(model.playbackError != nil, "随机播放超时在 paused 态不得误清告警")
+        model.reconcilePlaybackSnapshot(
+            PlaybackSnapshot(trackEpoch: 14, status: .playing, sessionEpoch: 1, trackRef: third.trackRef)
+        )
+        try require(model.playbackError == nil, "随机播放超时切到目标集合内任意一首且 epoch 推进后应自动清除告警")
+
+        model.cancelForTermination()
+        print("AUTOMATED_PASS: playback deduplication / switch cancellation / timeout error auto-reconciliation")
+    }
+
+    @MainActor private static func checkQuickSwitchReloadAndCachePreservation() async throws {
+        let initialLibrary = (0..<10).map { index in
+            MusicLibraryTrack(
+                persistentID: String(format: "A100000000000%03X", index + 1),
+                title: "缓存库曲\(index)",
+                artist: "晨港乐队",
+                durationMs: 185_000,
+                isFavorite: false,
+                dateAdded: Date(timeIntervalSince1970: Double(index + 100))
+            )
+        }
+        let playlistTracks = (0..<5).map { index in
+            MusicLibraryTrack(
+                persistentID: String(format: "B100000000000%03X", index + 1),
+                title: "缓存歌单曲\(index)",
+                artist: "星桥小组",
+                durationMs: 175_000,
+                isFavorite: true
+            )
+        }
+        let playlistS = MusicLibraryPlaylist(id: "S", name: "常听歌单")
+        let playlistNew = MusicLibraryPlaylist(id: "NEW", name: "新同步歌单")
+        let diskCache = InMemoryDiskCache(
+            snapshot: MusicLibraryDiskSnapshot(
+                updatedAt: Date(timeIntervalSince1970: 1_700_000_000),
+                playlists: [playlistS],
+                sources: [
+                    MusicLibraryDiskSnapshot.sourceKey(for: .library): initialLibrary,
+                    MusicLibraryDiskSnapshot.sourceKey(for: .playlist(id: "S")): playlistTracks
+                ]
+            )
+        )
+        let fixture = IncrementalSyncFixture(
+            playlists: [playlistS, playlistNew],
+            libraryTracks: initialLibrary,
+            playlistTracks: ["S": playlistTracks]
+        )
+
+        // 1) 启动水合后立即切侧栏仍必须触发 loadPlaylists()
+        await fixture.holdPrepare()
+        let model = MusicLibraryBrowserModel(service: fixture, diskCache: diskCache)
+        model.startIfNeeded()
+        try await wait { model.tracks.count == 10 && model.playlists.count == 1 && model.isLoading }
+        try require(!model.hasSyncedPlaylistsInSession, "磁盘水合绝不得标记 hasSyncedPlaylistsInSession")
+        model.select(.playlist("S"))
+        await fixture.releasePrepare()
+        try await wait { !model.isLoading }
+        let syncedPlaylistLoads = await fixture.playlistLoadCount
+        try require(model.hasSyncedPlaylistsInSession && syncedPlaylistLoads == 1
+                    && model.playlists.map(\.id) == ["S", "NEW"],
+                    "启动秒开后快速切侧栏仍应触发一次真实歌单目录同步")
+        model.select(.songs)
+        try await wait { !model.isLoading && model.tracks.count == 10 }
+        try require(await fixture.playlistLoadCount == 1, "歌单目录同步完成后普通切页不再重复拉取歌单列表")
+
+        // 2) reload() 后切回已访问歌单应自动增量核对并保留磁盘缓存免全量拉取
+        let trimmedPlaylist = Array(playlistTracks.prefix(4))
+        await fixture.updateData(libraryTracks: initialLibrary, playlistTracks: ["S": trimmedPlaylist])
+        model.reload()
+        try await wait { !model.isLoading && model.tracks.count == 10 }
+        await fixture.resetCounters()
+        model.select(.playlist("S"))
+        try await wait { !model.isLoading && model.tracks.count == 4 }
+        let reloadIDReads = await fixture.persistentIDReads
+        let reloadFullReads = await fixture.fullPageReads
+        try require(reloadIDReads == 1 && reloadFullReads == 0,
+                    "reload() 后切回已访问歌单应触发轻量增量核对而非全量拉取")
+
+        // 3) 点星保留其他来源磁盘缓存并改走增量同步
+        model.select(.songs)
+        try await wait { !model.isLoading }
+        model.setFavorite(model.tracks[0], value: true)
+        try await wait { model.favoriteWrites.isEmpty }
+        await model.playlistTask?.value
+        await model.waitForDiskPersistence()
+        let afterFavoriteSnapshot = await diskCache.loadSnapshot()
+        try require(afterFavoriteSnapshot?.sources[MusicLibraryDiskSnapshot.sourceKey(for: .playlist(id: "S"))]?.count == 4,
+                    "点星触发 refreshPlaylists 落盘时不得擦除其他歌单缓存")
+        let furtherTrimmed = Array(trimmedPlaylist.prefix(3))
+        await fixture.updateData(libraryTracks: initialLibrary, playlistTracks: ["S": furtherTrimmed])
+        await fixture.resetCounters()
+        model.select(.playlist("S"))
+        try await wait { !model.isLoading && model.tracks.count == 3 }
+        let favIDReads = await fixture.persistentIDReads
+        let favFullReads = await fixture.fullPageReads
+        try require(favIDReads == 1 && favFullReads == 0,
+                    "点星后重进歌单应走增量同步更新成员")
+
+        // 4) refreshAfterLibraryImport() 保留缓存并走增量同步
+        let imported1 = MusicLibraryTrack(
+            persistentID: "E900000000000001", title: "链接导入第一首", artist: "原创乐队",
+            durationMs: 205_000, dateAdded: Date(timeIntervalSince1970: 500)
+        )
+        let libraryWithImport1 = initialLibrary + [imported1]
+        await fixture.updateData(libraryTracks: libraryWithImport1, playlistTracks: ["S": furtherTrimmed])
+        await fixture.resetCounters()
+        model.refreshAfterLibraryImport()
+        let offPageFullReads = await fixture.fullPageReads
+        try require(model.cache[.library]?.tracks.count == 10 && offPageFullReads == 0,
+                    "在歌单页收到音频导入通知时应保留资料库缓存不抹除")
+        model.select(.songs)
+        try await wait { !model.isLoading && model.tracks.count == 11 }
+        let returnFullReads = await fixture.fullPageReads
+        let returnIDReads = await fixture.persistentIDReads
+        let returnIncremental = await fixture.incrementalFetchCalls
+        try require(returnFullReads == 0 && returnIDReads == 1
+                    && returnIncremental == [["E900000000000001"]],
+                    "切回资料库页时应通过增量同步仅拉取新导入的曲目")
+
+        let imported2 = MusicLibraryTrack(
+            persistentID: "E900000000000002", title: "链接导入第二首", artist: "原创乐队",
+            durationMs: 215_000, dateAdded: Date(timeIntervalSince1970: 600)
+        )
+        await fixture.updateData(libraryTracks: libraryWithImport1 + [imported2], playlistTracks: ["S": furtherTrimmed])
+        await fixture.resetCounters()
+        model.refreshAfterLibraryImport()
+        try await wait { !model.isLoading && model.tracks.count == 12 }
+        let inPageFullReads = await fixture.fullPageReads
+        let inPageIDReads = await fixture.persistentIDReads
+        let inPageIncremental = await fixture.incrementalFetchCalls
+        try require(inPageFullReads == 0 && inPageIDReads == 1
+                    && inPageIncremental == [["E900000000000002"]],
+                    "在资料库页收到音频导入通知应立即走轻量增量同步，仅拉取新增 1 首")
+        await model.waitForDiskPersistence()
+        let finalSnapshot = await diskCache.loadSnapshot()
+        try require(finalSnapshot?.sources[MusicLibraryDiskSnapshot.sourceKey(for: .library)]?.count == 12
+                    && finalSnapshot?.sources[MusicLibraryDiskSnapshot.sourceKey(for: .playlist(id: "S"))]?.count == 3,
+                    "音频导入增量同步后应同时保留资料库与歌单磁盘缓存")
+        model.cancelForTermination()
+        print("AUTOMATED_PASS: quick-switch playlist sync / reload invalidation / favorite & import incremental cache preservation")
+    }
+}
+
+private actor InMemoryDiskCache: MusicLibraryDiskCaching {
+    private var snapshot: MusicLibraryDiskSnapshot?
+
+    init(snapshot: MusicLibraryDiskSnapshot? = nil) {
+        self.snapshot = snapshot
+    }
+
+    func loadSnapshot() async -> MusicLibraryDiskSnapshot? { snapshot }
+    func saveSnapshot(_ snapshot: MusicLibraryDiskSnapshot) async throws { self.snapshot = snapshot }
+    func clearSnapshot() async throws { snapshot = nil }
+}
+
+private actor IncrementalSyncFixture: MusicLibraryBrowsing {
+    private var playlists: [MusicLibraryPlaylist]
+    private var libraryTracks: [MusicLibraryTrack]
+    private var playlistTracks: [String: [MusicLibraryTrack]]
+    private var shouldFail = false
+    private var holdPrepareFlag = false
+    private var prepareContinuations: [CheckedContinuation<Void, Never>] = []
+    private var holdPlaybackFlag = false
+    private var playbackContinuation: CheckedContinuation<Void, Never>?
+    private var playbackError: (any Error)?
+    private(set) var fullPageReads = 0
+    private(set) var persistentIDReads = 0
+    private(set) var playlistLoadCount = 0
+    private(set) var incrementalFetchCalls: [[String]] = []
+    private(set) var playAttempts: [String] = []
+    private(set) var completedPlayTargets: [String] = []
+
+    init(
+        playlists: [MusicLibraryPlaylist],
+        libraryTracks: [MusicLibraryTrack],
+        playlistTracks: [String: [MusicLibraryTrack]]
+    ) {
+        self.playlists = playlists
+        self.libraryTracks = libraryTracks
+        self.playlistTracks = playlistTracks
+    }
+
+    var isHoldingPlayback: Bool { playbackContinuation != nil }
+
+    func holdPrepare() { holdPrepareFlag = true }
+    func releasePrepare() {
+        holdPrepareFlag = false
+        let continuations = prepareContinuations
+        prepareContinuations.removeAll()
+        for continuation in continuations { continuation.resume() }
+    }
+    func holdPlayback() { holdPlaybackFlag = true }
+    func releasePlayback() {
+        holdPlaybackFlag = false
+        let cont = playbackContinuation
+        playbackContinuation = nil
+        cont?.resume()
+    }
+    func setPlaybackError(_ error: (any Error)?) { playbackError = error }
+    func setFailing(_ value: Bool) { shouldFail = value }
+    func resetCounters() {
+        fullPageReads = 0
+        persistentIDReads = 0
+        playlistLoadCount = 0
+        incrementalFetchCalls = []
+    }
+    func resetPlayAttempts() { playAttempts = []; completedPlayTargets = [] }
+    func updateData(libraryTracks: [MusicLibraryTrack], playlistTracks: [String: [MusicLibraryTrack]]) {
+        self.libraryTracks = libraryTracks
+        self.playlistTracks = playlistTracks
+    }
+
+    func prepareMusicInBackground() async throws {
+        if holdPrepareFlag {
+            await withCheckedContinuation { prepareContinuations.append($0) }
+        }
+        if shouldFail { throw MusicLibraryError.sourceUnavailable }
+    }
+
+    func loadPlaylists() async throws -> [MusicLibraryPlaylist] {
+        if shouldFail { throw MusicLibraryError.sourceUnavailable }
+        playlistLoadCount += 1
+        return playlists
+    }
+
+    func loadTracks(in source: MusicLibrarySource, offset: Int, limit: Int) async throws -> MusicLibraryTrackPage {
+        if shouldFail { throw MusicLibraryError.sourceUnavailable }
+        fullPageReads += 1
+        let items = tracks(for: source)
+        let end = min(offset + limit, items.count)
+        return MusicLibraryTrackPage(tracks: Array(items[offset..<end]), totalCount: items.count,
+                                     nextOffset: end < items.count ? end : nil)
+    }
+
+    func loadTrackPersistentIDs(in source: MusicLibrarySource) async throws -> [String]? {
+        if shouldFail { throw MusicLibraryError.sourceUnavailable }
+        persistentIDReads += 1
+        return tracks(for: source).map(\.persistentID)
+    }
+
+    func loadTracks(byPersistentIDs persistentIDs: [String], in source: MusicLibrarySource) async throws -> [MusicLibraryTrack] {
+        if shouldFail { throw MusicLibraryError.sourceUnavailable }
+        incrementalFetchCalls.append(persistentIDs)
+        let byID = Dictionary(uniqueKeysWithValues: tracks(for: source).map { ($0.persistentID, $0) })
+        return persistentIDs.compactMap { byID[$0] }
+    }
+
+    func playTrack(_ trackRef: String, in source: MusicLibrarySource) async throws {}
+
+    func playTracks(_ trackRefs: [String], startingAt trackRef: String, in source: MusicLibrarySource,
+                    shuffleEnabled: Bool?) async throws {
+        playAttempts.append(trackRef)
+        if let playbackError { throw playbackError }
+        if holdPlaybackFlag {
+            holdPlaybackFlag = false
+            await withCheckedContinuation { playbackContinuation = $0 }
+            try Task.checkCancellation()
+        }
+        completedPlayTargets.append(trackRef)
+    }
+
+    func shuffleTracks(_ trackRefs: [String], in source: MusicLibrarySource) async throws {
+        guard let first = trackRefs.first else { throw MusicLibraryError.invalidRequest }
+        try await playTracks(trackRefs, startingAt: first, in: source, shuffleEnabled: true)
+    }
+
+    func setFavorite(_ trackRef: String, value: Bool, in source: MusicLibrarySource) async throws -> Bool {
+        for index in libraryTracks.indices where libraryTracks[index].trackRef == trackRef {
+            libraryTracks[index].isFavorite = value
+        }
+        for key in playlistTracks.keys {
+            guard var items = playlistTracks[key] else { continue }
+            for index in items.indices where items[index].trackRef == trackRef {
+                items[index].isFavorite = value
+            }
+            playlistTracks[key] = items
+        }
+        return value
+    }
+
+    private func tracks(for source: MusicLibrarySource) -> [MusicLibraryTrack] {
+        switch source {
+        case .library: return libraryTracks
+        case .playlist(let id): return playlistTracks[id] ?? []
+        }
     }
 }

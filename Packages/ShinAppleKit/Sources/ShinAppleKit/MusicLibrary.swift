@@ -1,7 +1,7 @@
 import Foundation
 
 /// 来自用户 Music 资料库的曲目；persistent ID 属于本机 Music 命名空间，非目录 ID。
-public struct MusicLibraryTrack: Identifiable, Equatable, Sendable {
+public struct MusicLibraryTrack: Identifiable, Codable, Equatable, Sendable {
     public var persistentID: String
     public var title: String
     public var artist: String?
@@ -28,20 +28,44 @@ public struct MusicLibraryTrack: Identifiable, Equatable, Sendable {
     }
 }
 
-public struct MusicLibraryPlaylist: Identifiable, Equatable, Sendable {
+public struct MusicLibraryPlaylist: Identifiable, Codable, Equatable, Sendable {
     /// Music 公开脚本词典提供的歌单 persistent ID，不采用可能随排序变化的 index。
     public var id: String
     public var name: String
     public var isFolder: Bool
     public var parentID: String?
     public var isSmart: Bool
+    /// 是否为本应用创建的托管临时播放清单（非用户原生歌单）。
+    public var isManaged: Bool
 
-    public init(id: String, name: String, isFolder: Bool = false, parentID: String? = nil, isSmart: Bool = false) {
+    public init(
+        id: String,
+        name: String,
+        isFolder: Bool = false,
+        parentID: String? = nil,
+        isSmart: Bool = false,
+        isManaged: Bool = false
+    ) {
         self.id = id
         self.name = name
         self.isFolder = isFolder
         self.parentID = parentID
         self.isSmart = isSmart
+        self.isManaged = isManaged
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, isFolder, parentID, isSmart, isManaged
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        name = try container.decode(String.self, forKey: .name)
+        isFolder = try container.decode(Bool.self, forKey: .isFolder)
+        parentID = try container.decodeIfPresent(String.self, forKey: .parentID)
+        isSmart = try container.decode(Bool.self, forKey: .isSmart)
+        isManaged = try container.decodeIfPresent(Bool.self, forKey: .isManaged) ?? false
     }
 }
 
@@ -80,6 +104,12 @@ public protocol MusicLibraryBrowsing: AnyObject, Sendable {
     func prepareMusicInBackground() async throws
     func loadPlaylists() async throws -> [MusicLibraryPlaylist]
     func loadTracks(in source: MusicLibrarySource, offset: Int, limit: Int) async throws -> MusicLibraryTrackPage
+    /// 读取指定来源的全部曲目 persistent ID 列表，供上层增量对比；不支持时返回 nil 回退全量读取。
+    func loadTrackPersistentIDs(in source: MusicLibrarySource) async throws -> [String]?
+    /// 按指定 persistent ID 集合从对应来源读取匹配的曲目元数据。
+    func loadTracks(byPersistentIDs persistentIDs: [String], in source: MusicLibrarySource) async throws -> [MusicLibraryTrack]
+    /// 清理应用建立的托管播放列表，跳过当前正在播放的上下文并返回清理统计。
+    func clearManagedPlaybackPlaylists() async throws -> MusicManagedPlaylistCleanupSummary
     /// Music 正在播放的资料库/歌单来源；无法可靠识别时为 nil，不代表系统待播顺序。
     func currentPlaybackSource() async throws -> MusicLibrarySource?
     /// 在已有歌单上下文中点播，不修改该歌单。
@@ -109,6 +139,13 @@ public protocol MusicLibraryBrowsing: AnyObject, Sendable {
 }
 
 public extension MusicLibraryBrowsing {
+    func loadTrackPersistentIDs(in source: MusicLibrarySource) async throws -> [String]? { nil }
+    func loadTracks(byPersistentIDs persistentIDs: [String], in source: MusicLibrarySource) async throws -> [MusicLibraryTrack] {
+        throw MusicLibraryError.unsupported
+    }
+    func clearManagedPlaybackPlaylists() async throws -> MusicManagedPlaylistCleanupSummary {
+        MusicManagedPlaylistCleanupSummary(removedCount: 0, skippedPlayingCount: 0)
+    }
     func playTracks(_ trackRefs: [String], startingAt trackRef: String, in source: MusicLibrarySource,
                     shuffleEnabled: Bool?) async throws { throw MusicLibraryError.unsupported }
     func shuffleTracks(_ trackRefs: [String], in source: MusicLibrarySource) async throws { throw MusicLibraryError.unsupported }

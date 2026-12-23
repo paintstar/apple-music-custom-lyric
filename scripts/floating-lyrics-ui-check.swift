@@ -126,12 +126,19 @@ private struct FloatingLyricsUICheck {
             || ProcessInfo.processInfo.environment["SHIN_FLOATING_SETTINGS_SYNC_INTERACTIVE"] == "1"
         if !typographyOnly {
             try await checkProjection(store: store, fixture: fixture)
+            checkSettingsNormalizationAndParentheses()
+            checkOverlapLayoutPolicy()
+            checkSlotStickinessEdgeCases()
+            try await checkDisplayTranslationFilter(store: store)
             checkGeometry()
             checkResizeGeometry()
             checkUnlockHover()
         }
         try await checkWindowAndLifecycle(store: store, directory: directory, fixture: fixture,
                                           defaults: defaults, typographyOnly: typographyOnly)
+        if !typographyOnly {
+            try await checkCornerCompanionKaraokeAndLockedBackdrop(store: store, directory: directory)
+        }
     }
 
     @MainActor private static func eventually(_ message: @autoclosure () -> String, _ predicate: () -> Bool) async throws {
@@ -255,6 +262,624 @@ private struct FloatingLyricsUICheck {
         }
     }
 
+    @MainActor private static func checkSettingsNormalizationAndParentheses() {
+        precondition(FloatingLyricsSettings.defaultOverlapMode == .cornerCompanion)
+        precondition(FloatingLyricsSettings.normalizedOverlapMode("") == .cornerCompanion)
+        precondition(FloatingLyricsSettings.normalizedOverlapMode("invalid") == .cornerCompanion)
+        precondition(FloatingLyricsSettings.normalizedOverlapMode("adaptive") == .cornerCompanion,
+                     "旧偏好 adaptive 应平滑迁移到 cornerCompanion")
+        precondition(FloatingLyricsSettings.normalizedOverlapMode("sideBySide") == .fixedSplit,
+                     "旧偏好 sideBySide 应平滑迁移到 fixedSplit")
+        precondition(FloatingLyricsSettings.normalizedOverlapMode("cornerCompanion") == .cornerCompanion)
+        precondition(FloatingLyricsSettings.normalizedOverlapMode("fixedSplit") == .fixedSplit)
+        precondition(FloatingLyricsSettings.normalizedOverlapMode("singleLine") == .singleLine)
+        precondition(FloatingLyricsSettings.normalizedOverlapMode("compactMultiLine") == .compactMultiLine)
+
+        precondition(FloatingLyricsSettings.defaultBackdropOpacity == 0)
+        precondition(FloatingLyricsSettings.normalizedBackdropOpacity(.nan) == 0)
+        precondition(FloatingLyricsSettings.normalizedBackdropOpacity(.infinity) == 0)
+        precondition(FloatingLyricsSettings.normalizedBackdropOpacity(-0.3) == 0)
+        precondition(FloatingLyricsSettings.normalizedBackdropOpacity(0.95) == 0.65)
+        precondition(abs(FloatingLyricsSettings.normalizedBackdropOpacity(0.35) - 0.35) < 0.0001)
+        precondition(FloatingLyricsSettings.backdropOpacityLabel(0) == "悬浮歌词背景底衬：0%（透明）")
+        precondition(FloatingLyricsSettings.backdropOpacityLabel(0.25) == "悬浮歌词背景底衬：25%")
+
+        for enclosed in ["(soft echo)", "（轻轻和声）", "((nested echo))", " ( spaced ) ", "(10 20 30%)"] {
+            precondition(FloatingLyricsLayoutPolicy.isFullyEnclosedInParentheses(enclosed),
+                         "合法整行括号和声应识别：\(enclosed)")
+        }
+        for rejected in [
+            "(a) (b)", "(oh) yeah", "()", "（）", "（   ）", "(())", "(( ))", "（（））",
+            "(unclosed", "plain line", "(a))", "a (b)"
+        ] {
+            precondition(!FloatingLyricsLayoutPolicy.isFullyEnclosedInParentheses(rejected),
+                         "非整行单一括号文本应拒绝：\(rejected)")
+        }
+        precondition(KaraokeLineStyle.kernRange(in: "") == nil && KaraokeLineStyle.kernRange(in: "A") == nil)
+        precondition(KaraokeLineStyle.kernRange(in: "echo") == NSRange(location: 0, length: 3),
+                     "尾随 .kern 应只施加在末尾组合字符之前")
+        print("PASS 悬浮设置重叠模式/底衬透明度归一化边界、嵌套空括号拒绝与尾随字距范围")
+    }
+
+    @MainActor private static func checkOverlapLayoutPolicy() {
+        let shortMain = FloatingLyricsPresentation.Line(
+            id: UUID(), startMs: 10_000, endMs: 16_000,
+            text: "Walk beside the quiet river tonight",
+            translation: "今晚沿着安静的河流慢慢前行",
+            hasWordSpans: true, isBackground: false
+        )
+        let longMain = FloatingLyricsPresentation.Line(
+            id: UUID(), startMs: 10_000, endMs: 16_000,
+            text: "Walk beside the quiet river where paper lanterns drift across the evening breeze",
+            translation: "沿着安静的河流前行，纸灯在晚风里缓缓漂远",
+            hasWordSpans: true, isBackground: false
+        )
+        let parenEcho = FloatingLyricsPresentation.Line(
+            id: UUID(), startMs: 12_000, endMs: 17_500,
+            text: "(echo 20 45%)",
+            hasWordSpans: false, isBackground: false
+        )
+        let nextMain = FloatingLyricsPresentation.Line(
+            id: UUID(), startMs: 18_000, endMs: 22_000,
+            text: "Morning bells wake every window along the harbor lane",
+            translation: "晨钟唤醒港湾小巷里的每一扇窗",
+            hasWordSpans: false, isBackground: false
+        )
+        let nestedInsert = FloatingLyricsPresentation.Line(
+            id: UUID(), startMs: 12_000, endMs: 14_000,
+            text: "Quiet harbor bell",
+            hasWordSpans: false, isBackground: false
+        )
+        let handoverMain = FloatingLyricsPresentation.Line(
+            id: UUID(), startMs: 14_000, endMs: 18_000,
+            text: "New morning light across the bridge",
+            hasWordSpans: false, isBackground: false
+        )
+        let sameStart1 = FloatingLyricsPresentation.Line(
+            id: UUID(), startMs: 1_000,
+            text: "First simultaneous main lyric across the quiet lantern harbor",
+            translation: "第一句同时出现的原创主歌词",
+            isBackground: false
+        )
+        let sameStart2 = FloatingLyricsPresentation.Line(
+            id: UUID(), startMs: 1_000,
+            text: "Second simultaneous main lyric beside the stone bridge",
+            translation: "第二句同时出现的原创主歌词",
+            isBackground: false
+        )
+
+        func metrics(
+            width: CGFloat = 600, height: CGFloat = 180, mode: FloatingLyricsOverlapMode = .cornerCompanion
+        ) -> FloatingLyricsLayoutPolicy.Metrics {
+            FloatingLyricsLayoutPolicy.Metrics(
+                availableSize: CGSize(width: width, height: height),
+                originalFontSize: 26, pronunciationFontSize: 16, translationFontSize: 17,
+                characterSpacing: 0, overlapMode: mode, karaokeHighlightEnabled: true
+            )
+        }
+
+        // 1. 完整 4 帧零闪烁时序：[Main] -> [Main, "(echo)"] -> ["(echo)"] -> [NextMain]
+        let memory = FloatingLyricsSlotMemory()
+        let s1 = memory.step(lines: [shortMain], mode: .cornerCompanion)
+        let f1 = FloatingLyricsLayoutPolicy.resolve(lines: [shortMain], slotState: s1, metrics: metrics(height: 120))
+        precondition(f1.arrangement == .stacked && f1.contentScale == 1.0
+                     && f1.mainLines.map(\.id) == [shortMain.id] && f1.cornerLine == nil,
+                     "帧 1：单主句应在主舞台 1.0x 居中，角落为空")
+
+        let s2 = memory.step(lines: [shortMain, parenEcho], mode: .cornerCompanion)
+        let f2 = FloatingLyricsLayoutPolicy.resolve(lines: [shortMain, parenEcho], slotState: s2, metrics: metrics(height: 120))
+        precondition(f2.arrangement == .stacked && f2.contentScale == 1.0
+                     && f2.mainLines.map(\.id) == [shortMain.id] && f2.cornerLine?.id == parenEcho.id,
+                     "帧 2：伴唱重叠进入时主舞台保持 1.0x 不变，伴唱进入右下角")
+        precondition(f2.topPadding == f1.topPadding && f2.bottomPadding == f1.bottomPadding,
+                     "伴唱进入不得改动主舞台留白引发跳动")
+
+        // 60/120Hz 幂等快路径
+        let s2Repeat = memory.step(lines: [shortMain, parenEcho], mode: .cornerCompanion)
+        precondition(s2Repeat == s2, "同活跃行集合与同模式必须走 60/120Hz 幂等快路径")
+
+        // 帧 3：主句结束仅剩伴唱 -> 伴唱原地留在角落唱完，绝不弹回居中
+        let s3 = memory.step(lines: [parenEcho], mode: .cornerCompanion)
+        let f3 = FloatingLyricsLayoutPolicy.resolve(lines: [parenEcho], slotState: s3, metrics: metrics(height: 120))
+        precondition(f3.mainLines.isEmpty && f3.cornerLine?.id == parenEcho.id,
+                     "帧 3：主句结束后角落伴唱必须原地粘性唱完，绝不弹回正中")
+
+        // 帧 4：新主句进入 -> 主舞台显示新主句，角落清空
+        let s4 = memory.step(lines: [nextMain], mode: .cornerCompanion)
+        let f4 = FloatingLyricsLayoutPolicy.resolve(lines: [nextMain], slotState: s4, metrics: metrics(height: 120))
+        precondition(f4.mainLines.map(\.id) == [nextMain.id] && f4.cornerLine == nil,
+                     "帧 4：新主句进入后主舞台切为新主句，角落清空")
+
+        // 2. 嵌套主句插话：MainA(10..16) + Insert(12..14) -> Insert 进角落，MainA 稳居主舞台
+        memory.reset()
+        _ = memory.step(lines: [shortMain], mode: .cornerCompanion)
+        let nestedState = memory.step(lines: [shortMain, nestedInsert], mode: .cornerCompanion)
+        precondition(nestedState.mainLineIds == [shortMain.id] && nestedState.cornerLineId == nestedInsert.id,
+                     "严格嵌套在主句时段内的插话副句应路由进角落槽，保持主句不动")
+        let afterNested = memory.step(lines: [shortMain], mode: .cornerCompanion)
+        precondition(afterNested.mainLineIds == [shortMain.id] && afterNested.cornerLineId == nil)
+
+        // 3. 错峰接棒主句：MainA(10..16) + MainB(14..18) -> MainB 接棒主舞台，不踢 MainA 进角落
+        memory.reset()
+        _ = memory.step(lines: [shortMain], mode: .cornerCompanion)
+        let handoverState = memory.step(lines: [shortMain, handoverMain], mode: .cornerCompanion)
+        precondition(handoverState.mainLineIds == [handoverMain.id] && handoverState.cornerLineId == nil,
+                     "错峰接棒主句应由新主句接替主舞台，绝不把已在主舞台的旧主句踢进角落")
+
+        // 4. 独立括号句：无重叠时居中 0.84x；新主句进来后自然退场不跳角落
+        memory.reset()
+        let soloBg = FloatingLyricsPresentation.Line(id: UUID(), startMs: 5_000, text: "(solo lantern echo)")
+        let soloBgState = memory.step(lines: [soloBg], mode: .cornerCompanion)
+        let soloBgLayout = FloatingLyricsLayoutPolicy.resolve(lines: [soloBg], slotState: soloBgState, metrics: metrics(height: 180))
+        precondition(soloBgLayout.mainLines.map(\.id) == [soloBg.id]
+                     && soloBgLayout.cornerLine == nil
+                     && soloBgLayout.mainLines[0].isVisualBackground
+                     && soloBgLayout.mainLines[0].fontScaleMultiplier == FloatingLyricsLayoutPolicy.backgroundVocalScale,
+                     "无重叠独立括号句应居中 0.84x 展示，不强塞角落")
+        let soloBgReplaced = memory.step(lines: [soloBg, shortMain], mode: .cornerCompanion)
+        precondition(soloBgReplaced.mainLineIds == [shortMain.id] && soloBgReplaced.cornerLineId == nil,
+                     "曾在主舞台的独立括号句遇到新主句时应自然退场，绝不跳去角落")
+
+        // 5. 同起多主句块 + 背景和声 & 1 主 2 和声 parentLineId 优先
+        let duetEcho = FloatingLyricsPresentation.Line(id: UUID(), startMs: 1_500, text: "(soft duet echo)")
+        let trioState = FloatingLyricsLayoutPolicy.stepSlotState(
+            previous: .empty, lines: [sameStart1, sameStart2, duetEcho], mode: .cornerCompanion
+        )
+        precondition(trioState.mainLineIds == [sameStart1.id, sameStart2.id] && trioState.cornerLineId == duetEcho.id,
+                     "同起双主句应完整留在主舞台，背景和声进角落槽")
+
+        let unrelatedEcho = FloatingLyricsPresentation.Line(
+            id: UUID(), startMs: 11_800, text: "(unrelated later echo)", isBackground: true, parentLineId: UUID()
+        )
+        let childEcho = FloatingLyricsPresentation.Line(
+            id: UUID(), startMs: 10_500, text: "(linked child echo)", isBackground: true, parentLineId: shortMain.id
+        )
+        let parentState = FloatingLyricsLayoutPolicy.stepSlotState(
+            previous: .empty, lines: [shortMain, unrelatedEcho, childEcho], mode: .cornerCompanion
+        )
+        precondition(parentState.mainLineIds == [shortMain.id] && parentState.cornerLineId == childEcho.id,
+                     "一主两和声应优先命中 parentLineId == main.id")
+
+        // 6. fixedSplit 全程固定双槽（单句、双句、粘性收尾均恒定列宽与 1.0x，不跳回居中）
+        let splitMem = FloatingLyricsSlotMemory()
+        let sp1 = FloatingLyricsLayoutPolicy.resolve(
+            lines: [shortMain], slotState: splitMem.step(lines: [shortMain], mode: .fixedSplit),
+            metrics: metrics(width: 680, height: 150, mode: .fixedSplit)
+        )
+        let sp2 = FloatingLyricsLayoutPolicy.resolve(
+            lines: [shortMain, parenEcho], slotState: splitMem.step(lines: [shortMain, parenEcho], mode: .fixedSplit),
+            metrics: metrics(width: 680, height: 150, mode: .fixedSplit)
+        )
+        let sp3 = FloatingLyricsLayoutPolicy.resolve(
+            lines: [parenEcho], slotState: splitMem.step(lines: [parenEcho], mode: .fixedSplit),
+            metrics: metrics(width: 680, height: 150, mode: .fixedSplit)
+        )
+        guard case let .fixedSplit(l1, r1W, g1) = sp1.arrangement else { preconditionFailure("fixedSplit 单句也必须保持双槽框架") }
+        precondition(sp2.arrangement == .fixedSplit(leftWidth: l1, rightWidth: r1W, columnGap: g1)
+                     && sp3.arrangement == .fixedSplit(leftWidth: l1, rightWidth: r1W, columnGap: g1),
+                     "fixedSplit 单句/双句/粘性收尾列宽必须全程恒定不变")
+        precondition(sp1.contentScale == 1.0 && sp2.contentScale == 1.0 && sp3.contentScale == 1.0)
+        precondition(sp1.mainLines.map(\.id) == [shortMain.id] && sp1.cornerLine == nil)
+        precondition(sp2.mainLines.map(\.id) == [shortMain.id] && sp2.cornerLine?.id == parenEcho.id)
+        precondition(sp3.mainLines.isEmpty && sp3.cornerLine?.id == parenEcho.id,
+                     "fixedSplit 右槽伴唱主句结束后应留在右槽唱完")
+        let splitNarrow = FloatingLyricsLayoutPolicy.resolve(
+            lines: [shortMain, parenEcho], metrics: metrics(width: 320, height: 150, mode: .fixedSplit)
+        )
+        precondition(splitNarrow.arrangement == .stacked && splitNarrow.cornerLine == nil,
+                     "fixedSplit 极窄窗口（< 360pt）应平滑回退单列")
+
+        // 7. singleLine 与 compactMultiLine 模式
+        let singleRes = FloatingLyricsLayoutPolicy.resolve(
+            lines: [shortMain, parenEcho], metrics: metrics(width: 720, height: 260, mode: .singleLine)
+        )
+        precondition(singleRes.arrangement == .stacked && singleRes.mainLines.map(\.id) == [shortMain.id]
+                     && singleRes.cornerLine == nil && singleRes.contentScale == 1.0)
+
+        let compactTight = FloatingLyricsLayoutPolicy.resolve(
+            lines: [longMain, parenEcho], metrics: metrics(width: 600, height: 120, mode: .compactMultiLine)
+        )
+        precondition(compactTight.arrangement == .stacked && compactTight.mainLines.map(\.id) == [longMain.id, parenEcho.id]
+                     && compactTight.contentScale < 1.0
+                     && compactTight.contentScale >= FloatingLyricsLayoutPolicy.minimumCompactContentScale,
+                     "compactMultiLine 紧凑高度应保留上下双行并合法微缩")
+        let compactTall = FloatingLyricsLayoutPolicy.resolve(
+            lines: [longMain, parenEcho], metrics: metrics(width: 600, height: 260, mode: .compactMultiLine)
+        )
+        precondition(compactTall.arrangement == .stacked && compactTall.mainLines.map(\.id) == [longMain.id, parenEcho.id]
+                     && compactTall.contentScale == 1.0)
+
+        // 8. 工具条避让（常规 180pt >= 34、辅助功能常驻 >= 36、紧凑溢出 >= 34）、CacheKey/floor 与动态帧缓存穿透
+        precondition(soloBgLayout.topPadding >= 34, "常规 180pt 窗顶距应 >= 34pt 避开悬停工具条")
+        var a11yMetrics = metrics(width: 600, height: 120, mode: .cornerCompanion)
+        a11yMetrics.reservesToolbarSpace = true
+        precondition(FloatingLyricsLayoutPolicy.resolve(lines: [shortMain], metrics: a11yMetrics).topPadding >= 36,
+                     "辅助功能常驻工具条在紧凑窗也须保证 topPadding >= 36pt")
+        precondition(FloatingLyricsLayoutPolicy.resolve(lines: [longMain], metrics: metrics(width: 300, height: 120)).topPadding >= 34,
+                     "紧凑窗内容溢出时顶距应补足 >= 34pt 避开悬停工具条")
+
+        let karaokeStyle = KaraokeLineStyle.floatingLyrics(
+            fontSize: 26, weight: .semibold, characterSpacing: 0, lineSpacing: 3, isBackground: false, alignment: .left
+        )
+        precondition(karaokeStyle.alignment == .left && f1.topPadding >= karaokeStyle.shadowPadding
+                     && f1.bottomPadding >= karaokeStyle.shadowPadding)
+
+        var cacheMetrics = metrics(width: 600.4, height: 180.6, mode: .fixedSplit)
+        let resolvedFrac = FloatingLyricsLayoutPolicy.resolve(lines: [shortMain, parenEcho], metrics: cacheMetrics)
+        guard case let .fixedSplit(fracL, fracR, fracGap) = resolvedFrac.arrangement else {
+            preconditionFailure("小数宽度 fixedSplit 应正常分栏")
+        }
+        precondition(fracL + fracR + fracGap <= floor(cacheMetrics.availableSize.width) - cacheMetrics.horizontalPadding * 2 + 0.01,
+                     "floor 量化后的列宽之和绝不得超过容器可用宽度")
+        cacheMetrics.horizontalPadding = 40
+        let resolvedPad = FloatingLyricsLayoutPolicy.resolve(lines: [shortMain, parenEcho], metrics: cacheMetrics)
+        guard case let .fixedSplit(padL, padR, padGap) = resolvedPad.arrangement else { preconditionFailure("修改 padding 应正常分栏") }
+        precondition(padL + padR + padGap < fracL + fracR + fracGap - 20, "CacheKey 必须区分 horizontalPadding")
+
+        var spacingMetrics = metrics(width: 600, height: 260, mode: .cornerCompanion)
+        spacingMetrics.defaultGroupSpacing = 20
+        precondition(FloatingLyricsLayoutPolicy.resolve(lines: [sameStart1, sameStart2], metrics: spacingMetrics).groupSpacing == 20,
+                     "CacheKey 必须区分 defaultGroupSpacing")
+
+        let frame1Line = FloatingLyricsPresentation.Line(
+            id: longMain.id, startMs: longMain.startMs, text: longMain.text, translation: longMain.translation,
+            wordProgresses: [LyricsWordProgress(utf16Location: 0, utf16Length: 4,
+                                                effectiveStartMs: 10_000, effectiveEndMs: 10_500, progress: 0.2)],
+            visualPositionMs: 10_100, hasWordSpans: true, isBackground: false
+        )
+        let frame2Line = FloatingLyricsPresentation.Line(
+            id: longMain.id, startMs: longMain.startMs, text: longMain.text, translation: longMain.translation,
+            wordProgresses: [LyricsWordProgress(utf16Location: 0, utf16Length: 4,
+                                                effectiveStartMs: 10_000, effectiveEndMs: 10_500, progress: 0.9)],
+            visualPositionMs: 10_450, hasWordSpans: true, isBackground: false
+        )
+        let r1 = FloatingLyricsLayoutPolicy.resolve(lines: [frame1Line], metrics: metrics(height: 180))
+        let r2 = FloatingLyricsLayoutPolicy.resolve(lines: [frame2Line], metrics: metrics(height: 180))
+        precondition(r1.mainLines[0].line.visualPositionMs == 10_100
+                     && r2.mainLines[0].line.visualPositionMs == 10_450
+                     && r2.mainLines[0].line.wordProgresses?.first?.progress == 0.9,
+                     "命中排版缓存不得冻结逐帧 wordProgresses 与 visualPositionMs")
+        print("PASS 零闪烁四帧时序粘性、嵌套/接棒/独立括号句、固定双槽、四档模式、工具条避让与动态帧穿透")
+    }
+
+    @MainActor private static func checkSlotStickinessEdgeCases() {
+        let mainA = FloatingLyricsPresentation.Line(
+            id: UUID(), startMs: 10_000, endMs: 16_000, text: "First staggered verse along the stream"
+        )
+        let mainB = FloatingLyricsPresentation.Line(
+            id: UUID(), startMs: 14_000, endMs: 18_000, text: "Second staggered verse across the hill"
+        )
+        let echoA = FloatingLyricsPresentation.Line(
+            id: UUID(), startMs: 12_000, endMs: 17_500, text: "(soft stream echo)"
+        )
+
+        // 1. 外部回跳/前跳/身份切换/显式 seek 触发 FloatingLyricsSlotMemory 复位 + 回跳不误踢 MainA 进角落
+        let mem = FloatingLyricsSlotMemory()
+        _ = mem.step(lines: [mainA], mode: .cornerCompanion, identity: "t1:1", playbackMs: 10_500)
+        let overlapped = mem.step(lines: [mainA, echoA], mode: .cornerCompanion, identity: "t1:1", playbackMs: 12_500)
+        precondition(overlapped.cornerLineId == echoA.id)
+        let afterBackJump = mem.step(lines: [echoA], mode: .cornerCompanion, identity: "t1:1", playbackMs: 11_000)
+        precondition(afterBackJump.mainLineIds == [echoA.id] && afterBackJump.cornerLineId == nil,
+                     "外部反向跳变（< prev - 500ms）应同步复位槽位记忆")
+
+        mem.reset()
+        _ = mem.step(lines: [mainA], mode: .cornerCompanion, identity: "t1:1", playbackMs: 10_500)
+        _ = mem.step(lines: [mainA, echoA], mode: .cornerCompanion, identity: "t1:1", playbackMs: 12_500)
+        let afterFwdJump = mem.step(lines: [echoA], mode: .cornerCompanion, identity: "t1:1", playbackMs: 17_000)
+        precondition(afterFwdJump.mainLineIds == [echoA.id] && afterFwdJump.cornerLineId == nil,
+                     "外部前向大跳变（> prev + 4000ms）应同步复位槽位记忆")
+
+        mem.reset()
+        _ = mem.step(lines: [mainA], mode: .cornerCompanion, identity: "t1:1", playbackMs: 10_500)
+        _ = mem.step(lines: [mainA, echoA], mode: .cornerCompanion, identity: "t1:1", playbackMs: 12_500)
+        let afterIdentityChange = mem.step(lines: [echoA], mode: .cornerCompanion, identity: "t1:2", playbackMs: 12_800)
+        precondition(afterIdentityChange.mainLineIds == [echoA.id] && afterIdentityChange.cornerLineId == nil,
+                     "曲目或文档 revision 身份变化应同步复位槽位记忆")
+
+        mem.reset()
+        _ = mem.step(lines: [mainA], mode: .cornerCompanion, identity: "t1:1", playbackMs: 10_500)
+        _ = mem.step(lines: [mainA, echoA], mode: .cornerCompanion, identity: "t1:1", playbackMs: 12_500)
+        let afterSeeking = mem.step(lines: [echoA], mode: .cornerCompanion, identity: "t1:1", playbackMs: 12_800, isSeeking: true)
+        precondition(afterSeeking.mainLineIds == [echoA.id] && afterSeeking.cornerLineId == nil,
+                     "显式 isSeeking 应同步复位槽位记忆")
+
+        let priorMainB = FloatingLyricsSlotState(
+            activeLineIds: [mainB.id], mainLineIds: [mainB.id], cornerLineId: nil, mode: .cornerCompanion
+        )
+        let rewindOverlap = FloatingLyricsLayoutPolicy.stepSlotState(
+            previous: priorMainB, lines: [mainA, mainB], mode: .cornerCompanion
+        )
+        precondition(rewindOverlap.mainLineIds == [mainB.id] && rewindOverlap.cornerLineId == nil,
+                     "priorMainIds={MainB} 回跳重叠时绝不得把更早起唱的 MainA 误判为嵌套踢进角落")
+
+        // 2. 连续切句（priorMainIds 非空）同帧入场 OuterMain + NestedInsert
+        let prevMain = FloatingLyricsPresentation.Line(id: UUID(), startMs: 4_000, endMs: 9_800, text: "Previous harbor line")
+        let outerMain = FloatingLyricsPresentation.Line(id: UUID(), startMs: 10_000, endMs: 16_000, text: "Outer melody line")
+        let earlyInsert = FloatingLyricsPresentation.Line(id: UUID(), startMs: 10_150, endMs: 13_000, text: "Quick inner chime")
+        let prevState = FloatingLyricsLayoutPolicy.stepSlotState(previous: .empty, lines: [prevMain], mode: .cornerCompanion)
+        let continuousNested = FloatingLyricsLayoutPolicy.stepSlotState(
+            previous: prevState, lines: [outerMain, earlyInsert], mode: .cornerCompanion
+        )
+        precondition(continuousNested.mainLineIds == [outerMain.id] && continuousNested.cornerLineId == earlyInsert.id,
+                     "连续切句同帧入场 OuterMain + NestedInsert 应识别包络并将插话路由进角落")
+
+        // 3. 长独立括号句 retiredBgIds：被主句取代后既不闪进角落，也不在主句先结束时残尾复活
+        let longSoloBg = FloatingLyricsPresentation.Line(id: UUID(), startMs: 10_000, endMs: 18_000, text: "(long valley wind)")
+        let main1 = FloatingLyricsPresentation.Line(id: UUID(), startMs: 12_000, endMs: 16_000, text: "First valley melody")
+        let main2 = FloatingLyricsPresentation.Line(id: UUID(), startMs: 14_000, endMs: 17_000, text: "Second valley melody")
+        let bg1 = FloatingLyricsLayoutPolicy.stepSlotState(previous: .empty, lines: [longSoloBg], mode: .cornerCompanion)
+        precondition(bg1.mainLineIds == [longSoloBg.id] && bg1.retiredBgIds.isEmpty)
+        let bg2 = FloatingLyricsLayoutPolicy.stepSlotState(previous: bg1, lines: [longSoloBg, main1], mode: .cornerCompanion)
+        precondition(bg2.mainLineIds == [main1.id] && bg2.cornerLineId == nil && bg2.retiredBgIds == [longSoloBg.id],
+                     "被主句取代的独立括号句应登记入 retiredBgIds")
+        let bg3Switch = FloatingLyricsLayoutPolicy.stepSlotState(previous: bg2, lines: [longSoloBg, main2], mode: .cornerCompanion)
+        precondition(bg3Switch.mainLineIds == [main2.id] && bg3Switch.cornerLineId == nil && bg3Switch.retiredBgIds == [longSoloBg.id],
+                     "切到 Main2 时已退场括号句绝不得闪进角落")
+        let bg3Residue = FloatingLyricsLayoutPolicy.stepSlotState(previous: bg2, lines: [longSoloBg], mode: .cornerCompanion)
+        precondition(bg3Residue.mainLineIds.isEmpty && bg3Residue.cornerLineId == nil && bg3Residue.retiredBgIds == [longSoloBg.id],
+                     "Main1 先结束仅剩已退场括号句残尾时，不得复活回主舞台")
+
+        // 4. OldMain 重叠同起双主句 Duet1/Duet2 整组保留 + 双主句中途嵌套插话不踢出 Duet1
+        let oldMain = FloatingLyricsPresentation.Line(id: UUID(), startMs: 6_000, endMs: 11_000, text: "Closing verse before duet")
+        let duet1 = FloatingLyricsPresentation.Line(id: UUID(), startMs: 10_000, endMs: 16_000, text: "First simultaneous duet")
+        let duet2 = FloatingLyricsPresentation.Line(id: UUID(), startMs: 10_000, endMs: 16_000, text: "Second simultaneous duet")
+        let duetInsert = FloatingLyricsPresentation.Line(id: UUID(), startMs: 12_000, endMs: 14_000, text: "Spoken duet aside")
+        let d1 = FloatingLyricsLayoutPolicy.stepSlotState(previous: .empty, lines: [oldMain], mode: .cornerCompanion)
+        let d2 = FloatingLyricsLayoutPolicy.stepSlotState(previous: d1, lines: [oldMain, duet1, duet2], mode: .cornerCompanion)
+        precondition(d2.mainLineIds == [duet1.id, duet2.id] && d2.cornerLineId == nil,
+                     "旧主句尾音重叠同起双主句时应整组保留 [Duet1, Duet2]")
+        let d3 = FloatingLyricsLayoutPolicy.stepSlotState(previous: d2, lines: [duet1, duet2, duetInsert], mode: .cornerCompanion)
+        precondition(d3.mainLineIds == [duet1.id, duet2.id] && d3.cornerLineId == duetInsert.id,
+                     "同起双主句中途出现严格嵌套插话时应整组留在主舞台、插话进角落")
+
+        // 5. measureSingleLineWidth 有界缓存一致性与淘汰安全
+        let wA = FloatingLyricsLayoutPolicy.measureSingleLineWidth("(soft echo)", fontSize: 18, weight: .medium, characterSpacing: 0)
+        let wB = FloatingLyricsLayoutPolicy.measureSingleLineWidth("(soft echo)", fontSize: 18, weight: .medium, characterSpacing: 0)
+        let wWider = FloatingLyricsLayoutPolicy.measureSingleLineWidth("(soft echo)", fontSize: 22, weight: .medium, characterSpacing: 2)
+        precondition(wA > 10 && wA == wB && wWider > wA, "单行自然宽缓存应命中一致并区分字号/字距")
+        for idx in 0..<40 {
+            _ = FloatingLyricsLayoutPolicy.measureSingleLineWidth("(echo \(idx))", fontSize: 18, weight: .medium, characterSpacing: 0)
+        }
+        print("PASS 槽位记忆外部跳变复位、连续切句包络、已退场括号句防复活、同起双主句整组保留与单行宽缓存")
+    }
+
+    @MainActor private static func checkDisplayTranslationFilter(store: GRDBLyricsStore) async throws {
+        let identicalImported = LyricLine(
+            startMs: 2_000,
+            text: "(lantern breeze)",
+            translations: ["zh-Hans": Translation(text: "（lantern breeze）", source: .imported)]
+        )
+        let identicalManual = LyricLine(
+            startMs: 2_000,
+            text: "quiet river",
+            translations: ["zh-Hans": Translation(text: "quiet river", source: .manual)]
+        )
+        let normalImported = LyricLine(
+            startMs: 2_000,
+            text: "warm wind",
+            translations: ["zh-Hans": Translation(text: "暖风轻拂", source: .imported)]
+        )
+        precondition(LyricsDisplayTranslationFilter.visibleTranslation(for: identicalImported, showsTranslations: true) == nil,
+                     "与原文实质相同的导入译文应隐藏")
+        precondition(LyricsDisplayTranslationFilter.visibleTranslation(for: identicalManual, showsTranslations: true)?.text == "quiet river",
+                     "与原文相同的人工译文应保留")
+        precondition(LyricsDisplayTranslationFilter.visibleTranslation(for: normalImported, showsTranslations: true)?.text == "暖风轻拂",
+                     "正常导入译文应保留")
+        precondition(LyricsDisplayTranslationFilter.visibleTranslation(for: normalImported, showsTranslations: false) == nil,
+                     "关闭译文时应隐藏全部译文")
+
+        let doc = LyricDocument(sourceLanguage: "en", lines: [identicalImported, identicalManual, normalImported])
+        let trackKey = SongBinding.trackKey(persistentID: "A000000000000099")
+        try await store.save(document: doc, binding: SongBinding(persistentID: "A000000000000099", lyricDocumentId: doc.id))
+
+        let panel = LyricsPanelModel(store: store)
+        let coordinator = PlaybackLyricsCoordinator(onDisplayChange: { _ in })
+        let snapshot = PlaybackSnapshot(
+            trackEpoch: 11, title: "原创过滤测试", positionMs: 2_200, durationMs: 20_000,
+            status: .playing, seq: 1, sessionEpoch: 1, trackRef: trackKey
+        )
+        coordinator.update(snapshot: snapshot)
+        panel.attach(coordinator: coordinator)
+        await panel.refresh(trackKey: trackKey, trackEpoch: snapshot.trackEpoch)
+        guard case let .current(lines) = FloatingLyricsPresentation.resolve(
+            snapshot: snapshot, panel: panel, display: coordinator.currentDisplay(), showsTranslations: true
+        ) else {
+            preconditionFailure("译文过滤检查应解析出三行当前歌词")
+        }
+        precondition(lines.count == 3 && lines[0].startMs == 2_000)
+        precondition(lines[0].translation == nil, "浮窗投影应隐藏与原文相同的导入译文")
+        precondition(lines[1].translation == "quiet river", "浮窗投影应保留人工译文")
+        precondition(lines[2].translation == "暖风轻拂", "浮窗投影应保留正常导入译文")
+
+        let layout = LyricsTextLayout()
+        layout.rebuild(document: doc, typography: LyricsTypography(lineSize: 26, pronunciationSize: 16, translationSize: 15),
+                       showTranslations: true)
+        precondition(layout.rows.count == 3)
+        precondition(layout.rows[0].translationRange == nil, "主歌词区排版应隐藏与原文相同的导入译文")
+        precondition(layout.rows[1].translationRange != nil, "主歌词区排版应保留人工译文")
+        precondition(layout.rows[2].translationRange != nil, "主歌词区排版应保留正常导入译文")
+
+        // 携带纯空白导入译文的已打轴空行不得阻断背景和声紧贴间距（12pt）
+        let parentMain = LyricLine(startMs: 1_000, text: "Lantern floats along the river")
+        let blankWhitespaceTrans = LyricLine(
+            startMs: 1_500, text: "",
+            translations: ["zh-Hans": Translation(text: "   ", source: .imported)]
+        )
+        let attachedBg = LyricLine(startMs: 2_000, text: "(soft water echo)", isBackground: true, parentLineId: parentMain.id)
+        let trailing = LyricsTextLayout.trailingGroupSpacing(
+            at: 0, in: [parentMain, blankWhitespaceTrans, attachedBg],
+            waitingSlotLineIds: [], syntheticSlotNextLineIds: [], showTranslations: true
+        )
+        precondition(trailing == LyricsTypography.backgroundAttachmentSpacing,
+                     "纯空白导入译文的已打轴空行不应阻断背景和声紧贴间距")
+        print("PASS 展示层冗余导入译文过滤（浮窗投影、主歌词排版与背景和声紧贴间距一致）")
+    }
+
+    @MainActor private static func findKaraokeViews(_ view: NSView?) -> [KaraokeLineNSView] {
+        guard let view else { return [] }
+        var found: [KaraokeLineNSView] = []
+        if let karaoke = view as? KaraokeLineNSView { found.append(karaoke) }
+        for child in view.subviews { found.append(contentsOf: findKaraokeViews(child)) }
+        return found
+    }
+
+    @MainActor private static func checkCornerCompanionKaraokeAndLockedBackdrop(
+        store: GRDBLyricsStore, directory: URL
+    ) async throws {
+        let suite = "ShinApple.FloatingCheck.CornerCompanion.\(UUID().uuidString)"
+        let isolatedDefaults = UserDefaults(suiteName: suite)!
+        defer { isolatedDefaults.removePersistentDomain(forName: suite) }
+        isolatedDefaults.set(FloatingLyricsOverlapMode.cornerCompanion.rawValue,
+                             forKey: FloatingLyricsSettings.overlapModePreferenceKey)
+        isolatedDefaults.set(true, forKey: FloatingLyricsSettings.karaokeHighlightEnabledKey)
+        isolatedDefaults.set(0.0, forKey: FloatingLyricsSettings.backdropOpacityPreferenceKey)
+
+        let mainLine = LyricLine(
+            startMs: 1_000, text: "Lantern glow", endMs: 4_200,
+            wordSpans: [
+                LyricWordSpan(utf16Location: 0, utf16Length: 7, startMs: 1_000, endMs: 2_600),
+                LyricWordSpan(utf16Location: 8, utf16Length: 4, startMs: 2_600, endMs: 4_100)
+            ]
+        )
+        let echoLine = LyricLine(
+            startMs: 3_000, text: "(soft echo)", endMs: 5_500,
+            wordSpans: [
+                LyricWordSpan(utf16Location: 1, utf16Length: 4, startMs: 3_000, endMs: 4_200),
+                LyricWordSpan(utf16Location: 6, utf16Length: 4, startMs: 4_200, endMs: 5_400)
+            ]
+        )
+        let doc = LyricDocument(sourceLanguage: "en", lines: [mainLine, echoLine])
+        let trackKey = SongBinding.trackKey(persistentID: "A000000000000098")
+        try await store.save(document: doc, binding: SongBinding(persistentID: "A000000000000098", lyricDocumentId: doc.id))
+
+        let soloSnap = PlaybackSnapshot(
+            trackEpoch: 21, title: "原创角落伴唱", positionMs: 2_000, durationMs: 15_000,
+            status: .paused, seq: 1, sessionEpoch: 1, trackRef: trackKey
+        )
+        let player = FloatingCheckController(soloSnap)
+        let model = AppModel(isMock: true, controller: player, searchService: nil, makeLyricsDatabase: {
+            LyricsDatabase.Database(store: store, locationDescription: "角落伴唱检查库", directory: directory)
+        })
+        await model.start()
+        try await eventually("角落伴唱文档应加载就绪") { model.lyricsPanel?.currentDocumentId == doc.id }
+
+        let visible = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1_280, height: 800)
+        let controller = FloatingLyricsWindowController(defaults: isolatedDefaults, visibleFrames: { [visible] })
+        defer {
+            isolatedDefaults.set(0.0, forKey: FloatingLyricsSettings.backdropOpacityPreferenceKey)
+            controller.close()
+        }
+        controller.show(model: model)
+        guard let panel = controller.window else { preconditionFailure("角落伴唱检查缺少浮窗") }
+        var frame = panel.frame
+        frame.size = NSSize(width: 680, height: 180)
+        panel.setFrame(frame, display: true)
+
+        func contentRect(of view: KaraokeLineNSView) -> NSRect {
+            let full = view.convert(view.bounds, to: nil)
+            return full.insetBy(dx: view.shadowPadding, dy: view.shadowPadding)
+        }
+
+        // 阶段 1（2_000ms）：仅主句激活，记录主句在窗口坐标系下的水平中心 midX
+        var soloViews: [KaraokeLineNSView] = []
+        try await eventually("单主句应挂载一个有效 KaraokeLineNSView") {
+            panel.contentView?.layoutSubtreeIfNeeded()
+            soloViews = findKaraokeViews(panel.contentView)
+            return soloViews.count == 1 && soloViews[0].bounds.width > 10 && soloViews[0].bounds.height > 10
+        }
+        let soloMidX = contentRect(of: soloViews[0]).midX
+
+        // 阶段 2（3_500ms）：主句与括号伴唱重叠 -> 双 KaraokeLineNSView，主句零位移，胶囊紧凑不撑满 maxWidth 且不遮挡主句下缘
+        player.publish(PlaybackSnapshot(
+            trackEpoch: 21, title: "原创角落伴唱", positionMs: 3_500, durationMs: 15_000,
+            status: .paused, seq: 2, sessionEpoch: 1, trackRef: trackKey
+        ))
+        var mountedViews: [KaraokeLineNSView] = []
+        try await eventually("角落伴唱重叠应挂载两个有效非零尺寸的 KaraokeLineNSView") {
+            panel.contentView?.layoutSubtreeIfNeeded()
+            mountedViews = findKaraokeViews(panel.contentView)
+            return mountedViews.count == 2
+                && mountedViews.allSatisfy { $0.bounds.width > 10 && $0.bounds.height > 10 }
+        }
+        let viewBoxes = mountedViews.map { (view: $0, content: contentRect(of: $0)) }.sorted { $0.content.minY > $1.content.minY }
+        let mainBox = viewBoxes[0].content
+        let cornerBox = viewBoxes[1].content
+        let stage2CornerMidX = cornerBox.midX
+        precondition(abs(mainBox.midX - soloMidX) < 1.0,
+                     "角落伴唱淡入前后主句水平中心必须保持零位移（before=\(soloMidX), after=\(mainBox.midX)）")
+        precondition(cornerBox.midX > mainBox.midX && cornerBox.maxY < mainBox.minY,
+                     "伴唱胶囊应位于右下角且顶边低于主句下缘")
+        precondition(!mainBox.intersects(cornerBox), "主句与右下角伴唱内容区不得发生重叠")
+
+        // 实测渲染位图验证紧凑胶囊真实像素宽远小于 maxWidth（杜绝 360pt 撑满黑框回归）
+        guard let contentView = panel.contentView else { preconditionFailure("缺少浮窗内容视图") }
+        let maxOverlayWidth = min(panel.frame.width * 0.48, 360)
+        var measuredCapsuleWidth: Double = 0
+        var measuredLeftOuterAlpha: Double = 1
+        try await eventually("角落伴唱胶囊应完成淡入且保持紧凑包裹文本宽度") {
+            contentView.layoutSubtreeIfNeeded()
+            panel.displayIfNeeded()
+            contentView.displayIfNeeded()
+            guard let bitmap = contentView.bitmapImageRepForCachingDisplay(in: contentView.bounds) else { return false }
+            bitmap.bitmapData?.initialize(repeating: 0, count: bitmap.bytesPerRow * bitmap.pixelsHigh)
+            contentView.cacheDisplay(in: contentView.bounds, to: bitmap)
+            let scaleX = Double(bitmap.pixelsWide) / Double(contentView.bounds.width)
+            let scaleY = Double(bitmap.pixelsHigh) / Double(contentView.bounds.height)
+            let rowY = min(bitmap.pixelsHigh - 1, max(0, Int(round((Double(panel.frame.height) - Double(cornerBox.midY)) * scaleY))))
+            let innerProbeX = min(bitmap.pixelsWide - 1, max(0, Int(round((Double(cornerBox.minX) - 6) * scaleX))))
+            let innerAlpha = Double(bitmap.colorAt(x: innerProbeX, y: rowY)?.alphaComponent ?? 0)
+            guard innerAlpha >= 0.35 else { return false }
+            let leftSearchStart = max(0, Int(round((Double(panel.frame.width) - 18 - Double(maxOverlayWidth)) * scaleX)))
+            let rightSearchEnd = min(bitmap.pixelsWide - 1, Int(round((Double(panel.frame.width) - 14) * scaleX)))
+            var firstDarkX: Int?
+            var lastDarkX: Int?
+            for px in leftSearchStart...rightSearchEnd {
+                if Double(bitmap.colorAt(x: px, y: rowY)?.alphaComponent ?? 0) >= 0.32 {
+                    if firstDarkX == nil { firstDarkX = px }
+                    lastDarkX = px
+                }
+            }
+            guard let firstX = firstDarkX, let lastX = lastDarkX else { return false }
+            measuredCapsuleWidth = Double(lastX - firstX + 1) / scaleX
+            let outerProbeX = max(0, Int(round((Double(panel.frame.width) - 18 - 220) * scaleX)))
+            measuredLeftOuterAlpha = Double(bitmap.colorAt(x: outerProbeX, y: rowY)?.alphaComponent ?? 0)
+            return true
+        }
+        precondition(measuredCapsuleWidth > Double(cornerBox.width) + 12
+                     && measuredCapsuleWidth < Double(maxOverlayWidth) - 80,
+                     "角落胶囊实测宽度（\(measuredCapsuleWidth)pt）应紧凑贴合文本且远小于上限 \(maxOverlayWidth)pt")
+        precondition(measuredLeftOuterAlpha < 0.25,
+                     "胶囊左侧空白区不得被拉宽的黑底占满（alpha=\(measuredLeftOuterAlpha)）")
+
+        // 阶段 3（4_600ms）：主句结束后仅剩 echoLine -> 必须粘性留在右下角原位唱完，绝不弹回正中 soloMidX
+        player.publish(PlaybackSnapshot(
+            trackEpoch: 21, title: "原创角落伴唱", positionMs: 4_600, durationMs: 15_000,
+            status: .paused, seq: 3, sessionEpoch: 1, trackRef: trackKey
+        ))
+        var tailViews: [KaraokeLineNSView] = []
+        try await eventually("主句结束后应仅剩伴唱 KaraokeLineNSView 留在角落") {
+            panel.contentView?.layoutSubtreeIfNeeded()
+            tailViews = findKaraokeViews(panel.contentView)
+            return tailViews.count == 1 && tailViews[0].bounds.width > 10 && tailViews[0].bounds.height > 10
+        }
+        let stage3CornerMidX = contentRect(of: tailViews[0]).midX
+        precondition(abs(stage3CornerMidX - stage2CornerMidX) < 2.0
+                     && abs(stage3CornerMidX - soloMidX) > 40.0,
+                     "主句结束后伴唱必须留在右下角原位（stage2=\(stage2CornerMidX), stage3=\(stage3CornerMidX), solo=\(soloMidX)）")
+
+        // 阶段 4：开启暗色底衬 35% 并锁定浮窗，确认仍整窗鼠标穿透且底层窗口背景透明
+        isolatedDefaults.set(0.35, forKey: FloatingLyricsSettings.backdropOpacityPreferenceKey)
+        controller.setLocked(true)
+        precondition(controller.isLocked && panel.ignoresMouseEvents && panel.backgroundColor.alphaComponent == 0,
+                     "非零底衬锁态仍须保持整窗 ignoresMouseEvents 与透明 NSWindow 底色")
+        try await eventually("非零底衬锁态仍应保持 WindowServer 鼠标穿透") {
+            let midPoint = NSPoint(x: panel.frame.midX, y: panel.frame.midY)
+            return NSWindow.windowNumber(at: midPoint, belowWindowWithWindowNumber: 0) != panel.windowNumber
+        }
+        isolatedDefaults.set(0.0, forKey: FloatingLyricsSettings.backdropOpacityPreferenceKey)
+        print("PASS 真实浮窗角落伴唱主句零位移、紧凑胶囊实测无撑满、主句结束后粘性留角与非零底衬锁态穿透")
+    }
+
     @MainActor private static func checkGeometry() {
         let screens = [NSRect(x: 0, y: 0, width: 1_280, height: 800),
                        NSRect(x: 1_280, y: -100, width: 1_920, height: 1_080)]
@@ -361,7 +986,7 @@ private struct FloatingLyricsUICheck {
             !bottomWindow.isVisible && main.isKeyWindow
         }
         main.miniaturize(nil)
-        player.publish(fixture.snapshot(position: 11_000, seq: 2))
+        player.publish(fixture.snapshot(position: 11_000, seq: 9))
         try await eventually("主窗最小化检查超时：minimized=\(main.isMiniaturized)，floatingVisible=\(panel.isVisible)，"
                              + "expectedLyrics=\(currentIDs(model) == [fixture.first.lines[3].id])") {
             main.isMiniaturized && panel.isVisible && currentIDs(model) == [fixture.first.lines[3].id]
@@ -370,7 +995,7 @@ private struct FloatingLyricsUICheck {
         main.close()
         model.lyricsPanel?.enterManualBrowsing()
         model.isLyricsEditorPresented = true
-        player.publish(fixture.snapshot(position: 1_600, status: .paused, seq: 3))
+        player.publish(fixture.snapshot(position: 1_600, status: .paused, seq: 10))
         try await eventually("主窗销毁、手动浏览和编辑挂起后浮窗仍应更新") {
             currentIDs(model) == Array(fixture.first.lines.prefix(2)).map(\.id)
         }

@@ -65,12 +65,12 @@ public final class MusicScriptPlaybackController: PlaybackController, @unchecked
     var executionGate: MusicScriptExecutionGate = MusicAppleScriptExecution.gate
     var playbackCommandQueue = MusicPlaybackCommandQueue()
     private let artworkAccess: MusicCurrentArtworkAccess
-    var playbackContext = MusicPlaybackContext()
+    var playbackContext: MusicPlaybackContext
     let state = OSAllocatedUnfairLock(initialState: State())
     private let samplingIntervalNanos: UInt64
     private let sessionEpoch: Int
     /// 重型资料库读取有自己的串行执行器，不能阻塞播放采样锁。
-    var libraryCache = MusicLibraryCache()
+    var libraryCache: MusicLibraryCache
     var lyricsPlaybackRecoverer: any MusicLyricsPlaybackRecovering = AppleScriptLyricsPlaybackRecoverer()
     var lyricsRecoveryTiming = MusicLyricsRecoveryTiming.default
     private let capabilities = PlaybackCapabilities(playPause: true, next: true, previous: true, seek: true, stop: true)
@@ -80,15 +80,21 @@ public final class MusicScriptPlaybackController: PlaybackController, @unchecked
     ///   - libraryLocator: 保留旧构造参数以兼容调用方；点播统一使用完整播放上下文。
     ///   - samplingIntervalMs: 采样间隔；测试可传极小值并手动调用 refreshOnce。
     ///   - startsSampler: false 时不启动自动采样（单元测试确定性使用）。
+    ///   - playbackContextDirectory: 非 nil 时将托管播放上下文以透明 JSON 落盘至该目录，并自动迁移旧 UserDefaults 数据。
     public init(
         executor: MusicScriptExecutor,
         libraryLocator: MusicScriptExecutor? = nil,
         artworkProvider: (any MusicArtworkProviding)? = nil,
         samplingIntervalMs: Int = MusicScriptPlaybackController.defaultSamplingIntervalMs,
-        startsSampler: Bool = true
+        startsSampler: Bool = true,
+        playbackContextDirectory: URL? = nil
     ) {
         self.executor = executor
         self.artworkAccess = MusicCurrentArtworkAccess(executor: executor, provider: artworkProvider, executorLock: executorLock)
+        let contextStore = playbackContextDirectory.map { MusicPlaybackContextStore(directory: $0) }
+            ?? MusicPlaybackContextStore(defaults: .standard)
+        self.playbackContext = MusicPlaybackContext(store: contextStore)
+        self.libraryCache = MusicLibraryCache(ownedPlaylistNames: { [contextStore] in contextStore.ownedPlaylistNames() })
         self.samplingIntervalNanos = UInt64(max(samplingIntervalMs, 1)) * 1_000_000
         self.sessionEpoch = Self.sessionCounter.withLock { $0 += 1; return $0 }
         state.withLock { s in

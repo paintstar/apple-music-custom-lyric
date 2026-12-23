@@ -155,6 +155,7 @@ extension AppModel {
         }
         isImportPresented = false
         flow.finish()
+        lyricsStudy?.clearTransientOverlays(forDocumentId: confirmation.document.id)
         if !confirmation.didMergeWordTimings {
             triggerAutoSyncToAppleMusicIfEnabled(
                 documentId: confirmation.document.id,

@@ -47,13 +47,23 @@ struct MusicLibraryTrackRow: View {
         }
     }
 
+    private var isPreparingPlay: Bool {
+        browser.isPlayingRequest && browser.pendingPlayTrackID == track.id
+    }
+
     private var artworkButton: some View {
         Button(action: onPlay) {
             MusicLibraryArtworkView(browser: browser, trackRef: track.trackRef)
                 .frame(width: 40, height: 40)
                 .clipShape(RoundedRectangle(cornerRadius: 5))
                 .overlay {
-                    if isCurrent || isHovered {
+                    if isPreparingPlay {
+                        RoundedRectangle(cornerRadius: 5).fill(.black.opacity(0.42))
+                        ProgressView()
+                            .controlSize(.mini)
+                            .tint(.white)
+                            .colorScheme(.dark)
+                    } else if isCurrent || isHovered {
                         RoundedRectangle(cornerRadius: 5).fill(.black.opacity(0.32))
                         Image(systemName: isCurrent && isPlaying ? "waveform" : "play.fill")
                             .font(.caption).foregroundStyle(.white)
@@ -62,7 +72,7 @@ struct MusicLibraryTrackRow: View {
                 .padding(.vertical, 8)
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("播放\(track.title)")
+        .accessibilityLabel(isPreparingPlay ? "正在准备播放\(track.title)" : "播放\(track.title)")
     }
 
     private var information: some View {

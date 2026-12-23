@@ -70,7 +70,7 @@ struct MusicPlaybackFastPathTests {
         let fixture = ContextFixture()
         let (defaults, domain) = isolatedDefaults()
         defer { defaults.removePersistentDomain(forName: domain) }
-        let context = MusicPlaybackContext(executor: fixture, defaults: defaults)
+        let context = MusicPlaybackContext(executor: fixture, defaults: defaults, retainedContextCount: 2)
         for index in 0..<18 {
             let before = fixture.removedIDs.count
             try context.play(ids, startingAt: ids[index % ids.count], in: .library, shuffleEnabled: false) {}
@@ -92,7 +92,7 @@ struct MusicPlaybackFastPathTests {
             let fixture = ContextFixture()
             let (defaults, domain) = isolatedDefaults()
             defer { defaults.removePersistentDomain(forName: domain) }
-            let context = MusicPlaybackContext(executor: fixture, defaults: defaults)
+            let context = MusicPlaybackContext(executor: fixture, defaults: defaults, retainedContextCount: 2)
             for index in 0..<6 {
                 let before = fixture.appendCount
                 let unique = String(format: "%016X", 200 + index)

@@ -124,7 +124,7 @@ final class LyricsTextLayout {
                     $0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0
                 }
                 : nil
-            let translation = showTranslations ? line.translations[LyricsSyncConstants.translationLanguage] : nil
+            let translation = LyricsDisplayTranslationFilter.visibleTranslation(for: line, showsTranslations: showTranslations)
             let vocalLayout = VocalRowLayout(
                 alignment: alignment, headIndent: indents.head, tailIndent: indents.tail,
                 trailingSpacing: trailingSpacing, hasPronunciation: pronunciation != nil,

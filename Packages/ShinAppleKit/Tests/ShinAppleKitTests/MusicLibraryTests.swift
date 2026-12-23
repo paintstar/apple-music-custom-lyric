@@ -194,6 +194,151 @@ struct MusicLibraryTests {
             Issue.record("预期大小写不敏感命中拒绝规则")
         }
     }
+
+    @Test("资料库模型与磁盘快照 Codable 往返一致且来源键格式稳定")
+    func diskSnapshotAndModelsCodableRoundTrip() throws {
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+
+        let fullTrack = MusicLibraryTrack(
+            persistentID: "A000000000000099",
+            title: "晨雾里的纸风车",
+            artist: "虚构歌者丙",
+            albumArtist: "虚构合辑",
+            album: "微风练习册",
+            durationMs: 204_500,
+            isFavorite: true,
+            dateAdded: Date(timeIntervalSince1970: 1_700_000_123)
+        )
+        let minimalTrack = MusicLibraryTrack(persistentID: "A00000000000009A", title: "雨滴素描")
+        #expect(try decoder.decode(MusicLibraryTrack.self, from: encoder.encode(fullTrack)) == fullTrack)
+        #expect(try decoder.decode(MusicLibraryTrack.self, from: encoder.encode(minimalTrack)) == minimalTrack)
+
+        let playlist = MusicLibraryPlaylist(
+            id: "B000000000000099",
+            name: "精听分组",
+            isFolder: false,
+            parentID: "B000000000000001",
+            isSmart: true
+        )
+        #expect(try decoder.decode(MusicLibraryPlaylist.self, from: encoder.encode(playlist)) == playlist)
+
+        #expect(MusicLibraryDiskSnapshot.sourceKey(for: .library) == "library")
+        #expect(MusicLibraryDiskSnapshot.sourceKey(for: .playlist(id: playlist.id)) == "playlist:B000000000000099")
+
+        let emptySnapshot = MusicLibraryDiskSnapshot()
+        #expect(emptySnapshot.schemaVersion == MusicLibraryDiskSnapshot.currentSchemaVersion)
+        #expect(emptySnapshot.schemaVersion == 1)
+        #expect(emptySnapshot.playlists.isEmpty && emptySnapshot.sources.isEmpty)
+
+        let snapshot = MusicLibraryDiskSnapshot(
+            updatedAt: Date(timeIntervalSince1970: 1_700_000_500),
+            playlists: [playlist],
+            sources: [
+                MusicLibraryDiskSnapshot.sourceKey(for: .library): [fullTrack, minimalTrack],
+                MusicLibraryDiskSnapshot.sourceKey(for: .playlist(id: playlist.id)): [fullTrack]
+            ]
+        )
+        let decoded = try decoder.decode(MusicLibraryDiskSnapshot.self, from: encoder.encode(snapshot))
+        #expect(decoded == snapshot)
+    }
+
+    @Test("增量 ID 读取、按 ID 批量过滤及协议默认实现语义正确")
+    func incrementalTrackLoadingAndDefaultImplementations() async throws {
+        let stub = UnsupportedMusicLibraryStub()
+        #expect(try await stub.loadTrackPersistentIDs(in: .library) == nil)
+        await #expect(throws: MusicLibraryError.unsupported) {
+            try await stub.loadTracks(byPersistentIDs: ["A000000000000001"], in: .library)
+        }
+        #expect(
+            try await stub.clearManagedPlaybackPlaylists()
+                == MusicManagedPlaylistCleanupSummary(removedCount: 0, skippedPlayingCount: 0)
+        )
+
+        let player = MockPlaybackController()
+        let libraryIDs = try #require(try await player.loadTrackPersistentIDs(in: .library))
+        #expect(libraryIDs == MockMusicLibrary.tracks.map(\.persistentID))
+
+        let playlistSource = MusicLibrarySource.playlist(id: "B000000000000002")
+        let playlistIDs = try #require(try await player.loadTrackPersistentIDs(in: playlistSource))
+        #expect(playlistIDs == ["A000000000000001", "A000000000000002", "A000000000000004"])
+        #expect(try await player.loadTrackPersistentIDs(in: .playlist(id: "B000000000000004")) == [])
+
+        _ = try await player.setFavorite(MockMusicLibrary.tracks[1].trackRef, value: true, in: playlistSource)
+        let filtered = try await player.loadTracks(
+            byPersistentIDs: ["a000000000000002", "A000000000000003", "A000000000000004"],
+            in: playlistSource
+        )
+        #expect(filtered.map(\.persistentID) == ["A000000000000002", "A000000000000004"])
+        #expect(filtered[0].isFavorite == true)
+        #expect(try await player.loadTracks(byPersistentIDs: [], in: playlistSource).isEmpty)
+
+        for invalidID in ["", "not-hex", String(repeating: "F", count: 65)] {
+            await #expect(throws: MusicLibraryError.invalidRequest) {
+                try await player.loadTracks(byPersistentIDs: [invalidID], in: .library)
+            }
+        }
+        let missingSource = MusicLibrarySource.playlist(id: "FFFFFFFFFFFFFFFF")
+        await #expect(throws: MusicLibraryError.sourceUnavailable) {
+            try await player.loadTrackPersistentIDs(in: missingSource)
+        }
+        await #expect(throws: MusicLibraryError.sourceUnavailable) {
+            try await player.loadTracks(byPersistentIDs: ["A000000000000001"], in: missingSource)
+        }
+    }
+
+    @Test("清理托管播放列表跳过播放/暂停中上下文，闲置或停止后可安全清理")
+    func clearManagedPlaybackPlaylistsSkipsActiveAndRemovesIdle() async throws {
+        let player = MockPlaybackController()
+        let emptyCleanup = try await player.clearManagedPlaybackPlaylists()
+        #expect(emptyCleanup == MusicManagedPlaylistCleanupSummary(removedCount: 0, skippedPlayingCount: 0))
+
+        let refs = [MockMusicLibrary.tracks[0].trackRef, MockMusicLibrary.tracks[2].trackRef]
+        try await player.playTracks(refs, startingAt: refs[0], in: .library, shuffleEnabled: false)
+        let skippedWhilePlaying = try await player.clearManagedPlaybackPlaylists()
+        #expect(skippedWhilePlaying == MusicManagedPlaylistCleanupSummary(removedCount: 0, skippedPlayingCount: 1))
+        #expect(try await player.loadPlaylists().contains(where: { $0.id == MockMusicLibrary.playbackContextID }))
+
+        try await player.pause()
+        let skippedWhilePaused = try await player.clearManagedPlaybackPlaylists()
+        #expect(skippedWhilePaused == MusicManagedPlaylistCleanupSummary(removedCount: 0, skippedPlayingCount: 1))
+
+        try await player.playTrack(MockMusicLibrary.tracks[1].trackRef, in: .library)
+        let removedAfterSwitch = try await player.clearManagedPlaybackPlaylists()
+        #expect(removedAfterSwitch == MusicManagedPlaylistCleanupSummary(removedCount: 1, skippedPlayingCount: 0))
+        #expect(!(try await player.loadPlaylists().contains(where: { $0.id == MockMusicLibrary.playbackContextID })))
+        #expect(
+            try await player.clearManagedPlaybackPlaylists()
+                == MusicManagedPlaylistCleanupSummary(removedCount: 0, skippedPlayingCount: 0)
+        )
+
+        try await player.playTracks(refs, startingAt: refs[0], in: .library, shuffleEnabled: false)
+        try await player.stop()
+        let removedAfterStop = try await player.clearManagedPlaybackPlaylists()
+        #expect(removedAfterStop == MusicManagedPlaylistCleanupSummary(removedCount: 1, skippedPlayingCount: 0))
+        #expect(!(try await player.loadPlaylists().contains(where: { $0.id == MockMusicLibrary.playbackContextID })))
+    }
+
+    @Test("MusicLibraryPlaylist.isManaged 兼容旧 JSON 缺省解码、支持往返编解码且 Mock 仅标记托管歌单")
+    func managedPlaylistFlagCompatibilityAndMockMarking() async throws {
+        let legacyJSON = Data(#"{"id":"B000000000000088","name":"旧缓存歌单","isFolder":false,"isSmart":true}"#.utf8)
+        let decodedLegacy = try JSONDecoder().decode(MusicLibraryPlaylist.self, from: legacyJSON)
+        #expect(decodedLegacy == MusicLibraryPlaylist(id: "B000000000000088", name: "旧缓存歌单", isSmart: true))
+        #expect(decodedLegacy.isManaged == false)
+
+        let managed = MusicLibraryPlaylist(id: "C000000000000088", name: "托管临时清单", isManaged: true)
+        let roundTrip = try JSONDecoder().decode(MusicLibraryPlaylist.self, from: JSONEncoder().encode(managed))
+        #expect(roundTrip == managed && roundTrip.isManaged == true)
+
+        let player = MockPlaybackController()
+        let refs = [MockMusicLibrary.tracks[0].trackRef]
+        try await player.playTracks(refs, startingAt: refs[0], in: .library, shuffleEnabled: false)
+        let playlists = try await player.loadPlaylists()
+        let managedPlaylist = try #require(playlists.first(where: { $0.id == MockMusicLibrary.playbackContextID }))
+        #expect(managedPlaylist.isManaged == true)
+        let normalPlaylists = playlists.filter { $0.id != MockMusicLibrary.playbackContextID }
+        #expect(!normalPlaylists.isEmpty && normalPlaylists.allSatisfy { !$0.isManaged })
+    }
 }
 
 private final class UnsupportedMusicLibraryStub: MusicLibraryBrowsing {

@@ -45,13 +45,13 @@ struct KaraokeLineStyle: Equatable {
     /// 悬浮歌词默认双层投影（与 SwiftUI 侧两层 `.shadow` 视觉对齐）。
     static let floatingShadows: [KaraokeShadowLayer] = [
         KaraokeShadowLayer(
-            color: NSColor.black.withAlphaComponent(0.88),
-            blurRadius: 4,
+            color: NSColor.black.withAlphaComponent(0.86),
+            blurRadius: 5,
             offset: CGSize(width: 0, height: 1)
         ),
         KaraokeShadowLayer(
-            color: NSColor.black.withAlphaComponent(0.96),
-            blurRadius: 1,
+            color: NSColor.black.withAlphaComponent(0.98),
+            blurRadius: 1.5,
             offset: .zero
         )
     ]
@@ -70,19 +70,28 @@ struct KaraokeLineStyle: Equatable {
         weight: NSFont.Weight,
         characterSpacing: CGFloat,
         lineSpacing: CGFloat,
-        isBackground: Bool
+        isBackground: Bool,
+        alignment: NSTextAlignment = .center
     ) -> KaraokeLineStyle {
         KaraokeLineStyle(
             font: NSFont.systemFont(ofSize: fontSize, weight: weight),
             characterSpacing: characterSpacing,
             lineSpacing: lineSpacing,
-            alignment: .center,
-            unplayedColor: NSColor.white.withAlphaComponent(isBackground ? 0.36 : 0.45),
-            playedColor: NSColor.white.withAlphaComponent(isBackground ? 0.86 : 1.0),
+            alignment: alignment,
+            unplayedColor: NSColor.white.withAlphaComponent(isBackground ? 0.50 : 0.62),
+            playedColor: NSColor.white.withAlphaComponent(isBackground ? 0.90 : 1.0),
             shadows: floatingShadows,
             featherWidth: KaraokeWaveEnvelope.featherWidth(fontSize: fontSize),
             isBackground: isBackground
         )
+    }
+
+    /// 计算应用 `.kern` 的安全前缀范围（排除末尾组合字符，消除 TextKit 1 尾随字距导致的右对齐错位）。
+    static func kernRange(in text: String) -> NSRange? {
+        let nsText = text as NSString
+        guard nsText.length > 0 else { return nil }
+        let lastClusterLocation = nsText.rangeOfComposedCharacterSequence(at: nsText.length - 1).location
+        return lastClusterLocation > 0 ? NSRange(location: 0, length: lastClusterLocation) : nil
     }
 }
 
@@ -217,16 +226,17 @@ final class KaraokeLineRenderer {
         paragraph.lineSpacing = style.lineSpacing
         paragraph.lineBreakMode = .byWordWrapping
 
-        var attributes: [NSAttributedString.Key: Any] = [
+        let attributes: [NSAttributedString.Key: Any] = [
             .font: style.font,
             .foregroundColor: style.unplayedColor,
             .paragraphStyle: paragraph
         ]
-        if abs(style.characterSpacing) > 0.001 {
-            attributes[.kern] = style.characterSpacing
+        let attributed = NSMutableAttributedString(string: text, attributes: attributes)
+        if abs(style.characterSpacing) > 0.001, let kernRange = KaraokeLineStyle.kernRange(in: text) {
+            attributed.addAttribute(.kern, value: style.characterSpacing, range: kernRange)
         }
 
-        storage.setAttributedString(NSAttributedString(string: text, attributes: attributes))
+        storage.setAttributedString(attributed)
         textContainer.containerSize = NSSize(width: width, height: .greatestFiniteMagnitude)
         layoutManager.ensureLayout(for: textContainer)
 

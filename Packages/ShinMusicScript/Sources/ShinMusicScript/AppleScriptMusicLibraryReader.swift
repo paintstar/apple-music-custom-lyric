@@ -28,6 +28,11 @@ protocol MusicLibraryScriptReading: Sendable {
         in source: MusicLibrarySource,
         cancellation: MusicLibraryCancellation
     ) throws -> [String]
+    func readTracks(
+        byPersistentIDs persistentIDs: [String],
+        in source: MusicLibrarySource,
+        cancellation: MusicLibraryCancellation
+    ) throws -> [MusicLibraryTrack]
 }
 
 extension MusicLibraryScriptReading {
@@ -74,12 +79,44 @@ extension MusicLibraryScriptReading {
     ) throws -> [String] {
         try readTracks(in: source, cancellation: cancellation).map(\.persistentID)
     }
+    func readTracks(
+        byPersistentIDs persistentIDs: [String],
+        in source: MusicLibrarySource,
+        cancellation: MusicLibraryCancellation
+    ) throws -> [MusicLibraryTrack] {
+        guard persistentIDs.allSatisfy(SongBinding.isValidPersistentID) else {
+            throw MusicLibraryError.invalidRequest
+        }
+        if case let .playlist(id) = source, !SongBinding.isValidPersistentID(id) {
+            throw MusicLibraryError.invalidRequest
+        }
+        guard !persistentIDs.isEmpty else { return [] }
+        let requested = Set(persistentIDs)
+        let allTracks = try readTracks(in: source, cancellation: cancellation)
+        var byID: [String: MusicLibraryTrack] = [:]
+        for track in allTracks where requested.contains(track.persistentID) && byID[track.persistentID] == nil {
+            byID[track.persistentID] = track
+        }
+        var seen = Set<String>()
+        return persistentIDs.compactMap { id in
+            guard seen.insert(id).inserted else { return nil }
+            return byID[id]
+        }
+    }
 }
 
 /// 调用由 MusicLibraryCache 的专用串行队列承接，绝不占播放采样的 executorLock。
 /// 按整列取值是为了规避 Music 在 fixed indexing=false 时范围索引的空洞与次序偏差。
 /// 每列一个公开查询，字段间可取消，前后 ID 序列和每列长度不一致则拒绝整批。
 struct AppleScriptMusicLibraryReader: MusicLibraryScriptReading {
+    private static let metadataBatchSize = 16
+    private let ownedPlaylistNamesProvider: @Sendable () -> [String: String]
+
+    init(ownedPlaylistNames: @escaping @Sendable () -> [String: String] = {
+        MusicPlaybackContext.ownedPlaylistNames()
+    }) {
+        self.ownedPlaylistNamesProvider = ownedPlaylistNames
+    }
     func currentPlaybackSource(cancellation: MusicLibraryCancellation) throws -> MusicLibrarySource? {
         try cancellation.check()
         let result = try MusicLibraryScriptExecution.execute(MusicLibraryScriptSources.currentPlaybackSource,
@@ -181,6 +218,36 @@ struct AppleScriptMusicLibraryReader: MusicLibraryScriptReading {
         }
     }
 
+    func readTracks(
+        byPersistentIDs persistentIDs: [String],
+        in source: MusicLibrarySource,
+        cancellation: MusicLibraryCancellation
+    ) throws -> [MusicLibraryTrack] {
+        guard persistentIDs.allSatisfy(SongBinding.isValidPersistentID) else {
+            throw MusicLibraryError.invalidRequest
+        }
+        if case let .playlist(id) = source, !SongBinding.isValidPersistentID(id) {
+            throw MusicLibraryError.invalidRequest
+        }
+        var seen = Set<String>()
+        let uniqueIDs = persistentIDs.filter { seen.insert($0).inserted }
+        guard !uniqueIDs.isEmpty else { return [] }
+        var tracks: [MusicLibraryTrack] = []
+        tracks.reserveCapacity(uniqueIDs.count)
+        var offset = 0
+        while offset < uniqueIDs.count {
+            try cancellation.check()
+            let end = min(offset + Self.metadataBatchSize, uniqueIDs.count)
+            let batch = Array(uniqueIDs[offset..<end])
+            let script = try MusicLibraryScriptSources.trackMetadata(persistentIDs: batch, in: source)
+            let result = try MusicLibraryScriptExecution.execute(script, cancellation: cancellation)
+            try cancellation.check()
+            tracks.append(contentsOf: try MusicLibraryDescriptorParser.trackRows(result))
+            offset = end
+        }
+        return tracks
+    }
+
     func readTracks(in source: MusicLibrarySource, cancellation: MusicLibraryCancellation) throws -> [MusicLibraryTrack] {
         var columns: [MusicLibraryScriptSources.TrackColumn: [NSAppleEventDescriptor]] = [:]
         for column in MusicLibraryScriptSources.TrackColumn.allCases {
@@ -205,7 +272,7 @@ struct AppleScriptMusicLibraryReader: MusicLibraryScriptReading {
         }
         let count = columns[0].count
         guard columns.allSatisfy({ $0.count == count }) else { throw MusicLibraryError.contentsChanged }
-        let ownedNames = MusicPlaybackContext.ownedPlaylistNames()
+        let ownedNames = ownedPlaylistNamesProvider()
         var playlists: [MusicLibraryPlaylist] = []
         for index in 0..<count {
             try cancellation.check()
@@ -217,11 +284,13 @@ struct AppleScriptMusicLibraryReader: MusicLibraryScriptReading {
             let parent = try MusicLibraryScriptExecution.execute(script, cancellation: cancellation)
             let parentID = MusicLibraryDescriptorParser.text(parent)
             let name = MusicLibraryDescriptorParser.text(columns[1][index]) ?? ""
-            playlists.append(MusicLibraryPlaylist(
-                id: id, name: ownedNames[id] == name ? MusicPlaybackContextScripts.playlistName : name,
+            playlists.append(Self.makePlaylist(
+                id: id,
+                rawName: name,
                 isFolder: columns[2][index].enumCodeValue == MusicLibraryScriptSources.PlaylistKind.folder.rawValue,
-                parentID: parentID.flatMap { SongBinding.isValidPersistentID($0) ? $0 : nil },
-                isSmart: MusicLibraryDescriptorParser.boolean(columns[3][index]) ?? false
+                parentID: parentID,
+                isSmart: MusicLibraryDescriptorParser.boolean(columns[3][index]) ?? false,
+                ownedNames: ownedNames
             ))
         }
         try cancellation.check()
@@ -230,6 +299,25 @@ struct AppleScriptMusicLibraryReader: MusicLibraryScriptReading {
         let finalIDs = try MusicLibraryDescriptorParser.list(final).map(MusicLibraryDescriptorParser.text)
         guard finalIDs == columns[0].map(MusicLibraryDescriptorParser.text) else { throw MusicLibraryError.contentsChanged }
         return playlists
+    }
+
+    static func makePlaylist(
+        id: String,
+        rawName: String,
+        isFolder: Bool = false,
+        parentID: String? = nil,
+        isSmart: Bool = false,
+        ownedNames: [String: String]
+    ) -> MusicLibraryPlaylist {
+        let isManaged = ownedNames[id] == rawName
+        return MusicLibraryPlaylist(
+            id: id,
+            name: isManaged ? MusicPlaybackContextScripts.playlistName : rawName,
+            isFolder: isFolder,
+            parentID: parentID.flatMap { SongBinding.isValidPersistentID($0) ? $0 : nil },
+            isSmart: isSmart,
+            isManaged: isManaged
+        )
     }
 }
 
@@ -343,6 +431,29 @@ enum MusicLibraryDescriptorParser {
                 durationMs: seconds.flatMap(MusicScriptMapping.secondsToMs),
                 isFavorite: columns[.favorite].flatMap { boolean($0[index]) },
                 dateAdded: columns[.dateAdded].flatMap { $0[index].descriptorType == typeLongDateTime ? $0[index].dateValue : nil }
+            )
+        }
+    }
+
+    static func trackRows(_ descriptor: NSAppleEventDescriptor) throws -> [MusicLibraryTrack] {
+        try list(descriptor).map { rowDescriptor in
+            let items = try list(rowDescriptor)
+            guard items.count == 8,
+                  let persistentID = text(items[0]),
+                  SongBinding.isValidPersistentID(persistentID) else {
+                throw MusicLibraryError.contentsChanged
+            }
+            let seconds = number(items[5])
+            let dateAdded = items[7].descriptorType == typeLongDateTime ? items[7].dateValue : nil
+            return MusicLibraryTrack(
+                persistentID: persistentID,
+                title: text(items[1]) ?? "",
+                artist: text(items[2]),
+                albumArtist: text(items[3]),
+                album: text(items[4]),
+                durationMs: seconds.flatMap(MusicScriptMapping.secondsToMs),
+                isFavorite: boolean(items[6]),
+                dateAdded: dateAdded
             )
         }
     }

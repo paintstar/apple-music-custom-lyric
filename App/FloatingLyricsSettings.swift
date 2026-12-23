@@ -17,6 +17,14 @@ enum FloatingLyricsSettings {
     /// 逐字高亮总开关偏好键（仅存于本机 UserDefaults，不写入本地库与备份）。
     static let karaokeHighlightEnabledKey = "lyrics.karaokeHighlightEnabled"
     static let defaultKaraokeHighlightEnabled = true
+    /// 重叠歌词展示模式偏好键（仅存于本机 UserDefaults，不写入本地库与备份）。
+    static let overlapModePreferenceKey = "floatingLyrics.overlapMode"
+    static let defaultOverlapMode = FloatingLyricsOverlapMode.cornerCompanion
+    /// 悬浮歌词暗色底衬透明度偏好键（仅存于本机 UserDefaults，不写入本地库与备份）。
+    static let backdropOpacityPreferenceKey = "floatingLyrics.backdropOpacity"
+    static let defaultBackdropOpacity = 0.0
+    static let backdropOpacityRange: ClosedRange<Double> = 0.0...0.65
+    static let backdropOpacityStep = 0.05
 
     static func normalizedFontSize(_ value: Double) -> Double {
         value.isFinite ? min(max(value, fontSizeRange.lowerBound), fontSizeRange.upperBound) : defaultFontSize
@@ -26,6 +34,71 @@ enum FloatingLyricsSettings {
         value.isFinite
             ? min(max(value, characterSpacingRange.lowerBound), characterSpacingRange.upperBound)
             : defaultCharacterSpacing
+    }
+
+    static func normalizedOverlapMode(_ rawValue: String) -> FloatingLyricsOverlapMode {
+        FloatingLyricsOverlapMode.normalized(rawValue)
+    }
+
+    static func normalizedBackdropOpacity(_ value: Double) -> Double {
+        value.isFinite
+            ? min(max(value, backdropOpacityRange.lowerBound), backdropOpacityRange.upperBound)
+            : defaultBackdropOpacity
+    }
+
+    static func backdropOpacityLabel(_ value: Double) -> String {
+        let percent = Int((normalizedBackdropOpacity(value) * 100).rounded())
+        return percent == 0 ? "悬浮歌词背景底衬：0%（透明）" : "悬浮歌词背景底衬：\(percent)%"
+    }
+}
+
+/// 悬浮歌词重叠显示与暗色底衬调节控件：主设置页与浮窗设置弹窗共用同一 `@AppStorage` 键保持双端同步。
+struct FloatingLyricsReadabilityControls: View {
+    @AppStorage(FloatingLyricsSettings.overlapModePreferenceKey)
+    private var overlapModeRawValue = FloatingLyricsSettings.defaultOverlapMode.rawValue
+    @AppStorage(FloatingLyricsSettings.backdropOpacityPreferenceKey)
+    private var backdropOpacity = FloatingLyricsSettings.defaultBackdropOpacity
+
+    private var overlapModeBinding: Binding<FloatingLyricsOverlapMode> {
+        Binding(
+            get: { FloatingLyricsSettings.normalizedOverlapMode(overlapModeRawValue) },
+            set: { overlapModeRawValue = $0.rawValue }
+        )
+    }
+
+    private var backdropOpacityBinding: Binding<Double> {
+        Binding(
+            get: { FloatingLyricsSettings.normalizedBackdropOpacity(backdropOpacity) },
+            set: { backdropOpacity = FloatingLyricsSettings.normalizedBackdropOpacity($0) }
+        )
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Picker("重叠歌词显示", selection: overlapModeBinding) {
+                ForEach(FloatingLyricsOverlapMode.allCases) { mode in
+                    Text(mode.title).tag(mode)
+                }
+            }
+            .pickerStyle(.menu)
+            .accessibilityIdentifier("floating-lyrics-overlap-mode")
+            Text(overlapModeBinding.wrappedValue.shortDescription)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Stepper(
+                value: backdropOpacityBinding,
+                in: FloatingLyricsSettings.backdropOpacityRange,
+                step: FloatingLyricsSettings.backdropOpacityStep
+            ) {
+                Text(FloatingLyricsSettings.backdropOpacityLabel(backdropOpacityBinding.wrappedValue))
+            }
+            .accessibilityIdentifier("floating-lyrics-backdrop-opacity")
+            Text("调高后在浅色网页或亮色背景上更易阅读，锁定穿透时同样生效。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
     }
 }
 
@@ -162,6 +235,7 @@ struct FloatingLyricsSettingsPopover: View {
             .accessibilityIdentifier("floating-lyrics-spacing")
             Text("调整字与字之间的距离，仅作用于悬浮歌词。")
                 .font(.caption).foregroundStyle(.secondary)
+            FloatingLyricsReadabilityControls()
             Toggle("显示悬浮歌词注音", isOn: $showsPronunciations)
                 .accessibilityIdentifier("floating-lyrics-show-pronunciations")
             Text("开启后，在悬浮歌词原文与译文之间显示注音。")
@@ -237,5 +311,45 @@ private struct FloatingLyricsDelayControls: View {
             Text("正数延后，负数提前；保存到当前歌曲的歌词设置。")
                 .font(.caption).foregroundStyle(.secondary)
         }
+    }
+}
+
+struct FloatingLyricsToggleButton: View {
+    @ObservedObject var controller: FloatingLyricsWindowController
+    let model: AppModel
+
+    private var isPresentedAndLocked: Bool { controller.isPresented && controller.isLocked }
+    private var label: String {
+        if isPresentedAndLocked { return "解锁悬浮歌词" }
+        return controller.isPresented ? "关闭悬浮歌词" : "显示悬浮歌词"
+    }
+    private var symbol: String {
+        if isPresentedAndLocked { return "lock.fill" }
+        return controller.isPresented ? "rectangle.on.rectangle.fill" : "rectangle.on.rectangle"
+    }
+
+    var body: some View {
+        Button(action: toggleFloatingLyrics) {
+            Image(systemName: symbol)
+                .font(.system(size: PlaybackControlSizing.iconSize, weight: .medium))
+                .foregroundStyle(controller.isPresented ? Color.appleMusicPink : .secondary)
+                .frame(width: PlaybackControlSizing.optionSide, height: PlaybackControlSizing.optionSide)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(PlaybackButtonStyle(isSelected: controller.isPresented))
+        .accessibilityLabel(label)
+        .help(isPresentedAndLocked ? "解锁悬浮歌词并保持显示" : label)
+        .contextMenu {
+            if controller.isPresented {
+                Button(controller.isLocked ? "解锁悬浮歌词" : "锁定悬浮歌词") { controller.toggleLock() }
+                Button("关闭悬浮歌词") { controller.close() }
+            } else {
+                Button("显示悬浮歌词") { controller.show(model: model) }
+            }
+        }
+    }
+
+    private func toggleFloatingLyrics() {
+        if isPresentedAndLocked { controller.setLocked(false) } else { controller.toggle(model: model) }
     }
 }

@@ -40,7 +40,7 @@ enum MusicPlaybackContextScripts {
         \(copySelectedReferences)
         set contextStage to "readback"
         return get persistent ID of every track of targetPlaylist
-        """, stage: .select)
+        """, stage: .select, timeoutSeconds: MusicLibraryScriptSources.appendTimeoutSeconds)
     }
 
     static func start(_ ownership: MusicPlaybackContextOwnership, at id: String, shuffleEnabled: Bool?,
@@ -54,7 +54,7 @@ enum MusicPlaybackContextScripts {
         \(orderedMembersCheck(ownership.trackIDs, mismatch: mismatch))
         \(prepareSelectedPlayback(at: id, mismatch: mismatch))
         return {"ok", previousShuffle}
-        """, stage: .select)
+        """, stage: .select, timeoutSeconds: MusicLibraryScriptSources.playbackStartTimeoutSeconds)
     }
 
     static func playSource(_ source: MusicLibrarySource, expectedIDs: [String], at id: String) throws -> String {
@@ -73,7 +73,7 @@ enum MusicPlaybackContextScripts {
         set playbackPlaylistID to persistent ID of targetPlaylist
         \(prepareSelectedPlayback(at: id, mismatch: "return \"different\""))
         return {"ok", previousShuffle, playbackPlaylistID}
-        """, stage: .select)
+        """, stage: .select, timeoutSeconds: MusicLibraryScriptSources.playbackStartTimeoutSeconds)
     }
 
     static func prepareSelectedPlayback(at id: String, mismatch: String) -> String {
@@ -143,7 +143,7 @@ enum MusicPlaybackContextScripts {
         \(membersCheck(expectedIDs, mismatch: "return \"different\""))
         \(prepareRandomPlayback)
         return {"ok", preparedShuffle, playbackPlaylistID}
-        """, stage: .select)
+        """, stage: .select, timeoutSeconds: MusicLibraryScriptSources.playbackStartTimeoutSeconds)
     }
 
     static func shuffleManaged(_ ownership: MusicPlaybackContextOwnership) throws -> String {
@@ -153,7 +153,7 @@ enum MusicPlaybackContextScripts {
         \(orderedMembersCheck(ownership.trackIDs, mismatch: "return \"different\""))
         \(prepareRandomPlayback)
         return {"ok", preparedShuffle, playbackPlaylistID}
-        """, stage: .select)
+        """, stage: .select, timeoutSeconds: MusicLibraryScriptSources.playbackStartTimeoutSeconds)
     }
 
     private static var prepareRandomPlayback: String {
@@ -208,7 +208,7 @@ enum MusicPlaybackContextScripts {
         set contextStage to "start"
         play targetPlaylist without once
         return "ok"
-        """, stage: .start)
+        """, stage: .start, timeoutSeconds: MusicLibraryScriptSources.playbackStartTimeoutSeconds)
     }
 
     static func setShuffle(_ ownership: MusicPlaybackContextOwnership, enabled: Bool) throws -> String {
@@ -248,7 +248,11 @@ enum MusicPlaybackContextScripts {
             trackCheck = "if (persistent ID of current track) is not \"\(selectedID)\" then return \"pending-track\""
         } else { trackCheck = "" }
         let shuffleCheck = shuffleEnabled.map {
-            "if (shuffle enabled) is not \($0 ? "true" : "false") then return \"pending-shuffle\""
+            """
+            set contextStage to "shuffle"
+            if (shuffle enabled) is not \($0 ? "true" : "false") then return "pending-shuffle"
+            set contextStage to "currentPlaylist"
+            """
         } ?? ""
         // 完整列表比较已包含长度；本机 AppleScript 在相邻 count 比较后会误接受同长度重排。
         let memberCheck = orderedMembers ? "if actualIDs is not expectedIDs then return \"mismatch\"" : """
@@ -262,14 +266,15 @@ enum MusicPlaybackContextScripts {
         if not (exists current playlist) then return "pending"
         if not (exists current track) then return "pending"
         if (persistent ID of current playlist) is not "\(playlistID)" then return "pending"
+        if (count of tracks of current playlist) is not \(expectedIDs.count) then return "mismatch"
+        \(trackCheck)
+        if player state is not playing then return "pending-playback"
         set contextStage to "readback"
         set actualIDs to get persistent ID of every track of current playlist
         set expectedIDs to \(list(expectedIDs))
         \(memberCheck)
         if expectedIDs does not contain (persistent ID of current track) then return "pending-track"
-        \(trackCheck)
         \(shuffleCheck)
-        if player state is not playing then return "pending-playback"
         return "ok"
         """
     }
@@ -309,8 +314,8 @@ enum MusicPlaybackContextScripts {
         """
     }
 
-    private static func selection(_ ownership: MusicPlaybackContextOwnership,
-                                  mismatch: String = "error number -1728") throws -> String {
+    static func selection(_ ownership: MusicPlaybackContextOwnership,
+                          mismatch: String = "error number -1728") throws -> String {
         try validate(ownership.playlistID)
         return """
         set contextStage to "select"
@@ -353,16 +358,20 @@ enum MusicPlaybackContextScripts {
         return "{" + ids.map { "\"\($0)\"" }.joined(separator: ", ") + "}"
     }
 
-    private static func validate(_ id: String) throws {
+    static func validate(_ id: String) throws {
         guard SongBinding.isValidPersistentID(id) else { throw MusicLibraryError.invalidRequest }
     }
 
-    private static func marker(_ token: UUID) -> String { "ShinApple playback context \(token.uuidString)" }
+    static func marker(_ token: UUID) -> String { "ShinApple playback context \(token.uuidString)" }
 
-    static func wrap(_ body: String, stage: MusicPlaybackContextError.Stage) -> String {
+    static func wrap(
+        _ body: String,
+        stage: MusicPlaybackContextError.Stage,
+        timeoutSeconds: Int = MusicLibraryScriptSources.eventTimeoutSeconds
+    ) -> String {
         """
         set contextStage to "\(stage.rawValue)"
-        with timeout of \(MusicLibraryScriptSources.eventTimeoutSeconds) seconds
+        with timeout of \(timeoutSeconds) seconds
             try
                 if application id "com.apple.Music" is not running then error number -600
                 tell application id "com.apple.Music"
@@ -373,5 +382,51 @@ enum MusicPlaybackContextScripts {
             end try
         end timeout
         """
+    }
+}
+
+extension MusicPlaybackContextScripts {
+    /// 校验目标与 donor 所有权及连续区间成员完全一致后，一次 duplicate 整批复制；donor 异常返回 "donor-unavailable" 且不修改目标。
+    static func appendFromDonor(
+        _ ids: [String],
+        donorRange: ClosedRange<Int>,
+        from donor: MusicPlaybackContextOwnership,
+        to ownership: MusicPlaybackContextOwnership
+    ) throws -> String {
+        guard !ids.isEmpty, donorRange.lowerBound >= 1, donorRange.count == ids.count,
+              donor.playlistID != ownership.playlistID else {
+            throw MusicLibraryError.invalidRequest
+        }
+        try validate(donor.playlistID)
+        let expectedList = try list(ids)
+        return try wrap("""
+        \(selection(ownership))
+        set contextStage to "readback"
+        \(orderedMembersCheck(ownership.trackIDs, mismatch: "error number -1728"))
+        set contextStage to "select"
+        set donorMatches to (user playlists whose persistent ID is "\(donor.playlistID)")
+        if (count of donorMatches) is not 1 then return "donor-unavailable"
+        set donorPlaylist to item 1 of donorMatches
+        considering case
+            if (name of donorPlaylist) is not "\(expectedName(for: donor))" then return "donor-unavailable"
+            if (description of donorPlaylist) is not "\(marker(donor.token))" then return "donor-unavailable"
+        end considering
+        if (smart of donorPlaylist) then return "donor-unavailable"
+        if (special kind of donorPlaylist) is folder then return "donor-unavailable"
+        if (count of tracks of donorPlaylist) < \(donorRange.upperBound) then return "donor-unavailable"
+        set expectedDonorIDs to \(expectedList)
+        set candidateDonorIDs to missing value
+        try
+            set candidateDonorIDs to get persistent ID of tracks \(donorRange.lowerBound) through \(donorRange.upperBound) of donorPlaylist
+            if (class of candidateDonorIDs) is not list then set candidateDonorIDs to {candidateDonorIDs}
+        on error number rangeError
+            if rangeError is not -1728 then error number rangeError
+        end try
+        if candidateDonorIDs is not expectedDonorIDs then return "donor-unavailable"
+        set contextStage to "append"
+        duplicate (tracks \(donorRange.lowerBound) through \(donorRange.upperBound) of donorPlaylist) to targetPlaylist
+        set contextStage to "readback"
+        return get persistent ID of every track of targetPlaylist
+        """, stage: .select, timeoutSeconds: MusicLibraryScriptSources.appendTimeoutSeconds)
     }
 }

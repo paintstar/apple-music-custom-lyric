@@ -336,3 +336,76 @@ final class LyricsWriteReaderFixture: MusicLibraryScriptReading, @unchecked Send
         return MusicLyricsWriteOutcome(persistentID: persistentID, status: .written(cloudStatus: .uploaded))
     }
 }
+
+final class DonorContextFixture: MusicPlaybackContextExecuting, @unchecked Sendable {
+    private let base = ContextFixture()
+    var donorAppendCount = 0
+    var donorUnavailable = false
+    var donorError: (any Error)?
+    var lastPrimaryAppendIDs: [String] = []
+    var playlists: [String: ContextFixture.Playlist] { base.playlists }
+    var currentIDs: [String] { base.currentIDs }
+    var appendCount: Int { base.appendCount }
+    var unconfirmedStartError: (any Error)? {
+        get { base.unconfirmedStartError }
+        set { base.unconfirmedStartError = newValue }
+    }
+
+    func create(token: UUID, checkCancellation: () throws -> Void) throws -> String {
+        try base.create(token: token, checkCancellation: checkCancellation)
+    }
+
+    func append(_ ids: [String], to ownership: MusicPlaybackContextOwnership, from source: MusicLibrarySource,
+                checkCancellation: () throws -> Void) throws -> [String] {
+        lastPrimaryAppendIDs = ids
+        return try base.append(ids, to: ownership, from: source, checkCancellation: checkCancellation)
+    }
+
+    func appendFromDonor(_ ids: [String], donorRange: ClosedRange<Int>, from donor: MusicPlaybackContextOwnership,
+                         to ownership: MusicPlaybackContextOwnership, checkCancellation: () throws -> Void) throws -> [String]? {
+        try checkCancellation()
+        donorAppendCount += 1
+        if let donorError { throw donorError }
+        if donorUnavailable { return nil }
+        guard let donorList = base.playlists[donor.playlistID], donorList.token == donor.token,
+              donorRange.lowerBound >= 1, donorRange.upperBound <= donorList.ids.count else { return nil }
+        let slice = Array(donorList.ids[(donorRange.lowerBound - 1)..<donorRange.upperBound])
+        guard slice == ids else { return nil }
+        base.playlists[ownership.playlistID]?.ids += slice
+        return base.playlists[ownership.playlistID]?.ids ?? []
+    }
+
+    func start(_ ownership: MusicPlaybackContextOwnership, at persistentID: String, shuffleEnabled: Bool?,
+               checkCancellation: () throws -> Void) throws {
+        try base.start(ownership, at: persistentID, shuffleEnabled: shuffleEnabled, checkCancellation: checkCancellation)
+    }
+
+    func reuse(_ ownership: MusicPlaybackContextOwnership, at persistentID: String, shuffleEnabled: Bool?,
+               checkCancellation: () throws -> Void) throws -> Bool {
+        try base.reuse(ownership, at: persistentID, shuffleEnabled: shuffleEnabled, checkCancellation: checkCancellation)
+    }
+
+    func playSource(_ ids: [String], at persistentID: String, in source: MusicLibrarySource, shuffleEnabled: Bool?,
+                    checkCancellation: () throws -> Void) throws -> Bool {
+        try base.playSource(ids, at: persistentID, in: source, shuffleEnabled: shuffleEnabled, checkCancellation: checkCancellation)
+    }
+
+    func shuffleSource(_ ids: [String], in source: MusicLibrarySource, checkCancellation: () throws -> Void) throws -> Bool {
+        try base.shuffleSource(ids, in: source, checkCancellation: checkCancellation)
+    }
+
+    func shuffleManaged(_ ownership: MusicPlaybackContextOwnership, checkCancellation: () throws -> Void) throws -> Bool {
+        try base.shuffleManaged(ownership, checkCancellation: checkCancellation)
+    }
+
+    func remove(_ ownership: MusicPlaybackContextOwnership) throws -> Bool { try base.remove(ownership) }
+
+    func stopForCleanup(checkCancellation: () throws -> Void) throws -> Bool {
+        try base.stopForCleanup(checkCancellation: checkCancellation)
+    }
+
+    func remove(_ ownership: MusicPlaybackContextOwnership, allowStoppedCurrent: Bool,
+                checkCancellation: () throws -> Void) throws -> Bool {
+        try base.remove(ownership, allowStoppedCurrent: allowStoppedCurrent, checkCancellation: checkCancellation)
+    }
+}

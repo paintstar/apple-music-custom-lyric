@@ -167,6 +167,80 @@ struct TTMLParserTests {
         #expect(bg.pronunciation?.text == "soft echo")
     }
 
+    @Test("背景和声未写 begin 时：有逐字 spans 优先回填词起止，无 spans 回退继承主句时间")
+    func backgroundWithoutBeginUsesWordSpansBeforeInheritedTiming() throws {
+        let ttml = """
+        <tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
+          <body><div>
+            <p begin="5.0s" end="8.5s">
+              <span begin="5.0s" end="6.5s">灯塔微光</span>
+              <span ttm:role="x-bg">
+                （<span begin="7.2s" end="8.0s">遥远</span><span begin="8.0s" end="8.8s">回声</span>）
+              </span>
+            </p>
+            <p begin="10.0s" end="15.0s">
+              <span begin="10.0s" end="11.5s">海港微风</span>
+              <span ttm:role="x-bg" end="14.5s">
+                (<span begin="12.0s" end="13.0s">轻柔</span><span begin="13.0s" end="14.0s">晚风</span>)
+              </span>
+            </p>
+            <p begin="15.5s" end="19.0s">
+              <span begin="15.5s" end="16.2s">星光帆影</span>
+              <span ttm:role="x-bg" end="17.5s">
+                (<span begin="16.0s" end="17.0s">轻轻</span><span begin="17.0s" end="18.2s">摇曳</span>)
+              </span>
+            </p>
+            <p begin="20.0s" end="23.5s">
+              纸船驶向岸
+              <span ttm:role="x-bg">（静静漂流）</span>
+            </p>
+            <p begin="25.0s" end="29.0s">
+              <span begin="25.0s" end="26.0s">潮声入夜</span>
+              <span ttm:role="x-bg" begin="26.0s" end="28.0s">
+                (<span begin="25.8s" end="27.0s">微风</span><span begin="27.0s" end="28.0s">轻和</span>)
+              </span>
+            </p>
+          </div></body>
+        </tt>
+        """
+        let result = try LyricFixture.parse(ttml, filename: "bg-timing.ttml")
+        #expect(result.isImportable)
+        #expect(LyricSchemaValidator.issues(in: result.document).isEmpty)
+        #expect(result.document.lines.count == 10)
+
+        // 1. x-bg 无 begin/end 但有逐字 spans：直接用 spans 的 7200..8800，不被主句 5000 拉早，也不触发继承 end 警告
+        let bgWordOnly = result.document.lines[1]
+        #expect(bgWordOnly.isBackground == true)
+        #expect(bgWordOnly.parentLineId == result.document.lines[0].id)
+        #expect(bgWordOnly.text == "遥远回声")
+        #expect(bgWordOnly.startMs == 7_200)
+        #expect(bgWordOnly.endMs == 8_800)
+
+        // 2. x-bg 无 begin、显式 end(14500) >= maxWordEnd(14000)：起点回填 12000，保留显式 end 14500
+        let bgExplicitEnd = result.document.lines[3]
+        #expect(bgExplicitEnd.startMs == 12_000)
+        #expect(bgExplicitEnd.endMs == 14_500)
+
+        // 3. x-bg 无 begin、显式 end(17500) < maxWordEnd(18200)：扩展至 18200 且仅此处产出 lineEndAdjustedToWordSpan 警告
+        let bgExpandedEnd = result.document.lines[5]
+        #expect(bgExpandedEnd.startMs == 16_000)
+        #expect(bgExpandedEnd.endMs == 18_200)
+        #expect(result.diagnostics.map(\.code) == [.lineEndAdjustedToWordSpan])
+
+        // 4. x-bg 无 begin 且无 spans（纯行级背景和声）：仍回退继承主句 20000..23500
+        let bgLineLevel = result.document.lines[7]
+        #expect(bgLineLevel.isBackground == true)
+        #expect(bgLineLevel.text == "静静漂流")
+        #expect(bgLineLevel.startMs == 20_000)
+        #expect(bgLineLevel.endMs == 23_500)
+        #expect(bgLineLevel.wordSpans == nil)
+
+        // 5. x-bg 显式写了 begin(26000) 且首词略早(25800)：保持原有 min(begin, minWordStart) 行为
+        let bgExplicitBegin = result.document.lines[9]
+        #expect(bgExplicitBegin.startMs == 25_800)
+        #expect(bgExplicitBegin.endMs == 28_000)
+    }
+
     @Test("TTML 时间格式全覆盖、小数超 3 位警告与非法时间报错（不归 0）")
     func timeFormatsAndInvalidTimeDiagnostics() throws {
         let validTTML = """
@@ -273,5 +347,66 @@ struct TTMLParserTests {
         #expect(result.diagnostics.contains { $0.code == .metadataValueTruncated })
         let storedMeta = try #require(result.document.metadata["customDirtyKey"]?.first)
         #expect(storedMeta.utf8.count <= 1_024)
+    }
+}
+
+extension TTMLParserTests {
+
+    @Test("背景和声支持全半角混配外层括号剥离并精确平移 wordSpans，拒绝非整体包裹括号误剥离")
+    func backgroundMixedWidthParenthesesStrippedSafely() throws {
+        let ttml = """
+        <tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
+          <body><div>
+            <p begin="1.0s" end="4.0s">
+              <span begin="1.0s" end="2.0s">微光</span>
+              <span ttm:role="x-bg">
+                <span begin="2.0s" end="3.0s">(星光</span><span begin="3.0s" end="4.0s">回响）</span>
+              </span>
+            </p>
+            <p begin="5.0s" end="8.0s">
+              <span begin="5.0s" end="6.0s">潮声</span>
+              <span ttm:role="x-bg">
+                （<span begin="6.0s" end="7.0s">轻声</span><span begin="7.0s" end="8.0s">应和</span>)
+              </span>
+            </p>
+            <p begin="9.0s" end="12.0s">
+              <span begin="9.0s" end="10.0s">晚风</span>
+              <span ttm:role="x-bg">
+                <span begin="10.0s" end="11.0s">(微风)</span> <span begin="11.0s" end="12.0s">（轻拂）</span>
+              </span>
+            </p>
+          </div></body>
+        </tt>
+        """
+
+        let result = try LyricFixture.parse(ttml, filename: "bg-mixed-parens.ttml")
+        #expect(result.isImportable)
+        #expect(result.diagnostics.isEmpty)
+        #expect(LyricSchemaValidator.issues(in: result.document).isEmpty)
+        #expect(result.document.lines.count == 6)
+
+        // 半角开 + 全角闭：剥离括号且 UTF-16 wordSpans 零错位
+        let bgHalfOpenFullClose = result.document.lines[1]
+        #expect(bgHalfOpenFullClose.text == "星光回响")
+        #expect(bgHalfOpenFullClose.wordSpans == [
+            LyricWordSpan(utf16Location: 0, utf16Length: 2, startMs: 2_000, endMs: 3_000),
+            LyricWordSpan(utf16Location: 2, utf16Length: 2, startMs: 3_000, endMs: 4_000)
+        ])
+
+        // 全角开 + 半角闭：剥离括号且 UTF-16 wordSpans 零错位
+        let bgFullOpenHalfClose = result.document.lines[3]
+        #expect(bgFullOpenHalfClose.text == "轻声应和")
+        #expect(bgFullOpenHalfClose.wordSpans == [
+            LyricWordSpan(utf16Location: 0, utf16Length: 2, startMs: 6_000, endMs: 7_000),
+            LyricWordSpan(utf16Location: 2, utf16Length: 2, startMs: 7_000, endMs: 8_000)
+        ])
+
+        // 非整体包裹的多组括号（即使首尾恰好为开闭括号）绝不被误剥离
+        let bgMultiPairs = result.document.lines[5]
+        #expect(bgMultiPairs.text == "(微风) （轻拂）")
+        #expect(bgMultiPairs.wordSpans == [
+            LyricWordSpan(utf16Location: 0, utf16Length: 4, startMs: 10_000, endMs: 11_000),
+            LyricWordSpan(utf16Location: 5, utf16Length: 4, startMs: 11_000, endMs: 12_000)
+        ])
     }
 }

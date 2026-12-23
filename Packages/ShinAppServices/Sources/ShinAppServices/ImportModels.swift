@@ -71,6 +71,8 @@ public struct ImportPreviewLine: Equatable, Sendable, Identifiable {
     public let pronunciationText: String?
     public let hasWordSpans: Bool
     public let isBackground: Bool
+    /// 是否被本地分类器识别为演职员信息或结构/非人声标记行。
+    public let isMetadataOrMarker: Bool
 
     public init(
         id: UUID,
@@ -79,7 +81,8 @@ public struct ImportPreviewLine: Equatable, Sendable, Identifiable {
         translationText: String? = nil,
         pronunciationText: String? = nil,
         hasWordSpans: Bool = false,
-        isBackground: Bool = false
+        isBackground: Bool = false,
+        isMetadataOrMarker: Bool = false
     ) {
         self.id = id
         self.startMs = startMs
@@ -88,6 +91,7 @@ public struct ImportPreviewLine: Equatable, Sendable, Identifiable {
         self.pronunciationText = pronunciationText
         self.hasWordSpans = hasWordSpans
         self.isBackground = isBackground
+        self.isMetadataOrMarker = isMetadataOrMarker
     }
 }
 
@@ -188,6 +192,23 @@ public struct ImportPreview: Equatable, Sendable {
     /// 有效非空正文中缺少逐字时间轴的句数。
     public var missingWordTimingLineCount: Int {
         max(0, nonBlankLineCount - wordTimedLineCount)
+    }
+
+    /// 剔除演职员信息与结构标记后的真正演唱行数。
+    public var vocalLineCount: Int {
+        previewLines.isEmpty ? nonBlankLineCount : previewLines.filter { !$0.isMetadataOrMarker }.count
+    }
+
+    /// 真正演唱行中具备逐字时间轴的句数。
+    public var vocalWordTimedLineCount: Int {
+        previewLines.isEmpty
+            ? wordTimedLineCount
+            : previewLines.filter { !$0.isMetadataOrMarker && $0.hasWordSpans }.count
+    }
+
+    /// 真正演唱行中仍缺少逐字时间轴的句数。
+    public var missingVocalWordTimingLineCount: Int {
+        max(0, vocalLineCount - vocalWordTimedLineCount)
     }
 
     /// 诊断中存在 error 时不可确认保存。

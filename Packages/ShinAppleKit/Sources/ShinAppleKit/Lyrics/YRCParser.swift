@@ -15,6 +15,7 @@ public enum YRCParser {
         var maxTimedSoFar: Int64?
         var totalWordSpans: Int = 0
         var diagnostics: [LyricDiagnostic] = []
+        var headerStartMsByLineId: [UUID: Int64] = [:]
     }
 
     struct LineTimingInput {
@@ -44,7 +45,11 @@ public enum YRCParser {
             metadata: state.metadata,
             lines: sortedLines
         )
-        return LyricParseResult(document: document, diagnostics: state.diagnostics)
+        return LyricParseResult(
+            document: document,
+            diagnostics: state.diagnostics,
+            yrcHeaderStartMsByLineId: state.headerStartMsByLineId
+        )
     }
 
     /// 嗅探文本行中是否含网易云 YRC 特征：
@@ -130,9 +135,9 @@ public enum YRCParser {
         state: inout ParseState
     ) throws {
         guard let lineRange = resolveLineRange(input, diagnostics: &state.diagnostics) else { return }
-        recordOrderingWarningIfNeeded(startMs: lineRange.startMs, position: input.position, state: &state)
 
         if input.body.trimmed().isEmpty {
+            recordOrderingWarningIfNeeded(startMs: lineRange.startMs, position: input.position, state: &state)
             state.lines.append(
                 LyricLine(startMs: lineRange.startMs, text: "", endMs: lineRange.endMs, wordSpans: nil)
             )
@@ -147,9 +152,13 @@ public enum YRCParser {
             return
         }
 
+        var lineStartMs = lineRange.startMs
         var lineEndMs = lineRange.endMs
         if let spans = bodyResult.wordSpans {
             try enforceWordSpanLimits(spans.count, options: options, totalWordSpans: &state.totalWordSpans)
+            if let minWordStart = spans.map(\.startMs).min(), minWordStart < lineStartMs {
+                lineStartMs = minWordStart
+            }
             if let maxWordEnd = spans.map(\.endMs).max(), maxWordEnd > lineEndMs {
                 state.diagnostics.append(
                     LyricDiagnostic(
@@ -163,14 +172,17 @@ public enum YRCParser {
             }
         }
 
-        state.lines.append(
-            LyricLine(
-                startMs: lineRange.startMs,
-                text: bodyResult.text,
-                endMs: lineEndMs,
-                wordSpans: bodyResult.wordSpans
-            )
+        recordOrderingWarningIfNeeded(startMs: lineStartMs, position: input.position, state: &state)
+        let line = LyricLine(
+            startMs: lineStartMs,
+            text: bodyResult.text,
+            endMs: lineEndMs,
+            wordSpans: bodyResult.wordSpans
         )
+        if lineStartMs < lineRange.startMs {
+            state.headerStartMsByLineId[line.id] = lineRange.startMs
+        }
+        state.lines.append(line)
     }
 
     private static func resolveLineRange(

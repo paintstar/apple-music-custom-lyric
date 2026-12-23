@@ -28,6 +28,13 @@ struct ImportWordTimingMergeCard: View {
             matchSummaryBar
             if isMergeSelected {
                 protectionChecklist
+                if merge.mergedMissingWordTimingLineCount > 0 {
+                    missingWordTimingHint
+                } else if merge.mergedMissingWordTimingLineCount == 0
+                    && !merge.existingHasUserStudyData
+                    && merge.incomingHasExtraAnnotationsOrBackgrounds {
+                    incomingExtrasNotice
+                }
             }
         }
         .padding(12)
@@ -67,7 +74,7 @@ struct ImportWordTimingMergeCard: View {
             modeOptionRow(
                 title: "仅补充逐字时间轴（推荐）",
                 subtitle: merge.canApply
-                    ? "仅向完全匹配的原文行写入逐字时间轴，原有文档与学习记录完整保留。"
+                    ? "仅向安全匹配的原文行写入逐字时间轴，原有文档与学习记录完整保留。"
                     : "当前未找到可可靠匹配的原文行，可切换为替换关联",
                 isSelected: commitMode == .mergeWordTimings,
                 isDisabled: isBusy || !merge.canApply
@@ -124,11 +131,11 @@ struct ImportWordTimingMergeCard: View {
 
     private var matchSummaryBar: some View {
         HStack(spacing: 8) {
-            summaryChip("原文完全匹配 \(merge.matchedExactCount) 行", tint: merge.matchedExactCount > 0 ? .green : .secondary)
+            summaryChip("已匹配 \(merge.matchedExactCount) 行", tint: merge.matchedExactCount > 0 ? .green : .secondary)
             summaryChip("存在文本差异 \(merge.textDiffCount) 行", tint: merge.textDiffCount > 0 ? .orange : .secondary)
             summaryChip(
                 "歧义/无法匹配 \(skippedAmbiguousOrUnmatchedCount) 行",
-                tint: skippedAmbiguousOrUnmatchedCount > 0 ? .secondary : .secondary
+                tint: .secondary
             )
             Spacer(minLength: 0)
         }
@@ -182,10 +189,55 @@ struct ImportWordTimingMergeCard: View {
     }
 
     private var studyNotesPromise: String {
+        var details: [String] = []
         if merge.existingStudyNoteCount > 0 {
-            return "保留学习笔记与生词（含现有整句笔记 \(merge.existingStudyNoteCount) 条）"
+            details.append("整句笔记 \(merge.existingStudyNoteCount) 条")
         }
-        return "保留学习笔记与生词"
+        if merge.existingVocabularyCount > 0 {
+            details.append("生词出处 \(merge.existingVocabularyCount) 处")
+        }
+        guard !details.isEmpty else {
+            return "保留学习笔记与生词"
+        }
+        return "保留学习笔记与生词（现有 \(details.joined(separator: " · "))）"
+    }
+
+    private var missingWordTimingHint: some View {
+        Label(missingWordTimingHintText, systemImage: "info.circle")
+            .font(.caption)
+            .foregroundStyle(.orange)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 6))
+            .overlay(
+                RoundedRectangle(cornerRadius: 6)
+                    .strokeBorder(Color.orange.opacity(0.24), lineWidth: 1)
+            )
+    }
+
+    private var missingWordTimingHintText: String {
+        let missing = merge.mergedMissingWordTimingLineCount
+        if !merge.existingHasUserStudyData {
+            return "当前原歌词无额外译注、笔记、生词或时间偏移；合并后仍有 \(missing) 句缺逐字，"
+                + "如需整首完整逐字与和声效果，可改选「导入为新歌词并替换关联」。"
+        }
+        return "合并后仍有 \(missing) 句缺逐字（播放时回退逐行高亮）；"
+            + "可点右上角「预览差异」核对，或改选「导入为新歌词并替换关联」（旧文档仍保留在本地库中）。"
+    }
+
+    private var incomingExtrasNotice: some View {
+        Label(
+            "当前原歌词暂无额外学习记录；「仅补充逐字时间轴」不会导入新来源自带的译文、注音或独立和声行，"
+                + "如需一并获取可改选「导入为新歌词并替换关联」。",
+            systemImage: "info.circle"
+        )
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
     }
 
     private var formattedDelayDescription: String {
@@ -242,7 +294,7 @@ private struct WordTimingMergeDiffSheet: View {
                         .font(.headline)
                     Text(
                         "共 \(merge.totalTargetLines) 行原句："
-                            + "完全匹配 \(merge.matchedExactCount) 行，"
+                            + "已匹配 \(merge.matchedExactCount) 行，"
                             + "文本差异 \(merge.textDiffCount) 行，"
                             + "歧义/无法匹配 \(merge.ambiguousCount + merge.unmatchedCount) 行"
                     )

@@ -54,15 +54,23 @@ struct MusicLibraryBrowserView: View {
                 .accessibilityLabel("返回\(browser.destination.title)")
             }
             Spacer(minLength: 8)
-            if browser.isLoading {
-                ProgressView().controlSize(.small)
-                    .help("正在同步全部歌曲，完成后搜索与分类会包含完整资料库")
-            }
             Button { browser.reload() } label: {
-                Image(systemName: "arrow.clockwise").frame(width: 32, height: 32)
+                HStack(spacing: 6) {
+                    if browser.isLoading {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    Text(browser.isLoading ? "同步中…" : "刷新")
+                }
+                .font(.callout.weight(.medium))
+                .padding(.horizontal, 12)
+                .frame(height: 34)
+                .contentShape(Capsule())
             }
-            .background(.ultraThinMaterial, in: Circle())
-            .help("重新同步音乐资料库")
+            .background(.ultraThinMaterial, in: Capsule())
+            .overlay { Capsule().strokeBorder(.primary.opacity(0.12), lineWidth: 0.75).allowsHitTesting(false) }
+            .help("同步「音乐」资料库的新增、删除与变更并更新本地缓存")
             .accessibilityLabel("刷新音乐资料库")
             .disabled(browser.isLoading)
             searchField.frame(width: min(260, width * 0.52))
@@ -287,13 +295,16 @@ struct MusicLibraryBrowserView: View {
     }
 
     private var syncFooter: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 6) {
             if !browser.isFolder {
-                Text(browser.isPartial
-                     ? "正在同步 \(browser.tracks.count) / \(browser.totalCount) 首 · 搜索与分类将自动补全"
-                     : "已同步 \(browser.tracks.count) 首 · 来自「音乐」App")
+                Text(syncFooterSummary)
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                if let note = browser.syncStatusNote, !note.isEmpty {
+                    Text(note)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 if browser.hasMore {
                     Button(browser.isLoading ? "正在同步……" : "继续同步歌曲") { browser.loadMore() }
                         .disabled(browser.isLoading)
@@ -301,6 +312,19 @@ struct MusicLibraryBrowserView: View {
             }
         }
         .padding(.top, 24)
+    }
+
+    private var syncFooterSummary: String {
+        if browser.isPartial {
+            return "正在同步 \(browser.tracks.count) / \(browser.totalCount) 首 · 搜索与分类将自动补全"
+        }
+        if let syncedAt = browser.lastSyncedAt {
+            let timeText = syncedAt.formatted(
+                Date.FormatStyle().hour(.twoDigits(amPM: .omitted)).minute(.twoDigits)
+            )
+            return "已同步 \(browser.tracks.count) 首 · 本地缓存已保存（\(timeText)）"
+        }
+        return "已同步 \(browser.tracks.count) 首 · 来自「音乐」App"
     }
 
     private func recoverableMessage(_ message: String) -> some View {

@@ -102,7 +102,7 @@ enum LyricRichFormatSupport {
         return (trimmedText, sliceWordSpans(spans, windowStartUTF16: startUTF16, windowEndUTF16: endUTF16))
     }
 
-    /// 剥离和声外层配对的 `(...)` 或 `（...）`，并精确同步调整 `wordSpans` 的 UTF-16 偏移。
+    /// 剥离和声外层配对的圆括号（含全半角混配如 `(...)`、`（...）`、`(...）`、`（...)`），并精确同步调整 `wordSpans` 的 UTF-16 偏移。
     static func stripOuterParentheses(
         _ text: String,
         spans: [LyricWordSpan]?
@@ -114,7 +114,7 @@ enum LyricRichFormatSupport {
               let first = currentText.first,
               let last = currentText.last,
               isMatchingOuterParen(open: first, close: last),
-              outerParenEnclosesEntireText(currentText, open: first, close: last) else {
+              outerParenEnclosesEntireText(currentText) else {
             return (currentText, currentSpans)
         }
 
@@ -263,26 +263,30 @@ enum LyricRichFormatSupport {
         }
     }
 
-    private static func isMatchingOuterParen(open: Character, close: Character) -> Bool {
-        (open == "(" && close == ")") || (open == "（" && close == "）")
+    private static func isOpenParen(_ ch: Character) -> Bool {
+        ch == "(" || ch == "（"
     }
 
-    private static func outerParenEnclosesEntireText(
-        _ text: String,
-        open: Character,
-        close: Character
-    ) -> Bool {
+    private static func isCloseParen(_ ch: Character) -> Bool {
+        ch == ")" || ch == "）"
+    }
+
+    private static func isMatchingOuterParen(open: Character, close: Character) -> Bool {
+        isOpenParen(open) && isCloseParen(close)
+    }
+
+    private static func outerParenEnclosesEntireText(_ text: String) -> Bool {
         var depth = 0
         var index = text.startIndex
         while index < text.endIndex {
             let ch = text[index]
-            if ch == open {
+            if isOpenParen(ch) {
                 depth += 1
-            } else if ch == close {
+            } else if isCloseParen(ch) {
                 depth -= 1
             }
             let next = text.index(after: index)
-            if depth == 0 && next < text.endIndex {
+            if depth <= 0 && next < text.endIndex {
                 return false
             }
             index = next

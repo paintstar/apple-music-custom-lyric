@@ -17,6 +17,24 @@ extension YRCParser {
     private struct EligibleLine {
         var lineIndex: Int
         var startMs: Int64
+        var headerStartMs: Int64?
+        var priorityTier: Int
+    }
+
+    private struct ExactBucketEntry {
+        var lineIndex: Int
+        var isHeaderTimestamp: Bool
+        var priorityTier: Int
+    }
+
+    private struct ToleranceAnchor {
+        var timestampMs: Int64
+        var lineIndex: Int
+        var priorityTier: Int
+    }
+
+    private struct ToleranceCandidate {
+        var lineIndex: Int
         var priorityTier: Int
     }
 
@@ -26,13 +44,16 @@ extension YRCParser {
     }
 
     /// 将网易云配套 `ytlrc`（译文 LRC）与 `yromalrc`（音译 LRC）按时间戳挂载到 `LyricDocument`。
+    /// - Parameter headerStartMsByLineId: 可选的 `line.id -> YRC 原始行头 startMs` 映射（来自 `LyricParseResult.yrcHeaderStartMsByLineId`），
+    ///   防止首词早于行头前扩 `line.startMs` 后导致配套译注漏挂。
     /// - Note: 纯函数，不修改原文档的 `line.id`、`line.text`、`wordSpans` 与已有译文/注音。
     public static func attachAlignedAnnotations(
         to document: LyricDocument,
         translatedLRC: String?,
         romanizedLRC: String?,
         translationLanguage: String = "zh-Hans",
-        pronunciationStyle: PronunciationStyle = .custom
+        pronunciationStyle: PronunciationStyle = .custom,
+        headerStartMsByLineId: [UUID: Int64] = [:]
         // swiftlint:disable:next large_tuple
     ) -> (document: LyricDocument, matchedTranslationCount: Int, matchedPronunciationCount: Int) {
         let translations = parseTimedAnnotations(from: translatedLRC)
@@ -41,7 +62,7 @@ extension YRCParser {
             return (document, 0, 0)
         }
 
-        let eligibleLines = collectEligibleLines(from: document.lines)
+        let eligibleLines = collectEligibleLines(from: document.lines, headerStartMsByLineId: headerStartMsByLineId)
         guard !eligibleLines.isEmpty else {
             return (document, 0, 0)
         }
@@ -114,7 +135,10 @@ extension YRCParser {
 
     /// 收集所有非空打轴行并标定同时间戳优先级：
     /// 0 = 含 `wordSpans` 的逐字行；1 = 含 `endMs` 的定时行；2 = 普通行 / JSON 元数据行。
-    private static func collectEligibleLines(from lines: [LyricLine]) -> [EligibleLine] {
+    private static func collectEligibleLines(
+        from lines: [LyricLine],
+        headerStartMsByLineId: [UUID: Int64]
+    ) -> [EligibleLine] {
         var result: [EligibleLine] = []
         result.reserveCapacity(lines.count)
         for (index, line) in lines.enumerated() {
@@ -127,7 +151,16 @@ extension YRCParser {
             } else {
                 tier = 2
             }
-            result.append(EligibleLine(lineIndex: index, startMs: startMs, priorityTier: tier))
+            let rawHeaderStartMs = headerStartMsByLineId[line.id]
+            let headerStartMs = (rawHeaderStartMs != nil && rawHeaderStartMs != startMs) ? rawHeaderStartMs : nil
+            result.append(
+                EligibleLine(
+                    lineIndex: index,
+                    startMs: startMs,
+                    headerStartMs: headerStartMs,
+                    priorityTier: tier
+                )
+            )
         }
         return result
     }
@@ -138,12 +171,23 @@ extension YRCParser {
         _ annotations: [TimedAnnotation],
         to eligibleLines: [EligibleLine]
     ) -> [AnnotationMatch] {
-        var exactBuckets: [Int64: [EligibleLine]] = [:]
+        var exactBuckets: [Int64: [ExactBucketEntry]] = [:]
         for line in eligibleLines {
-            exactBuckets[line.startMs, default: []].append(line)
+            if let headerStartMs = line.headerStartMs {
+                exactBuckets[headerStartMs, default: []].append(
+                    ExactBucketEntry(lineIndex: line.lineIndex, isHeaderTimestamp: true, priorityTier: line.priorityTier)
+                )
+            }
+            exactBuckets[line.startMs, default: []].append(
+                ExactBucketEntry(lineIndex: line.lineIndex, isHeaderTimestamp: false, priorityTier: line.priorityTier)
+            )
         }
         for key in exactBuckets.keys {
-            exactBuckets[key]?.sort { ($0.priorityTier, $0.lineIndex) < ($1.priorityTier, $1.lineIndex) }
+            exactBuckets[key]?.sort { lhs, rhs in
+                let lhsRank = lhs.isHeaderTimestamp ? 0 : 1
+                let rhsRank = rhs.isHeaderTimestamp ? 0 : 1
+                return (lhsRank, lhs.priorityTier, lhs.lineIndex) < (rhsRank, rhs.priorityTier, rhs.lineIndex)
+            }
         }
 
         var bucketCursor: [Int64: Int] = [:]
@@ -156,8 +200,14 @@ extension YRCParser {
                 unmatchedForTolerance.append(annotation)
                 continue
             }
-            let cursor = bucketCursor[annotation.startMs, default: 0]
-            guard cursor < bucket.count else { continue }
+            var cursor = bucketCursor[annotation.startMs, default: 0]
+            while cursor < bucket.count, claimedLineIndices.contains(bucket[cursor].lineIndex) {
+                cursor += 1
+            }
+            guard cursor < bucket.count else {
+                bucketCursor[annotation.startMs] = cursor
+                continue
+            }
             let target = bucket[cursor]
             bucketCursor[annotation.startMs] = cursor + 1
             claimedLineIndices.insert(target.lineIndex)
@@ -180,14 +230,24 @@ extension YRCParser {
         eligibleLines: [EligibleLine],
         claimedLineIndices: Set<Int>
     ) -> [AnnotationMatch] {
-        let remaining = eligibleLines
-            .filter { !claimedLineIndices.contains($0.lineIndex) }
-            .sorted { ($0.startMs, $0.priorityTier, $0.lineIndex) < ($1.startMs, $1.priorityTier, $1.lineIndex) }
-        guard !remaining.isEmpty else { return [] }
+        var anchors: [ToleranceAnchor] = []
+        anchors.reserveCapacity(eligibleLines.count)
+        for line in eligibleLines where !claimedLineIndices.contains(line.lineIndex) {
+            anchors.append(
+                ToleranceAnchor(timestampMs: line.startMs, lineIndex: line.lineIndex, priorityTier: line.priorityTier)
+            )
+            if let headerStartMs = line.headerStartMs {
+                anchors.append(
+                    ToleranceAnchor(timestampMs: headerStartMs, lineIndex: line.lineIndex, priorityTier: line.priorityTier)
+                )
+            }
+        }
+        guard !anchors.isEmpty else { return [] }
+        anchors.sort { ($0.timestampMs, $0.priorityTier, $0.lineIndex) < ($1.timestampMs, $1.priorityTier, $1.lineIndex) }
 
         var proposals: [Int: [TimedAnnotation]] = [:]
         for annotation in annotations {
-            let candidates = linesWithinTolerance(of: annotation.startMs, in: remaining)
+            let candidates = linesWithinTolerance(of: annotation.startMs, in: anchors)
             guard let uniqueTarget = resolveUniqueToleranceTarget(from: candidates) else { continue }
             proposals[uniqueTarget.lineIndex, default: []].append(annotation)
         }
@@ -202,34 +262,38 @@ extension YRCParser {
 
     private static func linesWithinTolerance(
         of targetMs: Int64,
-        in sortedLines: [EligibleLine]
-    ) -> [EligibleLine] {
+        in sortedAnchors: [ToleranceAnchor]
+    ) -> [ToleranceCandidate] {
         let (lowerBound, lowerOverflow) = targetMs.subtractingReportingOverflow(alignmentToleranceMs)
         let minMs = lowerOverflow ? Int64.min : lowerBound
         let (upperBound, upperOverflow) = targetMs.addingReportingOverflow(alignmentToleranceMs)
         let maxMs = upperOverflow ? Int64.max : upperBound
 
         var low = 0
-        var high = sortedLines.count
+        var high = sortedAnchors.count
         while low < high {
             let mid = low + (high - low) / 2
-            if sortedLines[mid].startMs < minMs {
+            if sortedAnchors[mid].timestampMs < minMs {
                 low = mid + 1
             } else {
                 high = mid
             }
         }
 
-        var result: [EligibleLine] = []
+        var seenLineIndices = Set<Int>()
+        var result: [ToleranceCandidate] = []
         var cursor = low
-        while cursor < sortedLines.count, sortedLines[cursor].startMs <= maxMs {
-            result.append(sortedLines[cursor])
+        while cursor < sortedAnchors.count, sortedAnchors[cursor].timestampMs <= maxMs {
+            let anchor = sortedAnchors[cursor]
+            if seenLineIndices.insert(anchor.lineIndex).inserted {
+                result.append(ToleranceCandidate(lineIndex: anchor.lineIndex, priorityTier: anchor.priorityTier))
+            }
             cursor += 1
         }
         return result
     }
 
-    private static func resolveUniqueToleranceTarget(from candidates: [EligibleLine]) -> EligibleLine? {
+    private static func resolveUniqueToleranceTarget(from candidates: [ToleranceCandidate]) -> ToleranceCandidate? {
         if candidates.count == 1 {
             return candidates[0]
         }
