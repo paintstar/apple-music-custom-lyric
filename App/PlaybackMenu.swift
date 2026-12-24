@@ -14,6 +14,8 @@ struct PlaybackMenu: NSViewRepresentable {
         var isSeparator = false
         var isSectionHeader = false
         var submenu: [Item]?
+        var helpSymbol: String?
+        var toolTip: String?
 
         static let separator = Item(title: "", isSeparator: true)
     }
@@ -118,6 +120,7 @@ struct PlaybackMenu: NSViewRepresentable {
                 native.isEnabled = item.isEnabled && item.action != nil
                 native.state = item.isChecked ? .on : .off
                 applySymbol(item.symbol, to: native)
+                applyHelp(symbol: item.helpSymbol, toolTip: item.toolTip, title: item.title, to: native)
                 actions[tag] = item.action
                 menu.addItem(native)
             }
@@ -128,6 +131,37 @@ struct PlaybackMenu: NSViewRepresentable {
                   let image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) else { return }
             image.isTemplate = true
             menuItem.image = image
+        }
+
+        private func applyHelp(symbol: String?, toolTip: String?, title: String, to menuItem: NSMenuItem) {
+            if let toolTip {
+                menuItem.toolTip = toolTip
+                menuItem.setAccessibilityHelp(toolTip)
+            }
+            guard let symbol else { return }
+            let menuFont = NSFont.menuFont(ofSize: 0)
+            let symbolConfig = NSImage.SymbolConfiguration(
+                pointSize: max(11, menuFont.pointSize - 1),
+                weight: .regular
+            )
+            guard let image = NSImage(systemSymbolName: symbol, accessibilityDescription: "说明")?
+                .withSymbolConfiguration(symbolConfig) else { return }
+            image.isTemplate = true
+            let attachment = NSTextAttachment()
+            attachment.image = image
+            let yOffset = round((menuFont.capHeight - image.size.height) / 2)
+            attachment.bounds = NSRect(x: 0, y: yOffset, width: image.size.width, height: image.size.height)
+            let attributed = NSMutableAttributedString(string: title + "  ", attributes: [.font: menuFont])
+            let attachmentString = NSMutableAttributedString(attachment: attachment)
+            let color: NSColor = menuItem.isEnabled ? .secondaryLabelColor : .tertiaryLabelColor
+            attachmentString.addAttribute(
+                .foregroundColor,
+                value: color,
+                range: NSRange(location: 0, length: attachmentString.length)
+            )
+            attributed.append(attachmentString)
+            menuItem.attributedTitle = attributed
+            menuItem.setAccessibilityTitle(title)
         }
 
         @objc func performAction(_ sender: NSMenuItem) { actions[sender.tag]?() }

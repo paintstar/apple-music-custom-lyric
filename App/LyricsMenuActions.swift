@@ -6,6 +6,11 @@ import ShinAppleKit
 /// 顶栏与独立侧栏共用歌词动作，状态变化后重新计算启用状态。
 @MainActor
 enum LyricsMenuActions {
+    static let appleMusicSyncHelpText =
+        "将当前本地歌词以纯文本写入原版「音乐」App 的自定义歌词字段。"
+        + "若曲目原本自带 Apple Music 官方同步歌词，强制覆盖会替换官方歌词；"
+        + "推荐仅对原版无歌词或本地导入曲目使用。"
+
     static func focusBlurMenuItem(
         inactiveBlurRadius: Binding<Double>,
         isEnabled: Bool = true
@@ -122,7 +127,9 @@ enum LyricsMenuActions {
                 title: "写入「音乐」自定义歌词",
                 symbol: "arrow.up.doc",
                 isEnabled: config.hasDocument && config.canSyncToAppleMusic,
-                action: onSyncToAppleMusic
+                action: onSyncToAppleMusic,
+                helpSymbol: "questionmark.circle",
+                toolTip: Self.appleMusicSyncHelpText
             ))
         }
         if let onOnlineFetch = config.onOnlineFetch {

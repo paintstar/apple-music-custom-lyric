@@ -445,11 +445,12 @@ enum LyricsMotionUICheck {
 
         var showTranslations = true
         blurRadius = LyricsFocusBlurSettings.defaultRadius
-        func menuItems(for target: LyricsPanelModel?) -> [PlaybackMenu.Item] {
+        func menuItems(for target: LyricsPanelModel?, onSyncToAppleMusic: (() -> Void)? = nil) -> [PlaybackMenu.Item] {
             LyricsMenuActions.items(
                 panel: target,
                 showTranslations: Binding(get: { showTranslations }, set: { showTranslations = $0 }),
                 inactiveBlurRadius: blurBinding,
+                onSyncToAppleMusic: onSyncToAppleMusic,
                 onUnlink: {},
                 onEdit: {}
             )
@@ -496,6 +497,35 @@ enum LyricsMotionUICheck {
         }
         menuCoordinator.performAction(nativeTranslationItem)
         precondition(!showTranslations, "子菜单 tag 分配不得覆盖或干扰外层菜单动作")
+
+        let syncMenu = PlaybackMenu.Coordinator(PlaybackMenu(
+            items: menuItems(for: panel, onSyncToAppleMusic: {}),
+            accessibilityLabel: "歌词选项",
+            help: ""
+        )).buildMenu()
+        guard let nativeSyncItem = syncMenu.items.first(where: {
+            $0.accessibilityTitle() == "写入「音乐」自定义歌词"
+        }) else {
+            preconditionFailure("开启 onSyncToAppleMusic 时原生菜单应包含「写入「音乐」自定义歌词」项")
+        }
+        guard let syncAttributedTitle = nativeSyncItem.attributedTitle else {
+            preconditionFailure("「写入「音乐」自定义歌词」菜单项应构建带问号图标附件的 attributedTitle")
+        }
+        var hasHelpAttachment = false
+        syncAttributedTitle.enumerateAttribute(
+            .attachment,
+            in: NSRange(location: 0, length: syncAttributedTitle.length)
+        ) { value, _, stop in
+            if value is NSTextAttachment {
+                hasHelpAttachment = true
+                stop.pointee = true
+            }
+        }
+        precondition(hasHelpAttachment, "attributedTitle 必须包含 NSTextAttachment 问号图标")
+        precondition(
+            nativeSyncItem.toolTip?.contains("覆盖") == true && nativeSyncItem.toolTip?.contains("无歌词") == true,
+            "「写入「音乐」自定义歌词」菜单项 toolTip 应包含覆盖风险与无歌词推荐说明"
+        )
 
         panel.setAutoScrollSuspended(true)
         let suspendedItems = menuItems(for: panel)

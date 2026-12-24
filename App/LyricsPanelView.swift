@@ -202,25 +202,23 @@ private struct ObservedLyricsPanelView: View {
                 let canUnlink = LyricsUnlinkRequest(model: model) != nil
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 8) {
-                        Button("编辑歌词") {
-                            model.beginLyricsEditing()
-                        }
-                        .controlSize(.small)
-                        .disabled(!canEdit)
-                        .help(canEdit ? "打开歌词编辑器修改正文、译文或时间轴" : "当前无法编辑歌词")
-                        Button("解除关联") {
-                            unlinkRequest = LyricsUnlinkRequest(model: model)
-                        }
-                        .controlSize(.small)
-                        .disabled(!canUnlink)
-                        .help(canUnlink ? "解除当前曲目与这份本地歌词的关联" : "当前曲目切换或存储变更中，暂不可解除关联")
+                        Button("编辑歌词") { model.beginLyricsEditing() }
+                            .controlSize(.small).disabled(!canEdit)
+                            .help(canEdit ? "打开歌词编辑器修改正文、译文或时间轴" : "当前无法编辑歌词")
+                        Button("解除关联") { unlinkRequest = LyricsUnlinkRequest(model: model) }
+                            .controlSize(.small).disabled(!canUnlink)
+                            .help(canUnlink ? "解除当前曲目与这份本地歌词的关联" : "当前曲目切换或存储变更中，暂不可解除关联")
                     }
-                    Button(syncModel.isSyncingSingle ? "正在写入「音乐」…" : "写入「音乐」自定义歌词") {
-                        model.syncCurrentLyricsToAppleMusic()
+                    HStack(spacing: 6) {
+                        Button(syncModel.isSyncingSingle ? "正在写入「音乐」…" : "写入「音乐」自定义歌词") {
+                            model.syncCurrentLyricsToAppleMusic()
+                        }
+                        .controlSize(.small).disabled(!canSync).help(untimedSyncHelp(canSync: canSync))
+                        Image(systemName: "questionmark.circle")
+                            .font(.caption).foregroundStyle(.secondary)
+                            .help(LyricsMenuActions.appleMusicSyncHelpText)
+                            .accessibilityLabel("写入「音乐」自定义歌词说明")
                     }
-                    .controlSize(.small)
-                    .disabled(!canSync)
-                    .help(untimedSyncHelp(canSync: canSync))
                 }
             }
         }
@@ -377,7 +375,7 @@ private struct ObservedLyricsPanelView: View {
     private func untimedSyncHelp(canSync: Bool) -> String {
         if syncModel.isBatchRunning { return "批量同步进行中，请稍候" }
         if syncModel.isSyncingSingle { return "正在写入「音乐」自定义歌词，请稍候" }
-        if canSync { return "将当前歌词以纯文本写入「音乐」自定义歌词" }
+        if canSync { return LyricsMenuActions.appleMusicSyncHelpText }
         return "当前曲目缺少本机「音乐」曲目标识、正在切歌或「音乐」连接未就绪"
     }
 
