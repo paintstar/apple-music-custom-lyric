@@ -37,11 +37,12 @@ extension MusicScriptPlaybackController {
         playbackContext: MusicPlaybackContext = MusicPlaybackContext(),
         libraryReader: (any MusicLibraryScriptReading)? = nil,
         lyricsRecoverer: (any MusicLyricsPlaybackRecovering)? = nil,
+        vocabularyReturnExecutor: any MusicVocabularyReturnExecuting = AppleScriptMusicVocabularyReturnExecutor(),
         sampleTime: (@Sendable () -> Int64)? = nil,
         lyricsRecoveryTiming: MusicLyricsRecoveryTiming = .default,
         executionGate: MusicScriptExecutionGate = MusicScriptExecutionGate()
     ) {
-        self.init(executor: executor, startsSampler: false)
+        self.init(executor: executor, startsSampler: false, vocabularyReturnExecutor: vocabularyReturnExecutor)
         self.executionGate = executionGate
         self.playbackCommandQueue = MusicPlaybackCommandQueue(gate: executionGate)
         self.playbackContext = playbackContext

@@ -346,9 +346,11 @@ extension VocabularyBookModel {
     }
 
     func cancelOccurrencePlaybackOutsideEntry(_ entryId: UUID?, source: VocabularyPlaybackSource) {
-        guard let request = pendingPlayback?.request ?? playingOccurrence,
-              request.source == source, request.occurrence.entryId != entryId else { return }
-        cancelOccurrencePlayback(source: source)
+        // 切选词条只清理旧词条的队列确认弹窗，不腰斩已在途的例句定位与自动暂停武装。
+        guard let pending = pendingPlayback,
+              pending.request.source == source,
+              pending.request.occurrence.entryId != entryId else { return }
+        pendingPlayback = nil
     }
 
     private func applyOccurrencePlaybackOutcome(_ result: VocabularyOccurrencePlaybackOutcome, request: VocabularyPlaybackRequest) {

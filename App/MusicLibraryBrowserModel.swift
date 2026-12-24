@@ -71,6 +71,8 @@ final class MusicLibraryBrowserModel: ObservableObject {
     private(set) var scrollResetSequence = 0
 
     let service: MusicLibraryBrowsing?
+    /// 用户从资料库或歌单显式发起播放前触发（用于清除待返回例句书签等跨曲上下文）。
+    var onWillBeginPlayback: (@MainActor () -> Void)?
     private let sortPreferences: MusicLibraryPlaylistSortPreferences
     var diskCache: (any MusicLibraryDiskCaching)?
     var loadTask: Task<Void, Never>?
@@ -233,6 +235,7 @@ final class MusicLibraryBrowserModel: ObservableObject {
         if isPlayingRequest, pendingPlayTrackID == track.id, shuffleEnabled == nil {
             return
         }
+        onWillBeginPlayback?()
         playSequence += 1
         let sequence = playSequence
         let source = destination.source

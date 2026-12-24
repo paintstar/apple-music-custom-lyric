@@ -40,7 +40,7 @@ extension MusicScriptExecutor {
 
 /// 原声例句借用 Music 的公开播放命令。切曲后只在目标曲目已接管播放器时设置位置。
 enum MusicVocabularyPlayback {
-    private static let readinessBudget: Duration = .milliseconds(600)
+    private static let readinessBudget: Duration = .milliseconds(1_500)
     private static let readinessPollInterval: TimeInterval = 0.05
     private static let readbackEventTimeoutSeconds = 1
 

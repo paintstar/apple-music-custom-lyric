@@ -210,6 +210,7 @@ extension AppModel {
     }
 
     private func dismissPresentedStudySheetsForStorageSwitch() {
+        clearVocabularyReturnContext()
         pendingPostImportTapSyncDocumentId = nil
         isImportPresented = false
         isLyricsEditorPresented = false

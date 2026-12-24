@@ -75,6 +75,15 @@ public protocol PlaybackController: AnyObject, Sendable {
     func playVocabularyExample(
         trackKey: String, positionMs: Int64?, replacingQueueFor expected: PlaybackSnapshot
     ) async throws -> VocabularyPlaybackResult
+
+    /// 捕获当前播放上下文作为例句返程书签；未处于有效播放/暂停态或无可靠来源时返回 nil。
+    func captureVocabularyReturnContext() async throws -> VocabularyPlaybackReturnContext?
+
+    /// 依据返程书签恢复原队列、曲目、进度与播放选项；来源或曲目已不可用时返回 false。
+    func restoreVocabularyReturnContext(_ context: VocabularyPlaybackReturnContext) async throws -> Bool
+
+    /// 固定正在等待返程恢复的托管播放清单 ID，防止中途被清理任务移除；传 nil 解除固定。
+    func setPinnedManagedPlaylistID(_ playlistID: String?)
 }
 
 /// 可选能力的默认实现，供未提供对应功能的适配器使用。
@@ -112,4 +121,14 @@ public extension PlaybackController {
     ) async throws -> VocabularyPlaybackResult {
         .queueProtected
     }
+
+    func captureVocabularyReturnContext() async throws -> VocabularyPlaybackReturnContext? {
+        nil
+    }
+
+    func restoreVocabularyReturnContext(_ context: VocabularyPlaybackReturnContext) async throws -> Bool {
+        false
+    }
+
+    func setPinnedManagedPlaylistID(_ playlistID: String?) {}
 }

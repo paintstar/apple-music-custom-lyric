@@ -34,7 +34,7 @@ struct VocabularyBookContainerView: View {
     }
 
     var body: some View {
-        VocabularyBookView(book: book, bottomContentInset: bottomContentInset)
+        VocabularyBookView(book: book, model: model, bottomContentInset: bottomContentInset)
             .task { await book.reload() }
             .onReceive(NotificationCenter.default.publisher(for: .shinVocabularyDidChange)) { notification in
                 if let sender = notification.object as? GRDBLyricsStore, sender !== store {
@@ -52,12 +52,25 @@ struct VocabularyBookContainerView: View {
 /// 侧边栏「单词本与笔记」主页面：检索筛选、双栏主从详情、原声点播、闪卡自测与多格式导出。
 struct VocabularyBookView: View {
     @ObservedObject var book: VocabularyBookModel
+    @ObservedObject var model: AppModel
     var bottomContentInset: CGFloat = 96
     @State private var pendingDeleteEntry: VocabularyEntry?
 
     var body: some View {
         VStack(spacing: 0) {
             toolbarSection
+            if let returnContext = model.vocabularyReturnContext {
+                VocabularyReturnPlaybackBanner(
+                    context: returnContext,
+                    didAutoPause: model.didAutoPauseVocabularyExample,
+                    isRestoring: model.isRestoringVocabularyReturn,
+                    message: model.vocabularyReturnMessage,
+                    onRestore: { model.restoreVocabularyReturnContext() },
+                    onDismiss: { model.dismissVocabularyReturnContext() }
+                )
+                .padding(.horizontal, 22)
+                .padding(.bottom, 10)
+            }
             if let message = book.statusMessage {
                 statusBanner(message)
             }
@@ -66,7 +79,7 @@ struct VocabularyBookView: View {
         }
         .background(Color(nsColor: .underPageBackgroundColor))
         .sheet(isPresented: $book.isFlashcardPresented) {
-            VocabularyFlashcardView(book: book)
+            VocabularyFlashcardView(book: book, model: model)
         }
         .onChange(of: book.selectedEntryId) { _, entryId in
             book.cancelOccurrencePlaybackOutsideEntry(entryId, source: .book)

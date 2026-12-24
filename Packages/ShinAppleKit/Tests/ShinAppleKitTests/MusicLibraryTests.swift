@@ -349,3 +349,120 @@ private final class UnsupportedMusicLibraryStub: MusicLibraryBrowsing {
     }
     func playTrack(_ trackRef: String, in source: MusicLibrarySource) async throws {}
 }
+
+@Suite("例句返程书签与恢复原队列")
+struct VocabularyPlaybackReturnContextTests {
+    private func makeContext(positionMs: Int64, durationMs: Int64?) -> VocabularyPlaybackReturnContext {
+        VocabularyPlaybackReturnContext(
+            trackKey: MockMusicLibrary.tracks[0].trackRef, positionMs: positionMs,
+            durationMs: durationMs, priorStatus: .playing, source: .library
+        )
+    }
+
+    @Test("clampedRestorePositionMs 边界：不足 500ms 归零、曲末留 500ms 余量、无时长原值保留")
+    func clampedRestorePositionBoundaries() {
+        #expect(makeContext(positionMs: -10, durationMs: 180_000).clampedRestorePositionMs == 0)
+        #expect(makeContext(positionMs: 499, durationMs: 180_000).clampedRestorePositionMs == 0)
+        #expect(makeContext(positionMs: 500, durationMs: 180_000).clampedRestorePositionMs == 500)
+        #expect(makeContext(positionMs: 179_800, durationMs: 180_000).clampedRestorePositionMs == 179_500)
+        #expect(makeContext(positionMs: 600, durationMs: 800).clampedRestorePositionMs == 0)
+        #expect(makeContext(positionMs: 12_345, durationMs: nil).clampedRestorePositionMs == 12_345)
+        #expect(makeContext(positionMs: 499, durationMs: nil).clampedRestorePositionMs == 0)
+    }
+
+    @Test("PlaybackController 默认协议扩展安全返回 nil / false 且固定 ID 为空实现")
+    func defaultPlaybackControllerExtensionSafety() async throws {
+        let stub = DefaultPlaybackControllerStub()
+        #expect(try await stub.captureVocabularyReturnContext() == nil)
+        #expect(try await stub.restoreVocabularyReturnContext(makeContext(positionMs: 5_000, durationMs: 180_000)) == false)
+        stub.setPinnedManagedPlaylistID(MockMusicLibrary.playbackContextID)
+    }
+
+    @Test("MockPlaybackController 返程书签捕获、跨曲例句后精准恢复与固定托管清单保护")
+    func captureRestoreAndPinManagedContext() async throws {
+        let player = MockPlaybackController()
+        #expect(try await player.captureVocabularyReturnContext() == nil)
+
+        let playlist = MusicLibrarySource.playlist(id: "B000000000000002")
+        try await player.playTrack(MockMusicLibrary.tracks[1].trackRef, in: playlist)
+        try await player.stop()
+        #expect(try await player.captureVocabularyReturnContext() == nil)
+
+        // 普通歌单暂停态捕获 -> 跨曲例句 -> 一键恢复原歌单/秒数/选项/暂停态
+        try await player.playTrack(MockMusicLibrary.tracks[1].trackRef, in: playlist)
+        _ = try await player.setShuffleEnabled(true)
+        _ = try await player.setRepeatMode(.all)
+        player.advanceTime(byMs: 42_000)
+        try await player.pause()
+        let pausedCtx = try #require(try await player.captureVocabularyReturnContext())
+        #expect(pausedCtx.trackKey == MockMusicLibrary.tracks[1].trackRef && pausedCtx.source == playlist)
+        #expect(pausedCtx.priorStatus == .paused && !pausedCtx.isManagedSource && pausedCtx.positionMs == 42_000)
+        #expect(pausedCtx.shuffleEnabled == true && pausedCtx.repeatMode == .all)
+
+        let exampleRes = try await player.playVocabularyExample(
+            trackKey: MockMusicLibrary.tracks[2].trackRef, positionMs: 12_000, replacingQueueFor: player.snapshot()
+        )
+        #expect(exampleRes == .played)
+        _ = try await player.setShuffleEnabled(false)
+        _ = try await player.setRepeatMode(.one)
+
+        #expect(try await player.restoreVocabularyReturnContext(pausedCtx) == true)
+        #expect(try await player.currentPlaybackSource() == playlist)
+        let restored = player.snapshot()
+        #expect(restored.trackRef == MockMusicLibrary.tracks[1].trackRef && restored.positionMs == 42_000)
+        #expect(restored.status == .paused)
+        let opts = try await player.readOptions()
+        #expect(opts.shuffleEnabled == true && opts.repeatMode == .all)
+        try await player.next()
+        #expect(player.snapshot().trackRef == MockMusicLibrary.tracks[3].trackRef)
+
+        // 托管清单播放态捕获 + 固定 ID 防清理 -> 跨曲例句 -> 恢复托管清单
+        let managedRefs = [MockMusicLibrary.tracks[0].trackRef, MockMusicLibrary.tracks[2].trackRef]
+        try await player.playTracks(managedRefs, startingAt: managedRefs[0], in: .library, shuffleEnabled: false)
+        _ = try await player.setRepeatMode(.off)
+        player.advanceTime(byMs: 179_800)
+        let managedCtx = try #require(try await player.captureVocabularyReturnContext())
+        #expect(managedCtx.isManagedSource && managedCtx.priorStatus == .playing)
+        #expect(managedCtx.clampedRestorePositionMs == 179_500)
+
+        player.setPinnedManagedPlaylistID(MockMusicLibrary.playbackContextID)
+        _ = try await player.playVocabularyExample(
+            trackKey: MockMusicLibrary.tracks[3].trackRef, positionMs: 8_000, replacingQueueFor: player.snapshot()
+        )
+        #expect(
+            try await player.clearManagedPlaybackPlaylists()
+                == MusicManagedPlaylistCleanupSummary(removedCount: 0, skippedPlayingCount: 1)
+        )
+        #expect(try await player.restoreVocabularyReturnContext(managedCtx) == true)
+        #expect(try await player.currentPlaybackSource() == .playlist(id: MockMusicLibrary.playbackContextID))
+        #expect(player.snapshot().trackRef == managedRefs[0] && player.snapshot().positionMs == 179_500)
+        #expect(player.snapshot().status == .playing)
+
+        // 解除固定后清理托管清单，缺失来源/曲目返回 false
+        player.setPinnedManagedPlaylistID(nil)
+        try await player.playTrack(MockMusicLibrary.tracks[1].trackRef, in: .library)
+        #expect(
+            try await player.clearManagedPlaybackPlaylists()
+                == MusicManagedPlaylistCleanupSummary(removedCount: 1, skippedPlayingCount: 0)
+        )
+        #expect(try await player.restoreVocabularyReturnContext(managedCtx) == false)
+        let missingSourceCtx = VocabularyPlaybackReturnContext(
+            trackKey: MockMusicLibrary.tracks[0].trackRef, positionMs: 5_000,
+            priorStatus: .playing, source: .playlist(id: "FFFFFFFFFFFFFFFF")
+        )
+        #expect(try await player.restoreVocabularyReturnContext(missingSourceCtx) == false)
+    }
+}
+
+private final class DefaultPlaybackControllerStub: PlaybackController {
+    func snapshot() -> PlaybackSnapshot { PlaybackSnapshot(trackEpoch: 0, status: .idle) }
+    func subscribe(_ handler: @escaping @Sendable (PlaybackSnapshot) -> Void) -> PlaybackSubscriptionHandle { StubHandle() }
+    func setQueue(_ items: [CatalogIdentity], startAt: CatalogIdentity?) async throws {}
+    func play() async throws {}
+    func pause() async throws {}
+    func seek(positionMs: Int64) async throws {}
+    func next() async throws {}
+    func previous() async throws {}
+    func dispose() {}
+    private final class StubHandle: PlaybackSubscriptionHandle { func cancel() {} }
+}

@@ -8,6 +8,7 @@ struct MockLyricsRejection: Sendable {
 struct MockLibraryState: Sendable {
     var favorites: [String: Bool] = [:]
     var playbackContext: [MusicLibraryTrack] = []
+    var pinnedManagedPlaylistID: String?
     var importedTracks: [MusicLibraryTrack] = []
     var customLyricsByPersistentID: [String: String] = [:]
     var cloudStatusByPersistentID: [String: MusicTrackCloudStatus] = [:]
@@ -107,7 +108,10 @@ extension MockPlaybackController: MusicLibraryBrowsing {
             guard !state.playbackContext.isEmpty else {
                 return MusicManagedPlaylistCleanupSummary(removedCount: 0, skippedPlayingCount: 0)
             }
-            if isManagedContextPlaying {
+            let isPinned = state.pinnedManagedPlaylistID?.caseInsensitiveCompare(
+                MockMusicLibrary.playbackContextID
+            ) == .orderedSame
+            if isManagedContextPlaying || isPinned {
                 return MusicManagedPlaylistCleanupSummary(removedCount: 0, skippedPlayingCount: 1)
             }
             state.playbackContext = []
@@ -352,5 +356,63 @@ extension MockPlaybackController: MusicLibraryBrowsing {
         let normalized = normalizeMockLyrics(text)
         guard normalized.count > maxLength else { return normalized }
         return String(normalized.prefix(maxLength)) + "…"
+    }
+}
+
+extension MockPlaybackController {
+    public func captureVocabularyReturnContext() async throws -> VocabularyPlaybackReturnContext? {
+        try Task.checkCancellation()
+        let current = snapshot()
+        let priorStatus: VocabularyPlaybackReturnContext.PriorStatus
+        switch current.status {
+        case .playing:
+            priorStatus = .playing
+        case .paused:
+            priorStatus = .paused
+        default:
+            return nil
+        }
+        guard let trackKey = current.trackKey, let source = mockPlaybackSource() else { return nil }
+        let options = try await readOptions()
+        return VocabularyPlaybackReturnContext(
+            trackKey: trackKey,
+            trackTitle: current.title,
+            artist: current.artist,
+            positionMs: max(0, current.positionMs ?? 0),
+            durationMs: current.durationMs,
+            priorStatus: priorStatus,
+            source: source,
+            isManagedSource: source == .playlist(id: MockMusicLibrary.playbackContextID),
+            shuffleEnabled: options.shuffleEnabled,
+            repeatMode: options.repeatMode
+        )
+    }
+
+    public func restoreVocabularyReturnContext(_ context: VocabularyPlaybackReturnContext) async throws -> Bool {
+        try Task.checkCancellation()
+        let tracks: [MusicLibraryTrack]
+        do {
+            tracks = try libraryTracks(in: context.source)
+        } catch MusicLibraryError.sourceUnavailable {
+            return false
+        }
+        guard let index = tracks.firstIndex(where: { $0.trackRef == context.trackKey }) else { return false }
+        setMockQueue(tracks.map { track in
+            MockTrack(
+                identity: CatalogIdentity(storefront: "mock", catalogSongId: track.persistentID),
+                title: track.title, artist: track.artist, durationMs: track.durationMs, trackRef: track.trackRef
+            )
+        }, startAt: index, librarySource: context.source)
+        try await seek(positionMs: context.clampedRestorePositionMs)
+        if let shuffleEnabled = context.shuffleEnabled { _ = try await setShuffleEnabled(shuffleEnabled) }
+        if let repeatMode = context.repeatMode { _ = try await setRepeatMode(repeatMode) }
+        if context.priorStatus == .paused { try await pause() }
+        return true
+    }
+
+    public func setPinnedManagedPlaylistID(_ playlistID: String?) {
+        mockLibraryState.withLock { state in
+            state.pinnedManagedPlaylistID = playlistID
+        }
     }
 }

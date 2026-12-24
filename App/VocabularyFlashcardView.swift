@@ -4,11 +4,22 @@ import ShinAppleKit
 /// 闪卡自测弹窗：结合歌曲原声例句进行记忆抽查与掌握度分级标记。
 struct VocabularyFlashcardView: View {
     @ObservedObject var book: VocabularyBookModel
+    @ObservedObject var model: AppModel
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             headerBar
+            if let returnContext = model.vocabularyReturnContext {
+                VocabularyReturnPlaybackBanner(
+                    context: returnContext,
+                    didAutoPause: model.didAutoPauseVocabularyExample,
+                    isRestoring: model.isRestoringVocabularyReturn,
+                    message: model.vocabularyReturnMessage,
+                    onRestore: { model.restoreVocabularyReturnContext() },
+                    onDismiss: { model.dismissVocabularyReturnContext() }
+                )
+            }
             if let message = book.statusMessage {
                 statusBanner(message)
             }

@@ -1,4 +1,5 @@
 import Foundation
+import os
 import ShinAppleKit
 
 /// 仅记录本 App 创建的歌单。随机标记和成员共同防止认领同名或被用户改动的歌单。
@@ -45,6 +46,7 @@ final class MusicPlaybackContext {
     private let retainedContextCount: Int
     private let nowNanos: @Sendable () -> UInt64
     private var recentPlaybackRequestNanos: [UUID: UInt64] = [:]
+    private let pinnedPlaylistIDLock = OSAllocatedUnfairLock<String?>(initialState: nil)
     /// 连续区间整批复制，限制单次脚本工作量；常见歌单可用两段区间完成旋转。
     static let copyBatchSize = 256
     /// 默认保留当前与最近一个共 2 个上下文供会话内复用与 donor 复制；每次成功在短预算内最多处理两个更旧清单。
@@ -84,6 +86,12 @@ final class MusicPlaybackContext {
     }
 
     func ownedPlaylistNames() -> [String: String] { store.ownedPlaylistNames() }
+    func setPinnedPlaylistID(_ playlistID: String?) { pinnedPlaylistIDLock.withLock { $0 = playlistID } }
+
+    func isPinnedPlaylist(_ playlistID: String) -> Bool {
+        guard let pinnedID = pinnedPlaylistIDLock.withLock({ $0 }) else { return false }
+        return playlistID == pinnedID || playlistID.caseInsensitiveCompare(pinnedID) == .orderedSame
+    }
 
     func shuffle(_ ids: [String], in source: MusicLibrarySource, checkCancellation: () throws -> Void) throws {
         guard !ids.isEmpty, Set(ids).count == ids.count, ids.allSatisfy(SongBinding.isValidPersistentID) else {
@@ -229,7 +237,7 @@ final class MusicPlaybackContext {
         for _ in 0..<Self.reclamationAttempts {
             guard owned.count > retainedContextCount, DispatchTime.now().uptimeNanoseconds < deadline,
                   let index = owned.firstIndex(where: {
-                      source != .playlist(id: $0.playlistID) && !attempted.contains($0.token)
+                      source != .playlist(id: $0.playlistID) && !isPinnedPlaylist($0.playlistID) && !attempted.contains($0.token)
                   }) else { break }
             let obsolete = owned[index]
             attempted.insert(obsolete.token)
@@ -240,11 +248,7 @@ final class MusicPlaybackContext {
                 } else {
                     owned.append(owned.remove(at: index))
                 }
-            } catch is CancellationError {
-                break
-            } catch {
-                owned.append(owned.remove(at: index))
-            }
+            } catch is CancellationError { break } catch { owned.append(owned.remove(at: index)) }
             save()
         }
     }

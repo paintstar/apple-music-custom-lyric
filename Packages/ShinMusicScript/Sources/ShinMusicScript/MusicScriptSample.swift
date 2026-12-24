@@ -73,24 +73,60 @@ struct MusicScriptSample: Sendable {
 /// Music 可能先读到例句位置，随后短暂读到初始化位置或跳转前的位置。
 /// 连续命中才确认跳转，并在确认后的短窗口内保留已读取的有效样本。
 struct MusicVocabularyReadback: Sendable {
-    static let confirmationBudget: Duration = .milliseconds(600)
+    static let confirmationBudget: Duration = .milliseconds(1_500)
     static let pollInterval: TimeInterval = 0.05
     private static let protectionMs: Int64 = 1_200
-    private static let positionToleranceMs: Int64 = 400
+    private static let positionToleranceMs: Int64 = 800
+    private static let maxConfirmationElapsedMs: Int64 = 2_000
+    private static let maxBackwardMatchJitterMs: Int64 = 250
 
     let trackRef: String
     let targetMs: Int64
     let previousPositionMs: Int64?
+    let requestedAtMs: Int64?
     var confirmedAtMs: Int64?
 
-    func confirms(_ sample: MusicScriptSample, following firstMatchAtMs: Int64?) -> Bool {
+    init(
+        trackRef: String,
+        targetMs: Int64,
+        previousPositionMs: Int64?,
+        requestedAtMs: Int64? = nil,
+        confirmedAtMs: Int64? = nil
+    ) {
+        self.trackRef = trackRef
+        self.targetMs = targetMs
+        self.previousPositionMs = previousPositionMs
+        self.requestedAtMs = requestedAtMs
+        self.confirmedAtMs = confirmedAtMs
+    }
+
+    func confirms(
+        _ sample: MusicScriptSample,
+        following firstMatchAtMs: Int64?,
+        firstMatchPositionMs: Int64? = nil
+    ) -> Bool {
         guard case .snapshot(let raw) = sample.outcome,
               raw.persistentID.map(SongBinding.trackKey(persistentID:)) == trackRef,
               raw.playerStateCode == MusicScriptPlayerState.playing,
               let position = raw.positionSeconds.flatMap(MusicScriptMapping.secondsToMs) else { return false }
-        let elapsedMs = firstMatchAtMs.map { max(sample.sampledAtMs - $0, 0) } ?? 0
+        let anchorAtMs = requestedAtMs ?? firstMatchAtMs
+        let elapsedMs = min(anchorAtMs.map { max(sample.sampledAtMs - $0, 0) } ?? 0, Self.maxConfirmationElapsedMs)
         let offset = position - targetMs
-        return offset >= -Self.positionToleranceMs && offset <= elapsedMs + Self.positionToleranceMs
+        guard offset >= -Self.positionToleranceMs && offset <= elapsedMs + Self.positionToleranceMs else { return false }
+        if let firstMatchAtMs, let firstMatchPositionMs {
+            if firstMatchPositionMs > 0, position == 0, targetMs > 0 { return false }
+            let deltaTime = min(max(sample.sampledAtMs - firstMatchAtMs, 0), Self.maxConfirmationElapsedMs)
+            let deltaPos = position - firstMatchPositionMs
+            guard deltaPos >= -Self.maxBackwardMatchJitterMs
+                && deltaPos <= deltaTime + Self.positionToleranceMs else { return false }
+        }
+        return true
+    }
+
+    func matchedSample(_ sample: MusicScriptSample) -> (atMs: Int64, positionMs: Int64)? {
+        guard case .snapshot(let raw) = sample.outcome,
+              let position = raw.positionSeconds.flatMap(MusicScriptMapping.secondsToMs) else { return nil }
+        return (sample.sampledAtMs, position)
     }
 
     func shouldContinueWaiting(for sample: MusicScriptSample) -> Bool {
@@ -133,8 +169,11 @@ struct MusicVocabularyReadback: Sendable {
         let movement = positionMs - lastPosition
         // 初始化后的起点也可能已经播放了几百毫秒，不能只认精确的零。
         if movement < -tolerance, positionMs <= elapsedMs + tolerance { return true }
-        guard let previousPositionMs, abs(previousPositionMs - targetMs) > 2 * tolerance,
-              abs(positionMs - previousPositionMs) <= tolerance else { return false }
+        guard let previousPositionMs,
+              abs(previousPositionMs - targetMs) > 2 * tolerance,
+              abs(positionMs - targetMs) > 2 * tolerance,
+              positionMs >= previousPositionMs - tolerance,
+              positionMs <= previousPositionMs + elapsedMs + 1_200 else { return false }
         let sincePrevious = max(snapshot.sampledAtMonotonicMs - previous.sampledAtMonotonicMs, 0)
         return movement < -tolerance || movement > sincePrevious + tolerance
     }

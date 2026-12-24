@@ -125,14 +125,17 @@ struct AppleScriptExecutorParsingTests {
 
 struct ExecutorConstructionTests {
 
-    @Test("停止和切歌通过注入的公开脚本执行器发送，失败不能静默吞掉")
+    @Test("暂停、停止和切歌通过注入的公开脚本执行器发送，失败不能静默吞掉")
     func transportUsesCommandExecutor() throws {
         let commands = FakeMusicScriptExecutor()
         let executor = ScriptingBridgeExecutor(commandExecutor: commands)
+        try executor.pause()
         try executor.stop()
         try executor.nextTrack()
         try executor.previousTrack()
-        #expect(commands.recordedCommands == ["stop", "nextTrack", "previousTrack"])
+        #expect(commands.recordedCommands == ["pause", "stop", "nextTrack", "previousTrack"])
+        commands.failCommand("pause", with: .timeout)
+        #expect(throws: MusicScriptFailure.timeout) { try executor.pause() }
         commands.failCommand("nextTrack", with: .permissionDenied)
         #expect(throws: MusicScriptFailure.permissionDenied) { try executor.nextTrack() }
         commands.failCommand("previousTrack", with: .timeout)

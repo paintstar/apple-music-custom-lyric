@@ -6,6 +6,8 @@ extension AppModel {
     func playPrevious() { changeTrack(forward: false) }
 
     func togglePlayPause() {
+        disarmVocabularyAutoPause()
+        didAutoPauseVocabularyExample = false
         launchPlaybackTask { [weak self] in
             guard let self else { return }
             do {
@@ -24,6 +26,8 @@ extension AppModel {
 
     func stopPlayback() {
         guard case .ready = setup, !isChangingTrack, snapshot.capabilities?.stop == true else { return }
+        disarmVocabularyAutoPause()
+        didAutoPauseVocabularyExample = false
         let expected = controller.snapshot()
         playbackMessage = nil
         launchPlaybackTask { [weak self] in
@@ -45,6 +49,7 @@ extension AppModel {
 
     private func changeTrack(forward: Bool) {
         guard !isChangingTrack else { return }
+        clearVocabularyReturnContext()
         transportSequence += 1
         let sequence = transportSequence
         let expected = controller.snapshot()

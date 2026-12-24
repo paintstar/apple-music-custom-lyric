@@ -184,23 +184,37 @@ struct ContentView: View {
             browserPage.frame(maxWidth: .infinity, maxHeight: .infinity)
                 // 浮栏不参与资料库尺寸求解，进度更新只重排覆盖层。
                 .overlay(alignment: .bottom) {
-                    PlayerBarView(artworkStore: model.artworkStore,
-                                  availableWidth: playerWidth,
-                                  onNowPlaying: { showNowPlaying() },
-                                  onToggleLyrics: { toggleLibraryLyrics(isVisible: hasLyrics) },
-                                  showsLyrics: hasLyrics,
-                                  floatingLyricsControl: floatingLyricsControl,
-                                  trailingMenu: AnyView(navigationMenu()
-                                    .frame(width: PlaybackControlSizing.optionSide, height: PlaybackControlSizing.optionSide)),
-                                  playbackListVisibility: $showsPlaybackList)
-                        .frame(maxWidth: PlayerBarView.maximumWidth)
-                        .background {
-                            GeometryReader { geometry in
-                                Color.clear.preference(key: FloatingPlayerHeightKey.self, value: geometry.size.height)
-                            }
+                    VStack(spacing: 8) {
+                        if selection != .vocabulary, let returnContext = model.vocabularyReturnContext {
+                            VocabularyReturnPlaybackBanner(
+                                context: returnContext,
+                                didAutoPause: model.didAutoPauseVocabularyExample,
+                                isRestoring: model.isRestoringVocabularyReturn,
+                                message: model.vocabularyReturnMessage,
+                                compact: true,
+                                onRestore: { model.restoreVocabularyReturnContext() },
+                                onDismiss: { model.dismissVocabularyReturnContext() }
+                            )
+                            .frame(maxWidth: PlayerBarView.maximumWidth)
                         }
-                        .padding(.horizontal, Self.floatingPlayerMargin)
-                        .padding(.bottom, 20)
+                        PlayerBarView(artworkStore: model.artworkStore,
+                                      availableWidth: playerWidth,
+                                      onNowPlaying: { showNowPlaying() },
+                                      onToggleLyrics: { toggleLibraryLyrics(isVisible: hasLyrics) },
+                                      showsLyrics: hasLyrics,
+                                      floatingLyricsControl: floatingLyricsControl,
+                                      trailingMenu: AnyView(navigationMenu()
+                                        .frame(width: PlaybackControlSizing.optionSide, height: PlaybackControlSizing.optionSide)),
+                                      playbackListVisibility: $showsPlaybackList)
+                            .frame(maxWidth: PlayerBarView.maximumWidth)
+                            .background {
+                                GeometryReader { geometry in
+                                    Color.clear.preference(key: FloatingPlayerHeightKey.self, value: geometry.size.height)
+                                }
+                            }
+                    }
+                    .padding(.horizontal, Self.floatingPlayerMargin)
+                    .padding(.bottom, 20)
                 }
                 .onPreferenceChange(FloatingPlayerHeightKey.self) { height in
                     guard height > 0, floatingPlayerHeight != height else { return }

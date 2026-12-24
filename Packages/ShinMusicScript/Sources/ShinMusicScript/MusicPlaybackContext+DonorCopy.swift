@@ -132,7 +132,7 @@ extension MusicPlaybackContext {
         let snapshot = owned
         for ownership in snapshot {
             try checkCancellation()
-            if isWithinRecentPlaybackGraceWindow(ownership) {
+            if isPinnedPlaylist(ownership.playlistID) || isWithinRecentPlaybackGraceWindow(ownership) {
                 skippedPlayingCount += 1
                 continue
             }
@@ -157,6 +157,11 @@ extension MusicPlaybackContext {
             removedCount: removedCount,
             skippedPlayingCount: skippedPlayingCount
         )
+    }
+
+    func ownership(forPlaylistID playlistID: String) -> MusicPlaybackContextOwnership? {
+        owned.last { $0.playlistID == playlistID }
+            ?? owned.last { $0.playlistID.caseInsensitiveCompare(playlistID) == .orderedSame }
     }
 
     func relocateStorage(to directory: URL) throws {

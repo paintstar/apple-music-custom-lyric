@@ -21,7 +21,10 @@ final class AppModel: ObservableObject {
     @Published private(set) var isTerminating = false
     /// 官方音乐资料库与本机歌词库独立；首次打开浏览页时再加载。
     var musicLibraryBrowser: MusicLibraryBrowserModel {
-        didSet { libraryCacheStorage.attach(browser: musicLibraryBrowser) }
+        didSet {
+            libraryCacheStorage.attach(browser: musicLibraryBrowser)
+            musicLibraryBrowser.onWillBeginPlayback = { [weak self] in self?.clearVocabularyReturnContext() }
+        }
     }
     let libraryCacheStorage: LibraryCacheStorageModel
     lazy var playbackOptions: PlaybackOptionsModel = {
@@ -108,6 +111,10 @@ final class AppModel: ObservableObject {
     @Published var isAIKeyPointsPresented = false { didSet { updateLyricsScrollSuspension() } }
     @Published var aiKeyPointsModel: AIKeyPointsModel?
     @Published var lyricsStudy: LyricsStudyModel?
+    @Published var vocabularyReturnContext: VocabularyPlaybackReturnContext?
+    @Published var isRestoringVocabularyReturn = false
+    @Published var didAutoPauseVocabularyExample = false
+    @Published var vocabularyReturnMessage: String?
     let appleMusicLyricsSync = AppleMusicLyricsSyncModel()
     let appUpdate: AppUpdateModel
     /// 上一次由播放快照触发歌词查询的曲目键与 epoch。
@@ -136,6 +143,12 @@ final class AppModel: ObservableObject {
     /// 当前歌词库的文件变更订阅；换库扩展安装，退出或释放时取消。
     var lyricsStoreChangesTask: Task<Void, Never>?
     var importTask: Task<Void, Never>?
+    var vocabularyAutoPause = VocabularyAutoPauseEvaluator()
+    var vocabularyAutoPauseTask: Task<Void, Never>?
+    var vocabularyAutoPauseActionTask: Task<Void, Never>?
+    var vocabularyAutoPauseGeneration = 0
+    var vocabularyReturnRestoreTask: Task<Void, Never>?
+    var vocabularyReturnGeneration = 0
     let audioLinkImporter: any AudioLinkImporting
     let amllClient: AMLLTTMLClient
 
@@ -165,6 +178,7 @@ final class AppModel: ObservableObject {
             ?? Self.makeDefaultAudioLinkImporter(isMock: isMock, controller: controller)
         self.appUpdate = Self.makeAppUpdateModel(isMock: isMock)
         self.amllClient = Self.makeAMLLClient(isMock: isMock)
+        self.musicLibraryBrowser.onWillBeginPlayback = { [weak self] in self?.clearVocabularyReturnContext() }
     }
 
     deinit {
@@ -172,6 +186,7 @@ final class AppModel: ObservableObject {
         searchTask?.cancel(); debounceTask?.cancel(); transportTask?.cancel()
         playbackTasks.values.forEach { $0.cancel() }
         lyricsRefreshTask?.cancel(); lyricsStoreChangesTask?.cancel(); importTask?.cancel()
+        vocabularyAutoPauseTask?.cancel(); vocabularyAutoPauseActionTask?.cancel(); vocabularyReturnRestoreTask?.cancel()
     }
 
     // MARK: - 启动与权限
@@ -236,6 +251,7 @@ final class AppModel: ObservableObject {
         lyricsPanel?.refreshLivePresentation()
         handleLyricsTrackChange(snapshot)
         evaluateABLoopIfNeeded(for: snapshot)
+        evaluateVocabularyAutoPauseIfNeeded(for: snapshot)
     }
 
     /// 快照驱动的自动化权限状态（仅真实模式）。
@@ -310,6 +326,7 @@ final class AppModel: ObservableObject {
     /// 点击结果行（仅 Mock 模式）：装载队列并播放（同一份结果作为队列）。
     func play(_ summary: SongSummary) {
         guard !isTerminating, searchService != nil else { return }
+        clearVocabularyReturnContext()
         selectedSong = summary
         playbackMessage = nil
         let identities = results.map(\.identity)
@@ -330,6 +347,8 @@ final class AppModel: ObservableObject {
         let current = controller.snapshot()
         guard !isTerminating, !isChangingTrack, isCurrentTrack(expected),
               Self.canSeek(current, isMock: isMock) else { return }
+        disarmVocabularyAutoPause()
+        didAutoPauseVocabularyExample = false
         seekSequence += 1
         let sequence = seekSequence
         let target = min(max(ms, 0), max(current.durationMs ?? ms, 0))
@@ -365,27 +384,31 @@ final class AppModel: ObservableObject {
         }
     }
 
+    // MARK: 在线歌词获取、手动导入与链接导入（编排在 AppModel+LyricsFetch.swift）
+
+    /// 在线获取弹窗呈现开关。
+    @Published var isLyricsFetchPresented = false
+    /// 获取流程状态（nil = 未打开；目标在创建时固定）。
+    /// setter 为 internal：获取扩展（AppModel+LyricsFetch.swift）装配弹窗时写入。
+    @Published var lyricsFetchModel: NeteaseLyricsFetchModel?
+    /// 链接导入音频流程状态。
+    @Published var audioLinkImportModel: AudioLinkImportModel?
+}
+
+extension AppModel {
     // 会话过期处理（切歌/播放路径）：自动化权限被拒会把状态机拉回
     // automationDenied，由状态区呈现「打开自动化权限设置」按钮（用户显式
     // 触发）；绝不自动循环重新弹窗。曲目不可用与超时各自有区分文案。
     func handlePlaybackError(_ error: PlaybackError) {
         switch error {
-        case .unauthorized:
-            setup = .automationDenied
-        case .configurationMissing:
-            setup = .failed("应用配置不可用")
-        case .userCancelled:
-            break
-        case .musicNotRunning:
-            playbackMessage = "「音乐」App 未运行：请打开音乐并选歌播放。"
-        case .network:
-            playbackMessage = "网络失败，请检查连接。"
-        case .trackUnavailable:
-            playbackMessage = "该曲目当前不可播放（可能需要订阅、已下架，或不在本机音乐库）。"
-        case .initializationFailed(let reason):
-            playbackMessage = "播放器初始化失败：\(reason)"
-        case .unknown(let raw):
-            playbackMessage = "播放失败：\(raw)"
+        case .unauthorized: setup = .automationDenied
+        case .configurationMissing: setup = .failed("应用配置不可用")
+        case .userCancelled: break
+        case .musicNotRunning: playbackMessage = "「音乐」App 未运行：请打开音乐并选歌播放。"
+        case .network: playbackMessage = "网络失败，请检查连接。"
+        case .trackUnavailable: playbackMessage = "该曲目当前不可播放（可能需要订阅、已下架，或不在本机音乐库）。"
+        case .initializationFailed(let reason): playbackMessage = "播放器初始化失败：\(reason)"
+        case .unknown(let raw): playbackMessage = "播放失败：\(raw)"
         }
     }
 
@@ -444,23 +467,9 @@ final class AppModel: ObservableObject {
         }
     }
 
-    // MARK: 在线歌词获取、手动导入与链接导入（编排在 AppModel+LyricsFetch.swift）
-
-    /// 在线获取弹窗呈现开关。
-    @Published var isLyricsFetchPresented = false
-    /// 获取流程状态（nil = 未打开；目标在创建时固定）。
-    /// setter 为 internal：获取扩展（AppModel+LyricsFetch.swift）装配弹窗时写入。
-    @Published var lyricsFetchModel: NeteaseLyricsFetchModel?
-    /// 链接导入音频流程状态。
-    @Published var audioLinkImportModel: AudioLinkImportModel?
-
     /// 能否发起在线获取（与导入同门槛：有明确曲目键且导入服务可用）。
-    var canBeginOnlineFetch: Bool {
-        importFlow != nil && currentTrackKey != nil
-    }
-}
+    var canBeginOnlineFetch: Bool { importFlow != nil && currentTrackKey != nil }
 
-extension AppModel {
     /// 同步失效与取消先于清理，防止退出等待期间再发起播放或自动获取。
     func prepareForTermination() {
         guard !isTerminating else { return }
@@ -471,24 +480,16 @@ extension AppModel {
         searchTask?.cancel(); debounceTask?.cancel(); transportTask?.cancel()
         playbackTasks.values.forEach { $0.cancel() }; playbackTasks.removeAll()
         lyricsRefreshTask?.cancel(); lyricsStoreChangesTask?.cancel(); importTask?.cancel()
+        clearVocabularyReturnContext()
         pendingPostImportTapSyncDocumentId = nil
-        autoFetch?.invalidateCurrentRun()
-        lyricsFetchModel?.cancel()
-        audioLinkImportModel?.cancelImport()
-        aiStudyPreviewModel?.invalidate()
-        aiStudyPreviewModel = nil
-        aiKeyPointsModel?.invalidate()
-        aiKeyPointsModel = nil
-        lyricsStudy?.invalidate()
-        appleMusicLyricsSync.invalidate()
-        terminateAppUpdate()
+        autoFetch?.invalidateCurrentRun(); lyricsFetchModel?.cancel(); audioLinkImportModel?.cancelImport()
+        aiStudyPreviewModel?.invalidate(); aiStudyPreviewModel = nil
+        aiKeyPointsModel?.invalidate(); aiKeyPointsModel = nil
+        lyricsStudy?.invalidate(); appleMusicLyricsSync.invalidate(); terminateAppUpdate()
         lyricsPanel?.setAutoScrollSuspended(true)
         artworkStore.handleTrackChange(PlaybackSnapshot(), controller: controller)
-        musicLibraryBrowser.cancelForTermination()
-        playbackOptions.cancel()
-        isChangingTrack = true
-        waitingForTransportChange = nil
-        pendingSeek = nil
+        musicLibraryBrowser.cancelForTermination(); playbackOptions.cancel()
+        isChangingTrack = true; waitingForTransportChange = nil; pendingSeek = nil
         controller.dispose()
     }
 }

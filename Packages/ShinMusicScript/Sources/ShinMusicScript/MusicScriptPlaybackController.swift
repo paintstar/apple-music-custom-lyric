@@ -72,6 +72,7 @@ public final class MusicScriptPlaybackController: PlaybackController, @unchecked
     /// 重型资料库读取有自己的串行执行器，不能阻塞播放采样锁。
     var libraryCache: MusicLibraryCache
     var lyricsPlaybackRecoverer: any MusicLyricsPlaybackRecovering = AppleScriptLyricsPlaybackRecoverer()
+    var vocabularyReturnExecutor: any MusicVocabularyReturnExecuting
     var lyricsRecoveryTiming = MusicLyricsRecoveryTiming.default
     private let capabilities = PlaybackCapabilities(playPause: true, next: true, previous: true, seek: true, stop: true)
 
@@ -87,9 +88,11 @@ public final class MusicScriptPlaybackController: PlaybackController, @unchecked
         artworkProvider: (any MusicArtworkProviding)? = nil,
         samplingIntervalMs: Int = MusicScriptPlaybackController.defaultSamplingIntervalMs,
         startsSampler: Bool = true,
-        playbackContextDirectory: URL? = nil
+        playbackContextDirectory: URL? = nil,
+        vocabularyReturnExecutor: any MusicVocabularyReturnExecuting = AppleScriptMusicVocabularyReturnExecutor()
     ) {
         self.executor = executor
+        self.vocabularyReturnExecutor = vocabularyReturnExecutor
         self.artworkAccess = MusicCurrentArtworkAccess(executor: executor, provider: artworkProvider, executorLock: executorLock)
         let contextStore = playbackContextDirectory.map { MusicPlaybackContextStore(directory: $0) }
             ?? MusicPlaybackContextStore(defaults: .standard)
@@ -162,9 +165,7 @@ public final class MusicScriptPlaybackController: PlaybackController, @unchecked
 
     // MARK: - PlaybackController
 
-    public func snapshot() -> PlaybackSnapshot {
-        state.withLock { $0.snapshot }
-    }
+    public func snapshot() -> PlaybackSnapshot { state.withLock { $0.snapshot } }
 
     @discardableResult
     public func subscribe(
@@ -243,9 +244,7 @@ public final class MusicScriptPlaybackController: PlaybackController, @unchecked
         try await performTransportCommand { try self.executor.previousTrack() }
     }
 
-    var isDisposed: Bool {
-        state.withLock { $0.disposed }
-    }
+    var isDisposed: Bool { state.withLock { $0.disposed } }
 
     public func dispose() {
         let tasks: [Task<Void, Never>] = state.withLock { s in
@@ -316,7 +315,8 @@ public final class MusicScriptPlaybackController: PlaybackController, @unchecked
                 state.withLock { $0.vocabularyReadback = nil }
                 let readback = MusicVocabularyReadback(
                     trackRef: trackKey, targetMs: targetMs,
-                    previousPositionMs: previous.trackRef == trackKey ? previous.positionMs : nil
+                    previousPositionMs: previous.trackRef == trackKey ? previous.positionMs : nil,
+                    requestedAtMs: sampleTime()
                 )
                 return try confirmVocabularyPosition(readback, checkCancellation: checkCancellation)
             }
@@ -440,13 +440,13 @@ extension MusicScriptPlaybackController {
         _ readback: MusicVocabularyReadback, checkCancellation: () throws -> Void
     ) throws -> (VocabularyPlaybackResult, TransportSnapshot) {
         let deadline = ContinuousClock.now.advanced(by: MusicVocabularyReadback.confirmationBudget)
-        var firstMatchAtMs: Int64?
+        var firstMatch: (atMs: Int64, positionMs: Int64)?
         while true {
             try checkCancellation()
             let sample = readSampleLocked()
             try checkCancellation()
-            let matches = readback.confirms(sample, following: firstMatchAtMs)
-            if matches, firstMatchAtMs != nil {
+            let matches = readback.confirms(sample, following: firstMatch?.atMs, firstMatchPositionMs: firstMatch?.positionMs)
+            if matches, firstMatch != nil {
                 var protection = readback
                 protection.confirm(at: sample.sampledAtMs)
                 return (.played, .ready(merge(sample, confirming: protection)))
@@ -454,7 +454,7 @@ extension MusicScriptPlaybackController {
             if !matches && (ContinuousClock.now >= deadline || !readback.shouldContinueWaiting(for: sample)) {
                 return (.targetNotReady, .ready(merge(sample)))
             }
-            firstMatchAtMs = matches ? sample.sampledAtMs : nil
+            firstMatch = matches ? readback.matchedSample(sample) : nil
             Thread.sleep(forTimeInterval: MusicVocabularyReadback.pollInterval)
         }
     }

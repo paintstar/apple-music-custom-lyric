@@ -93,7 +93,10 @@ struct PlaybackListView: View {
 
     private func row(_ track: MusicLibraryTrack) -> some View {
         let isCurrent = track.trackRef == model.snapshot.trackKey
-        return Button { list.play(track) } label: {
+        return Button {
+            model.clearVocabularyReturnContext()
+            list.play(track)
+        } label: {
             HStack(spacing: 10) {
                 MusicLibraryArtworkView(browser: browser, trackRef: track.trackRef, source: list.artworkSource)
                     .frame(width: 36, height: 36).clipShape(RoundedRectangle(cornerRadius: 5))

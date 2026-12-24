@@ -148,9 +148,7 @@ public final class ScriptingBridgeExecutor: MusicScriptExecutor, MusicArtworkPro
     }
 
     public func pause() throws {
-        try sendCommand { app in
-            app.pause?()
-        }
+        try commandExecutor.pause()
     }
 
     public func stop() throws {
