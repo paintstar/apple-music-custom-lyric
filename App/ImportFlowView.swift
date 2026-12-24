@@ -197,9 +197,13 @@ struct ImportFlowView: View {
                     ImportWordTimingMergeCard(
                         merge: merge,
                         commitMode: flow.commitMode,
+                        inheritExistingTranslations: flow.inheritExistingTranslationsOnReplace,
                         isBusy: flow.isRecomputingBilingual,
                         onSelectMode: { mode in
                             Task { await flow.setCommitMode(mode) }
+                        },
+                        onToggleInheritTranslations: { inherit in
+                            Task { await flow.setInheritExistingTranslationsOnReplace(inherit) }
                         }
                     )
                 }

@@ -23,6 +23,8 @@ extension ImportWorkflowService {
         let includeEmbeddedPronunciations: Bool
         let wordTimingMerge: WordTimingMergePreview?
         let commitMode: ImportCommitMode
+        let inheritExistingTranslationsOnReplace: Bool
+        let inheritedTranslationLineCount: Int
     }
 
     /// 把来源注记写入待保存文档（在线获取路径）；手动导入原样返回。
@@ -44,11 +46,25 @@ extension ImportWorkflowService {
         return annotated
     }
 
+    /// 构造非合并路径落库的最终文档：先记录原始获取基线 `revisionAtFetch`，
+    /// 若在线获取预览期合入了有效 AI 学习译注则递增 `revision` 以纳入人工/AI 成果保护。
+    func buildEffectiveCommitDocument(for file: IngestedFile, onlyIfUnbound: Bool) -> LyricDocument {
+        let baseDocument = onlyIfUnbound
+            ? projectedBaseDocument(for: file)
+            : effectiveReplaceBaseDocument(for: file).document
+        let currentProvenance = sessionProvenance()
+        let annotatedBase = Self.annotatedDocument(provenance: currentProvenance, for: baseDocument)
+        var effectiveDocument = mergingStudyAnnotations(into: annotatedBase)
+        if !onlyIfUnbound, currentProvenance != nil, effectiveDocument.lines != annotatedBase.lines {
+            effectiveDocument.revision = annotatedBase.revision + 1
+        }
+        return effectiveDocument
+    }
+
     func makeCurrentPreview(for file: IngestedFile) -> ImportPreview {
-        let baseDocument = projectedBaseDocument(for: file)
-        let studiedDocument = mergingStudyAnnotations(into: baseDocument)
+        let projectedBase = projectedBaseDocument(for: file)
         let aiTranslatedLineIDs = Set(studyTranslationsByLanguage.values.flatMap(\.keys))
-        let aiTranslationCount = baseDocument.lines.filter { aiTranslatedLineIDs.contains($0.id) }.count
+        let aiTranslationCount = projectedBase.lines.filter { aiTranslatedLineIDs.contains($0.id) }.count
         let embeddedTranslationCount = file.document.lines.filter { line in
             line.translations.values.contains { $0.source == .imported }
         }.count
@@ -59,17 +75,22 @@ extension ImportWorkflowService {
         let displayDocument: LyricDocument
         let lineCountSource: LyricDocument
         let expectsWordTimings: Bool
+        let activeInheritedCount: Int
         if commitMode == .mergeWordTimings, let outcome = wordTimingMergeOutcome {
             displayDocument = outcome.mergedDocument
             lineCountSource = outcome.mergedDocument
             expectsWordTimings = true
+            activeInheritedCount = 0
         } else {
+            let replaceBase = effectiveReplaceBaseDocument(for: file)
+            let studiedDocument = mergingStudyAnnotations(into: replaceBase.document)
             displayDocument = studiedDocument
             lineCountSource = studiedDocument
             expectsWordTimings = Self.expectsWordTimings(
                 sourceFormat: studiedDocument.sourceFormat,
                 provenance: sessionProvenance()
             )
+            activeInheritedCount = replaceBase.inheritedLineCount
         }
 
         let totalLineCount = lineCountSource.lines.count
@@ -98,7 +119,9 @@ extension ImportWorkflowService {
                 includeEmbeddedTranslations: includeEmbeddedTranslations,
                 includeEmbeddedPronunciations: includeEmbeddedPronunciations,
                 wordTimingMerge: wordTimingMergePreview,
-                commitMode: commitMode
+                commitMode: commitMode,
+                inheritExistingTranslationsOnReplace: inheritExistingTranslationsOnReplace,
+                inheritedTranslationLineCount: activeInheritedCount
             )
         )
     }
@@ -139,7 +162,9 @@ extension ImportWorkflowService {
                 includeEmbeddedTranslations: true,
                 includeEmbeddedPronunciations: true,
                 wordTimingMerge: nil,
-                commitMode: .replaceBinding
+                commitMode: .replaceBinding,
+                inheritExistingTranslationsOnReplace: true,
+                inheritedTranslationLineCount: 0
             )
         )
     }
@@ -184,7 +209,9 @@ extension ImportWorkflowService {
             commitMode: summary.commitMode,
             nonBlankLineCount: summary.nonBlankLineCount,
             expectsWordTimings: summary.expectsWordTimings,
-            previewLines: summary.previewLines
+            previewLines: summary.previewLines,
+            inheritExistingTranslationsOnReplace: summary.inheritExistingTranslationsOnReplace,
+            inheritedTranslationLineCount: summary.inheritedTranslationLineCount
         )
     }
 

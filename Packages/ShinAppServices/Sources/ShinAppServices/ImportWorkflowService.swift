@@ -61,6 +61,7 @@ public actor ImportWorkflowService {
 
     // 无损逐字时间轴合并状态（存在已绑定文档且新文件含 wordSpans 时自动计算预览）。
     public internal(set) var commitMode: ImportCommitMode = .replaceBinding
+    public internal(set) var inheritExistingTranslationsOnReplace: Bool = true
     var wordTimingMergeBaseline: WordTimingMergeBaseline?
     var wordTimingMergeOutcome: (mergedDocument: LyricDocument, preview: WordTimingMergePreview)?
     var wordTimingMergePreview: WordTimingMergePreview? { wordTimingMergeOutcome?.preview }
@@ -300,13 +301,7 @@ public actor ImportWorkflowService {
                 isValid: isValid
             )
         }
-        // 投影生效文档（应用内置译注开关与双语映射），并合并导入预览期确认的 AI 注音与译文。
-        // 在线获取路径：来源注记随文档一同落库（手动导入不产生注记）。
-        let baseDocument = projectedBaseDocument(for: file)
-        let studiedDocument = mergingStudyAnnotations(into: baseDocument)
-        let effectiveDocument = Self.annotatedDocument(
-            provenance: provenance, for: studiedDocument
-        )
+        let effectiveDocument = buildEffectiveCommitDocument(for: file, onlyIfUnbound: onlyIfUnbound)
         let binding = try importBinding(target: fixedTarget, document: effectiveDocument)
         do {
             // 替换信息在写入前读取（读取的正是将被本次提交替换的状态）。

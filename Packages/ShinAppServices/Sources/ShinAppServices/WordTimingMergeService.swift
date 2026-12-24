@@ -37,15 +37,6 @@ public enum WordTimingMergeService {
         let globalBaselineShiftMs: Int64?
     }
 
-    private struct PreviewBuildInput {
-        let existingDocument: LyricDocument
-        let mergedLines: [LyricLine]
-        let existingUserDelayMs: Int64
-        let targets: [TargetLineEntry]
-        let statuses: [WordTimingMergeLineStatus]
-        let incomingHasExtraAnnotationsOrBackgrounds: Bool
-    }
-
     /// 纯函数：将 `incomingDocument` 的逐字时间轴无损合并到 `existingDocument`。
     public static func merge(
         existingDocument: LyricDocument,
@@ -307,63 +298,110 @@ public enum WordTimingMergeService {
                 && !consumedLineIndices.contains(idx)
         }
     }
+}
 
-    private static func buildPreview(_ input: PreviewBuildInput) -> WordTimingMergePreview {
-        let skippedById = LyricMetadataLineClassifier.classifyLines(in: input.existingDocument)
-        var matchedCount = 0
-        var textDiffCount = 0
-        var ambiguousCount = 0
-        var unmatchedCount = 0
-        var mergedWordTimedCount = 0
-        var mergedMissingVocalCount = 0
-        var lineResults: [WordTimingMergeLineResult] = []
-        lineResults.reserveCapacity(input.targets.count)
+private struct PreviewBuildInput {
+    let existingDocument: LyricDocument
+    let mergedLines: [LyricLine]
+    let existingUserDelayMs: Int64
+    let targets: [WordTimingMergeService.TargetLineEntry]
+    let statuses: [WordTimingMergeLineStatus]
+    let incomingHasExtraAnnotationsOrBackgrounds: Bool
+}
 
-        for tPos in input.targets.indices {
-            let target = input.targets[tPos]
-            let status = input.statuses[tPos]
-            switch status {
-            case .matched: matchedCount += 1
-            case .textDiff: textDiffCount += 1
-            case .ambiguous: ambiguousCount += 1
-            case .unmatched: unmatchedCount += 1
-            }
-            let hasWordSpans = input.mergedLines[target.lineIndex].wordSpans?.isEmpty == false
-            if hasWordSpans {
-                mergedWordTimedCount += 1
-            } else {
-                let reason = skippedById[target.line.id]
-                let isNonVocal = reason == .creditMetadata || reason == .sectionOrNonVocalMarker
-                if !isNonVocal {
-                    mergedMissingVocalCount += 1
-                }
-            }
-            lineResults.append(
-                WordTimingMergeLineResult(
-                    id: target.line.id,
-                    lineIndex: target.lineIndex,
-                    existingText: target.line.text,
-                    existingStartMs: target.line.startMs,
-                    status: status
-                )
-            )
+private struct ExistingDocumentStats {
+    let translationCount: Int
+    let pronunciationCount: Int
+    let studyNoteCount: Int
+    let userTranslationCount: Int
+    let userPronunciationCount: Int
+    let isManuallyImportedOrEdited: Bool
+}
+
+private func summarizeExistingDocument(_ document: LyricDocument) -> ExistingDocumentStats {
+    let translationCount = document.lines.filter { !$0.translations.isEmpty }.count
+    let pronunciationCount = document.lines.filter { $0.pronunciation != nil }.count
+    let studyNoteCount = document.lines.filter { $0.studyNote != nil }.count
+    let userTranslationCount = document.lines.filter { line in
+        line.translations.values.contains {
+            $0.source != .imported && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
-        return WordTimingMergePreview(
-            existingDocumentId: input.existingDocument.id,
-            existingRevision: input.existingDocument.revision,
-            existingUserDelayMs: input.existingUserDelayMs,
-            totalTargetLines: lineResults.count,
-            matchedExactCount: matchedCount,
-            textDiffCount: textDiffCount,
-            ambiguousCount: ambiguousCount,
-            unmatchedCount: unmatchedCount,
-            existingTranslationCount: input.existingDocument.lines.filter { !$0.translations.isEmpty }.count,
-            existingPronunciationCount: input.existingDocument.lines.filter { $0.pronunciation != nil }.count,
-            existingStudyNoteCount: input.existingDocument.lines.filter { $0.studyNote != nil }.count,
-            lineResults: lineResults,
-            mergedWordTimedLineCount: mergedWordTimedCount,
-            mergedMissingWordTimingLineCount: mergedMissingVocalCount,
-            incomingHasExtraAnnotationsOrBackgrounds: input.incomingHasExtraAnnotationsOrBackgrounds
+    }.count
+    let userPronunciationCount = document.lines.filter { line in
+        guard let pron = line.pronunciation else { return false }
+        return pron.source.kind != .imported
+            && !pron.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }.count
+    let isManuallyImportedOrEdited = !document.hasFetchProvenance || !document.isUneditedSinceFetch
+    return ExistingDocumentStats(
+        translationCount: translationCount,
+        pronunciationCount: pronunciationCount,
+        studyNoteCount: studyNoteCount,
+        userTranslationCount: userTranslationCount,
+        userPronunciationCount: userPronunciationCount,
+        isManuallyImportedOrEdited: isManuallyImportedOrEdited
+    )
+}
+
+private func buildPreview(_ input: PreviewBuildInput) -> WordTimingMergePreview {
+    let skippedById = LyricMetadataLineClassifier.classifyLines(in: input.existingDocument)
+    var matchedCount = 0
+    var textDiffCount = 0
+    var ambiguousCount = 0
+    var unmatchedCount = 0
+    var mergedWordTimedCount = 0
+    var mergedMissingVocalCount = 0
+    var lineResults: [WordTimingMergeLineResult] = []
+    lineResults.reserveCapacity(input.targets.count)
+
+    for tPos in input.targets.indices {
+        let target = input.targets[tPos]
+        let status = input.statuses[tPos]
+        switch status {
+        case .matched: matchedCount += 1
+        case .textDiff: textDiffCount += 1
+        case .ambiguous: ambiguousCount += 1
+        case .unmatched: unmatchedCount += 1
+        }
+        let hasWordSpans = input.mergedLines[target.lineIndex].wordSpans?.isEmpty == false
+        if hasWordSpans {
+            mergedWordTimedCount += 1
+        } else {
+            let reason = skippedById[target.line.id]
+            let isNonVocal = reason == .creditMetadata || reason == .sectionOrNonVocalMarker
+            if !isNonVocal {
+                mergedMissingVocalCount += 1
+            }
+        }
+        lineResults.append(
+            WordTimingMergeLineResult(
+                id: target.line.id,
+                lineIndex: target.lineIndex,
+                existingText: target.line.text,
+                existingStartMs: target.line.startMs,
+                status: status
+            )
         )
     }
+    let stats = summarizeExistingDocument(input.existingDocument)
+    return WordTimingMergePreview(
+        existingDocumentId: input.existingDocument.id,
+        existingRevision: input.existingDocument.revision,
+        existingUserDelayMs: input.existingUserDelayMs,
+        totalTargetLines: lineResults.count,
+        matchedExactCount: matchedCount,
+        textDiffCount: textDiffCount,
+        ambiguousCount: ambiguousCount,
+        unmatchedCount: unmatchedCount,
+        existingTranslationCount: stats.translationCount,
+        existingPronunciationCount: stats.pronunciationCount,
+        existingStudyNoteCount: stats.studyNoteCount,
+        lineResults: lineResults,
+        mergedWordTimedLineCount: mergedWordTimedCount,
+        mergedMissingWordTimingLineCount: mergedMissingVocalCount,
+        incomingHasExtraAnnotationsOrBackgrounds: input.incomingHasExtraAnnotationsOrBackgrounds,
+        existingUserTranslationCount: stats.userTranslationCount,
+        existingUserPronunciationCount: stats.userPronunciationCount,
+        existingIsManuallyImportedOrEdited: stats.isManuallyImportedOrEdited
+    )
 }

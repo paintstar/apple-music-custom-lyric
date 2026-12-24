@@ -41,8 +41,10 @@ final class ImportFlowModel: ObservableObject {
     @Published private(set) var bilingualMode: BilingualMode = .off
     /// 双语预览重算进行中（重算在后台执行，界面不冻结）。
     @Published private(set) var isRecomputingBilingual = false
-    /// 确认提交模式：有可应用的无损逐字合并预览时默认 `.mergeWordTimings`，否则 `.replaceBinding`。
+    /// 确认提交模式：按原文档是否有个人学习成果或人工编辑动态推荐。
     @Published private(set) var commitMode: ImportCommitMode = .replaceBinding
+    /// 替换关联模式下是否自动保留原歌词中匹配的译文（默认 true）。
+    @Published private(set) var inheritExistingTranslationsOnReplace = true
     /// 是否保留源文档内置译文（默认 true；每次新会话/重新 ingest 随预览复位）。
     @Published private(set) var includeEmbeddedTranslations = true
     /// 是否保留源文档内置注音（默认 true；每次新会话/重新 ingest 随预览复位）。
@@ -392,10 +394,23 @@ final class ImportFlowModel: ObservableObject {
 
     func applyReadyPreview(_ preview: ImportPreview, existing: ExistingBindingInfo?) {
         commitMode = preview.commitMode
+        inheritExistingTranslationsOnReplace = preview.inheritExistingTranslationsOnReplace
         includeEmbeddedTranslations = preview.includeEmbeddedTranslations
         includeEmbeddedPronunciations = preview.includeEmbeddedPronunciations
         lastReady = (preview, existing)
         phase = .ready(preview, existing: existing)
+    }
+
+    var currentReadyExisting: ExistingBindingInfo? {
+        lastReady?.existing
+    }
+
+    func openGenerationIncrement() {
+        generation += 1
+    }
+
+    func setInheritExistingTranslationsLocally(_ inherit: Bool) {
+        inheritExistingTranslationsOnReplace = inherit
     }
 
     /// 双语与来源告警 UI 状态复位（开关回默认 off；进行中的重算结果由代序号丢弃）。
@@ -403,21 +418,11 @@ final class ImportFlowModel: ObservableObject {
         bilingualMode = .off
         isRecomputingBilingual = false
         commitMode = .replaceBinding
+        inheritExistingTranslationsOnReplace = true
         includeEmbeddedTranslations = true
         includeEmbeddedPronunciations = true
         fetchedTranslationStatus = nil
         fetchedWarnings = []
-    }
-
-    /// 切换导入提交模式（仅补充逐字时间轴 / 替换为新歌词）；带代序号防竞态。
-    func setCommitMode(_ mode: ImportCommitMode) async {
-        guard commitMode != mode, !isRecomputingBilingual else { return }
-        guard case .ready = phase else { return }
-        generation += 1
-        let currentGeneration = generation
-        let preview = await service.setCommitMode(mode)
-        guard currentGeneration == generation, let preview else { return }
-        applyReadyPreview(preview, existing: lastReady?.existing)
     }
 
     // MARK: - 文件读取（后台）

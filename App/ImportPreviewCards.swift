@@ -48,6 +48,7 @@ struct ImportStatusPillBar: View {
         return (preview.bilingual?.translatedLineCount ?? 0) > 0
             || activeEmbeddedTranslationCount > 0
             || preview.aiTranslationLineCount > 0
+            || preview.inheritedTranslationLineCount > 0
     }
 
     private var hasPronunciation: Bool {
@@ -128,16 +129,19 @@ struct ImportQuickEnhanceCard: View {
         preview.aiTranslationLineCount
     }
 
+    private var inheritedTranslatedCount: Int {
+        preview.inheritedTranslationLineCount
+    }
+
     private var hasTranslation: Bool {
-        bilingualTranslatedCount > 0 || embeddedTranslatedCount > 0 || aiTranslatedCount > 0
+        bilingualTranslatedCount > 0
+            || embeddedTranslatedCount > 0
+            || aiTranslatedCount > 0
+            || inheritedTranslatedCount > 0
     }
 
     private var effectivePronunciationCount: Int {
         max(preview.pronunciationLineCount, embeddedPronouncedCount)
-    }
-
-    private var hasPronunciation: Bool {
-        effectivePronunciationCount > 0
     }
 
     private var actionsDisabled: Bool {
@@ -202,18 +206,36 @@ struct ImportQuickEnhanceCard: View {
         }
     }
 
+    private var translationSummaryPart: String? {
+        let sourceCount = max(bilingualTranslatedCount, embeddedTranslatedCount)
+        let isEmbeddedOnly = embeddedTranslatedCount > 0 && bilingualTranslatedCount == 0
+        var breakdown: [String] = []
+        if sourceCount > 0 {
+            breakdown.append("\(isEmbeddedOnly ? "内置" : "来源") \(sourceCount) 行")
+        }
+        if inheritedTranslatedCount > 0 {
+            breakdown.append("继承 \(inheritedTranslatedCount) 行")
+        }
+        if aiTranslatedCount > 0 {
+            breakdown.append("AI \(aiTranslatedCount) 行")
+        }
+        guard !breakdown.isEmpty else { return nil }
+        if breakdown.count >= 2 {
+            return "译文（\(breakdown.joined(separator: " + "))）"
+        }
+        if inheritedTranslatedCount > 0 {
+            return "继承译文 \(inheritedTranslatedCount) 行"
+        }
+        if isEmbeddedOnly {
+            return "内置译文 \(embeddedTranslatedCount) 行"
+        }
+        return "译文 \(max(sourceCount, aiTranslatedCount)) 行"
+    }
+
     private var completionSummaryText: String? {
         var parts: [String] = []
-        let sourceTranslatedCount = max(bilingualTranslatedCount, embeddedTranslatedCount)
-        if sourceTranslatedCount > 0 && aiTranslatedCount > 0 {
-            let label = embeddedTranslatedCount > 0 && bilingualTranslatedCount == 0 ? "内置" : "来源"
-            parts.append("译文（\(label) \(sourceTranslatedCount) 行 + AI \(aiTranslatedCount) 行）")
-        } else if aiTranslatedCount > 0 {
-            parts.append("译文 \(aiTranslatedCount) 行")
-        } else if embeddedTranslatedCount > 0 && bilingualTranslatedCount == 0 {
-            parts.append("内置译文 \(embeddedTranslatedCount) 行")
-        } else if bilingualTranslatedCount > 0 {
-            parts.append("译文 \(bilingualTranslatedCount) 行")
+        if let translationPart = translationSummaryPart {
+            parts.append(translationPart)
         }
         if effectivePronunciationCount > 0 {
             if embeddedPronouncedCount > 0 && preview.pronunciationLineCount <= embeddedPronouncedCount {
@@ -293,197 +315,5 @@ struct ImportWordTimingCoverageNotice: View {
                     .strokeBorder(Color.orange.opacity(0.24), lineWidth: 1)
             )
         }
-    }
-}
-
-/// 导入预览页歌词正文预览卡（全格式可见，支持缺少逐字一键筛选与前 10 句折叠/展开）。
-struct ImportLyricsPreviewCard: View {
-    let preview: ImportPreview
-
-    @State private var onlyMissingWordTimings = false
-    @State private var isExpanded = false
-
-    private static let collapsedLineLimit = 10
-
-    private var isWordTimingContext: Bool {
-        preview.wordTimedLineCount > 0 || preview.expectsWordTimings
-    }
-
-    private var canFilterMissingWordTimings: Bool {
-        isWordTimingContext && preview.missingVocalWordTimingLineCount > 0
-    }
-
-    private var filteredLines: [ImportPreviewLine] {
-        if canFilterMissingWordTimings && onlyMissingWordTimings {
-            return preview.previewLines.filter { !$0.hasWordSpans && !$0.isMetadataOrMarker }
-        }
-        return preview.previewLines
-    }
-
-    private var visibleLines: [ImportPreviewLine] {
-        if isExpanded || filteredLines.count <= Self.collapsedLineLimit {
-            return filteredLines
-        }
-        return Array(filteredLines.prefix(Self.collapsedLineLimit))
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            headerBar
-            if visibleLines.isEmpty {
-                Text("当前没有可预览的正文歌词。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            } else {
-                LazyVStack(alignment: .leading, spacing: 4) {
-                    ForEach(visibleLines) { line in
-                        previewRow(line)
-                    }
-                }
-                if filteredLines.count > Self.collapsedLineLimit {
-                    expandToggleButton
-                }
-            }
-        }
-        .padding(10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
-        .onChange(of: preview.documentId) { _, _ in
-            onlyMissingWordTimings = false
-            isExpanded = false
-        }
-        .onChange(of: preview.commitMode) { _, _ in
-            if !canFilterMissingWordTimings {
-                onlyMissingWordTimings = false
-            }
-        }
-        .onChange(of: canFilterMissingWordTimings) { _, available in
-            if !available {
-                onlyMissingWordTimings = false
-            }
-        }
-    }
-
-    private var previewTitle: String {
-        let prefix = preview.commitMode == .mergeWordTimings ? "合并后歌词预览" : "歌词预览"
-        return "\(prefix)（共 \(preview.nonBlankLineCount) 句）"
-    }
-
-    private var headerBar: some View {
-        HStack(spacing: 8) {
-            Label(previewTitle, systemImage: "text.alignleft")
-                .font(.callout.weight(.semibold))
-            Spacer(minLength: 0)
-            if canFilterMissingWordTimings {
-                Toggle("仅看缺少逐字（\(preview.missingVocalWordTimingLineCount)）", isOn: $onlyMissingWordTimings)
-                    .toggleStyle(.checkbox)
-                    .font(.caption)
-                    .fixedSize()
-            }
-        }
-    }
-
-    private var expandToggleButton: some View {
-        Button {
-            isExpanded.toggle()
-        } label: {
-            HStack(spacing: 4) {
-                Text(isExpanded ? "收起" : "展开全部 \(filteredLines.count) 句")
-                Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                    .font(.caption2)
-            }
-            .font(.caption)
-        }
-        .buttonStyle(.link)
-        .padding(.top, 2)
-    }
-
-    private func previewRow(_ line: ImportPreviewLine) -> some View {
-        let badge = lineStatusBadge(for: line)
-        let highlightMissing = isWordTimingContext && !line.hasWordSpans && !line.isMetadataOrMarker
-        return HStack(alignment: .top, spacing: 8) {
-            timestampLabel(for: line.startMs)
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(alignment: .firstTextBaseline, spacing: 4) {
-                    if line.isBackground {
-                        Text("和声")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 4)
-                            .padding(.vertical, 1)
-                            .background(Color.secondary.opacity(0.14), in: Capsule())
-                            .fixedSize()
-                    }
-                    Text(line.text)
-                        .font(line.isBackground ? .caption : .callout)
-                        .foregroundStyle(line.isBackground ? .secondary : .primary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                if let pronunciation = line.pronunciationText {
-                    Text(pronunciation)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                if let translation = line.translationText {
-                    Text(translation)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            Spacer(minLength: 4)
-            if let badge {
-                Text(badge.text)
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(badge.tint)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 1)
-                    .background(badge.tint.opacity(0.14), in: Capsule())
-                    .fixedSize()
-            }
-        }
-        .padding(.horizontal, 6)
-        .padding(.vertical, 4)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            highlightMissing ? Color.orange.opacity(0.07) : Color.clear,
-            in: RoundedRectangle(cornerRadius: 6)
-        )
-    }
-
-    @ViewBuilder
-    private func timestampLabel(for startMs: Int64?) -> some View {
-        if let startMs {
-            Text(Self.formatCompactTimestamp(startMs))
-                .font(.caption2.monospacedDigit())
-                .foregroundStyle(.secondary)
-                .frame(minWidth: 38, alignment: .leading)
-                .padding(.top, 2)
-        } else {
-            Text("未打轴")
-                .font(.caption2)
-                .foregroundStyle(.orange)
-                .frame(minWidth: 38, alignment: .leading)
-                .padding(.top, 2)
-        }
-    }
-
-    private func lineStatusBadge(for line: ImportPreviewLine) -> (text: String, tint: Color)? {
-        if line.isMetadataOrMarker && !line.hasWordSpans {
-            return ("元信息", .secondary)
-        }
-        if isWordTimingContext {
-            if line.hasWordSpans {
-                return ("逐字", .purple)
-            }
-            return line.startMs != nil ? ("仅行级", .orange) : ("未打轴", .orange)
-        }
-        return line.startMs == nil ? ("未打轴", .orange) : nil
-    }
-
-    private static func formatCompactTimestamp(_ ms: Int64) -> String {
-        let totalSeconds = max(0, ms) / 1_000
-        return String(format: "%02d:%02d", totalSeconds / 60, totalSeconds % 60)
     }
 }

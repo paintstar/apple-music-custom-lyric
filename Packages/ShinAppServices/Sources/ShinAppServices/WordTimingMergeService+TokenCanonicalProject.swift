@@ -5,6 +5,12 @@ import ShinAppleKit
 
 extension WordTimingMergeService {
 
+    struct CanonicalLineProjection {
+        let spans: [LyricWordSpan]
+        let startMs: Int64
+        let endMs: Int64?
+    }
+
     private struct TrimmedSourceSpan {
         let spanIndex: Int
         let trimmedUTF16Range: Range<Int>
@@ -26,11 +32,11 @@ extension WordTimingMergeService {
 
     // MARK: - 公开内部入口（全行 / 子切片 / outsideSegments / Pass 1.5）
 
-    /// 全行词级规范等价投影（供 Pass 1.5 与 Pass 3 回退使用）。
-    static func projectCanonicalWordSpans(
+    /// 全行词级规范等价投影（含跳过边缘叹词后的精确行起止时间，供 Pass 1.5 与 Pass 3 使用）。
+    static func projectCanonicalLine(
         from source: SourceLineEntry,
         onto target: TargetLineEntry
-    ) -> [LyricWordSpan]? {
+    ) -> CanonicalLineProjection? {
         let targetTokens = tokenizeCanonical(text: target.line.text, keyUnits: target.keyUnits)
         let sourceTokens = tokenizeCanonical(text: source.line.text, keyUnits: source.keyUnits)
         let projTarget = TokenProjectionTarget(
@@ -42,6 +48,14 @@ extension WordTimingMergeService {
             enforceSingleSegmentPerGroup: false
         )
         return projectCanonicalTokens(source: source, sourceTokens: sourceTokens, target: projTarget)
+    }
+
+    /// 全行词级规范等价投影（仅取 `spans` 便捷入口）。
+    static func projectCanonicalWordSpans(
+        from source: SourceLineEntry,
+        onto target: TargetLineEntry
+    ) -> [LyricWordSpan]? {
+        projectCanonicalLine(from: source, onto: target)?.spans
     }
 
     /// 方案 A 主句回退：将主唱源词级规范投影到目标行的 `outsideSegments`（禁止单 span 跨括号间隔，
@@ -65,7 +79,7 @@ extension WordTimingMergeService {
             allowedRanges: layout.outsideSegments.map(\.utf16Range),
             enforceSingleSegmentPerGroup: true
         )
-        return projectCanonicalTokens(source: source, sourceTokens: sourceTokens, target: projTarget)
+        return projectCanonicalTokens(source: source, sourceTokens: sourceTokens, target: projTarget)?.spans
     }
 
     /// 方案 A 括号段回退：将子 `x-bg` 词级规范投影到目标行指定括号段，标点吸收限于 `paren.outerUTF16Range`。
@@ -88,7 +102,7 @@ extension WordTimingMergeService {
             allowedRanges: [paren.outerUTF16Range],
             enforceSingleSegmentPerGroup: false
         )
-        return projectCanonicalTokens(source: source, sourceTokens: sourceTokens, target: projTarget)
+        return projectCanonicalTokens(source: source, sourceTokens: sourceTokens, target: projTarget)?.spans
     }
 
     /// Pass 1.5：在间隙中枚举所有词级规范等价 1:1 候选（遵守 `PrimaryPairGuard` 跨段偏差守卫）。
@@ -119,16 +133,16 @@ extension WordTimingMergeService {
             }
             let sourceTokens = state.cachedSourceTokens[sPos]
                 ?? tokenizeCanonical(text: source.line.text, keyUnits: source.keyUnits)
-            guard let projected = projectCanonicalTokens(
+            guard let projection = projectCanonicalTokens(
                 source: source, sourceTokens: sourceTokens, target: projTarget
             ) else {
                 continue
             }
             let match = PreparedMatch(
                 targetPos: tPos,
-                sourceStartMs: source.startMs,
-                sourceEndMs: source.line.endMs,
-                projectedSpans: projected,
+                sourceStartMs: projection.startMs,
+                sourceEndMs: projection.endMs,
+                projectedSpans: projection.spans,
                 sourceLineText: source.line.text,
                 anchorMinSourcePos: sPos,
                 anchorMaxSourcePos: sPos,
@@ -159,13 +173,15 @@ extension WordTimingMergeService {
         source: SourceLineEntry,
         sourceTokens: [CanonicalToken],
         target: TokenProjectionTarget
-    ) -> [LyricWordSpan]? {
+    ) -> CanonicalLineProjection? {
         guard let steps = alignCanonicalTokens(
             targetTokens: target.tokens,
             sourceTokens: sourceTokens,
             targetKeyUnits: target.keyUnits,
             sourceKeyUnits: source.keyUnits
         ),
+              let firstStep = steps.first,
+              let lastStep = steps.last,
               let trimmedSpans = computeTrimmedSourceSpans(source: source)
         else {
             return nil
@@ -182,10 +198,66 @@ extension WordTimingMergeService {
             }
         }
         guard !projected.isEmpty else { return nil }
-        let absorbed = absorbAdjacentPunctuation(
-            projected, graphemes: target.graphemes, allowedRanges: target.allowedRanges
+        let effectiveAllowed = clippedAllowedRangesForBoundarySkip(
+            firstStep: firstStep, lastStep: lastStep, target: target
         )
-        return validateProjectedSpans(absorbed, against: target.utf16Units)
+        let absorbed = absorbAdjacentPunctuation(
+            projected, graphemes: target.graphemes, allowedRanges: effectiveAllowed
+        )
+        guard let validated = validateProjectedSpans(absorbed, against: target.utf16Units) else {
+            return nil
+        }
+        let skippedLeadingSource = firstStep.sourceTokenRange.lowerBound > 0
+        let skippedTrailingSource = lastStep.sourceTokenRange.upperBound < sourceTokens.count
+        let startMs = skippedLeadingSource ? (validated.map(\.startMs).min() ?? source.startMs) : source.startMs
+        let endMs = skippedTrailingSource ? validated.map(\.endMs).max() : source.line.endMs
+        return CanonicalLineProjection(spans: validated, startMs: startMs, endMs: endMs)
+    }
+
+    /// 当目标句首/句尾存在被跳过的叹词 token 时，裁剪标点吸收边界，避免把被跳过的叹词或其紧随标点吸进核心词段。
+    private static func clippedAllowedRangesForBoundarySkip(
+        firstStep: CanonicalAlignStep,
+        lastStep: CanonicalAlignStep,
+        target: TokenProjectionTarget
+    ) -> [Range<Int>]? {
+        let firstIdx = firstStep.targetTokenRange.lowerBound
+        let lastUpper = lastStep.targetTokenRange.upperBound
+        guard firstIdx > 0 || lastUpper < target.tokens.count else {
+            return target.allowedRanges
+        }
+        var clipLower = 0
+        if firstIdx > 0 {
+            var slotByStart: [Int: GraphemeSlot] = [:]
+            for slot in target.graphemes { slotByStart[slot.utf16Start] = slot }
+            var cursor = target.tokens[firstIdx - 1].utf16Range.upperBound
+            let firstAlignedStart = firstStep.targetUTF16Range.lowerBound
+            while let slot = slotByStart[cursor],
+                  slot.isAbsorbable, !slot.isOpeningPunctuation, slot.utf16End <= firstAlignedStart {
+                cursor = slot.utf16End
+            }
+            clipLower = cursor
+        }
+        var clipUpper = target.utf16Units.count
+        if lastUpper < target.tokens.count {
+            var slotByEnd: [Int: GraphemeSlot] = [:]
+            for slot in target.graphemes { slotByEnd[slot.utf16End] = slot }
+            var cursor = target.tokens[lastUpper].utf16Range.lowerBound
+            let lastAlignedEnd = lastStep.targetUTF16Range.upperBound
+            while let slot = slotByEnd[cursor],
+                  slot.isAbsorbable, slot.isOpeningPunctuation, slot.utf16Start >= lastAlignedEnd {
+                cursor = slot.utf16Start
+            }
+            clipUpper = cursor
+        }
+        let clipRange = clipLower..<max(clipLower, clipUpper)
+        guard let existingRanges = target.allowedRanges else {
+            return [clipRange]
+        }
+        return existingRanges.compactMap { range in
+            let lo = max(range.lowerBound, clipRange.lowerBound)
+            let hi = min(range.upperBound, clipRange.upperBound)
+            return lo < hi ? (lo..<hi) : nil
+        }
     }
 
     private static func appendProjectedStepGroup(

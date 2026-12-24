@@ -102,14 +102,9 @@ extension WordTimingMergeService {
         guard diffs.count >= minGlobalBaselineSamples else { return nil }
         diffs.sort()
         let mid = diffs.count / 2
-        let median: Int64
-        if diffs.count.isMultiple(of: 2) {
-            let lower = diffs[mid - 1]
-            let upper = diffs[mid]
-            median = lower + (upper - lower) / 2
-        } else {
-            median = diffs[mid]
-        }
+        let median = diffs.count.isMultiple(of: 2)
+            ? overflowSafeMidpoint(diffs[mid - 1], diffs[mid])
+            : diffs[mid]
         return clampedAbsoluteDifference(median, 0) > sameBaselineThresholdMs ? median : nil
     }
 
@@ -321,5 +316,13 @@ extension WordTimingMergeService {
         let (converted, overflow2) = effective.addingReportingOverflow(offsets.existingOffsetMs)
         guard !overflow2 else { return nil }
         return converted
+    }
+
+    /// 零溢出计算两个 `Int64` 边界的整数中点（同号用差值折半，异号直接相加折半）。
+    static func overflowSafeMidpoint(_ lower: Int64, _ upper: Int64) -> Int64 {
+        if (lower >= 0) == (upper >= 0) {
+            return lower + (upper - lower) / 2
+        }
+        return (lower + upper) / 2
     }
 }

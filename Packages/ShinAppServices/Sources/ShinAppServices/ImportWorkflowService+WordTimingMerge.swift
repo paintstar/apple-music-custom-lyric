@@ -32,10 +32,40 @@ extension ImportWorkflowService {
         return makeCurrentPreview(for: file)
     }
 
+    /// 切换 `.replaceBinding` 模式下是否从原绑定文档自动继承匹配行的缺失译文（幂等）。
+    /// - Returns: 更新后的预览；会话未打开或尚未 ingest 时返回 `nil`。
+    @discardableResult
+    public func setInheritExistingTranslationsOnReplace(_ inherit: Bool) -> ImportPreview? {
+        guard phase != .completed else { return nil }
+        inheritExistingTranslationsOnReplace = inherit
+        guard phase == .open, let file = ingested else { return nil }
+        return makeCurrentPreview(for: file)
+    }
+
     func resetWordTimingMergeState() {
         commitMode = .replaceBinding
+        inheritExistingTranslationsOnReplace = true
         wordTimingMergeBaseline = nil
         wordTimingMergeOutcome = nil
+    }
+
+    /// `.replaceBinding` 草稿与提交的统一基础文档（在 `projectedBaseDocument` 之上按开关合入原绑定文档匹配译文）。
+    func effectiveReplaceBaseDocument(
+        for file: IngestedFile
+    ) -> (document: LyricDocument, inheritedLineCount: Int) {
+        let base = projectedBaseDocument(for: file)
+        guard inheritExistingTranslationsOnReplace,
+              let baseline = wordTimingMergeBaseline,
+              wordTimingMergeOutcome != nil
+        else {
+            return (base, 0)
+        }
+        let carried = WordTimingMergeService.carryOverMissingTranslations(
+            from: baseline.document,
+            existingUserDelayMs: baseline.binding.userDelayMs,
+            into: base
+        )
+        return (carried.document, carried.carriedLineCount)
     }
 
     /// 当新导入文档含逐字时间轴且目标曲目已有绑定文档时，读取基线并自动计算无损合并预览。
@@ -61,7 +91,7 @@ extension ImportWorkflowService {
         recomputeWordTimingMerge(for: file, resetCommitModeToDefault: true)
     }
 
-    /// 按当前有效文档重算无损合并预览（支持 `setBilingualMode` 等改变源文档行/wordSpans 的场景）。
+    /// 按当前有效文档重算无损合并预览（支持 `setBilingualMode` 及内置译注开关切换场景）。
     func recomputeWordTimingMerge(
         for file: IngestedFile,
         resetCommitModeToDefault: Bool
@@ -82,10 +112,18 @@ extension ImportWorkflowService {
             existingUserDelayMs: baseline.binding.userDelayMs,
             incomingDocument: incoming
         )
-        let enrichedPreview = rawOutcome.preview.withExistingVocabularyCount(baseline.existingVocabularyCount)
+        let carryOutcome = WordTimingMergeService.carryOverMissingTranslations(
+            from: baseline.document,
+            existingUserDelayMs: baseline.binding.userDelayMs,
+            into: incoming
+        )
+        let enrichedPreview = rawOutcome.preview.withWorkflowEnrichment(
+            existingVocabularyCount: baseline.existingVocabularyCount,
+            replaceableInheritedTranslationCount: carryOutcome.carriedLineCount
+        )
         wordTimingMergeOutcome = (mergedDocument: rawOutcome.mergedDocument, preview: enrichedPreview)
         if resetCommitModeToDefault {
-            commitMode = enrichedPreview.canApply ? .mergeWordTimings : .replaceBinding
+            commitMode = enrichedPreview.recommendedCommitMode
         } else if !enrichedPreview.canApply {
             commitMode = .replaceBinding
         }

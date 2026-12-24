@@ -1,20 +1,36 @@
 import SwiftUI
 import ShinAppServices
 
-/// 导入预览页顶部的「为已有歌词无损补充逐字时间轴」决策卡片与差异预览弹窗。
-/// - 允许用户在「仅补充逐字时间轴（推荐）」与「导入为新歌词并替换关联」间明确选择；
-/// - 选中无损补充模式时高亮展示保护承诺（原译注、学习笔记与生词、用户时间偏移）；
-/// - 提供「预览差异」弹窗逐行核对匹配结果与文本差异。
+/// 导入预览页顶部的「发现当前歌曲已有本地歌词」智能决策卡片与差异预览弹窗。
+/// - 按原文档是否含个人学习成果或手动导入/编辑记录，动态推荐「仅补充逐字时间轴」或「导入为新歌词并替换关联」；
+/// - 替换关联模式下支持按需自动保留原歌词中匹配行的译文；
+/// - 选中无损补充模式时高亮展示保护承诺（原译注、学习笔记与生词、用户时间偏移），并提供「预览差异」逐行对照。
 struct ImportWordTimingMergeCard: View {
     let merge: WordTimingMergePreview
     let commitMode: ImportCommitMode
+    var inheritExistingTranslations = true
     let isBusy: Bool
     let onSelectMode: (ImportCommitMode) -> Void
+    var onToggleInheritTranslations: (Bool) -> Void = { _ in }
 
     @State private var isDiffSheetPresented = false
 
     private var isMergeSelected: Bool {
         commitMode == .mergeWordTimings && merge.canApply
+    }
+
+    private var existingHasProtectedContent: Bool {
+        merge.existingHasUserStudyData || merge.existingIsManuallyImportedOrEdited
+    }
+
+    private var recommendsReplaceForCleanFetchedDoc: Bool {
+        merge.canApply && merge.recommendedCommitMode == .replaceBinding
+    }
+
+    private var usesPositiveCardTone: Bool {
+        guard merge.canApply else { return false }
+        if isMergeSelected { return true }
+        return merge.recommendedCommitMode == .replaceBinding && commitMode == .replaceBinding
     }
 
     private var skippedAmbiguousOrUnmatchedCount: Int {
@@ -31,7 +47,7 @@ struct ImportWordTimingMergeCard: View {
                 if merge.mergedMissingWordTimingLineCount > 0 {
                     missingWordTimingHint
                 } else if merge.mergedMissingWordTimingLineCount == 0
-                    && !merge.existingHasUserStudyData
+                    && !existingHasProtectedContent
                     && merge.incomingHasExtraAnnotationsOrBackgrounds {
                     incomingExtrasNotice
                 }
@@ -41,12 +57,12 @@ struct ImportWordTimingMergeCard: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
             RoundedRectangle(cornerRadius: 8)
-                .fill(isMergeSelected ? Color.green.opacity(0.08) : Color.orange.opacity(0.08))
+                .fill(usesPositiveCardTone ? Color.green.opacity(0.08) : Color.orange.opacity(0.08))
         )
         .overlay(
             RoundedRectangle(cornerRadius: 8)
                 .strokeBorder(
-                    isMergeSelected ? Color.green.opacity(0.28) : Color.orange.opacity(0.24),
+                    usesPositiveCardTone ? Color.green.opacity(0.28) : Color.orange.opacity(0.24),
                     lineWidth: 1
                 )
         )
@@ -71,25 +87,55 @@ struct ImportWordTimingMergeCard: View {
 
     private var modeOptions: some View {
         VStack(alignment: .leading, spacing: 6) {
-            modeOptionRow(
-                title: "仅补充逐字时间轴（推荐）",
-                subtitle: merge.canApply
-                    ? "仅向安全匹配的原文行写入逐字时间轴，原有文档与学习记录完整保留。"
-                    : "当前未找到可可靠匹配的原文行，可切换为替换关联",
-                isSelected: commitMode == .mergeWordTimings,
-                isDisabled: isBusy || !merge.canApply
-            ) {
-                onSelectMode(.mergeWordTimings)
+            if recommendsReplaceForCleanFetchedDoc {
+                replaceOptionBlock(isRecommended: true)
+                mergeOptionRow(isRecommended: false)
+            } else {
+                mergeOptionRow(isRecommended: merge.recommendedCommitMode == .mergeWordTimings)
+                replaceOptionBlock(isRecommended: false)
             }
+        }
+    }
 
-            modeOptionRow(
-                title: "导入为新歌词并替换关联",
-                subtitle: "将本次内容保存为新歌词文档并替换当前曲目关联（旧文档保留在本地库中）。",
-                isSelected: commitMode == .replaceBinding,
-                isDisabled: isBusy
-            ) {
-                onSelectMode(.replaceBinding)
-            }
+    private func mergeOptionRow(isRecommended: Bool) -> some View {
+        modeOptionRow(
+            title: isRecommended ? "仅补充逐字时间轴（推荐）" : "仅补充逐字时间轴",
+            subtitle: merge.canApply
+                ? "仅向安全匹配的原文行写入逐字时间轴，原有文档与学习记录完整保留。"
+                : "当前未找到可可靠匹配的原文行，可切换为替换关联",
+            isSelected: commitMode == .mergeWordTimings,
+            isDisabled: isBusy || !merge.canApply
+        ) {
+            onSelectMode(.mergeWordTimings)
+        }
+    }
+
+    @ViewBuilder
+    private func replaceOptionBlock(isRecommended: Bool) -> some View {
+        modeOptionRow(
+            title: isRecommended ? "导入为新歌词并替换关联（推荐）" : "导入为新歌词并替换关联",
+            subtitle: isRecommended
+                ? "原歌词暂无个人学习记录，直接替换可获得完整逐字、和声与精校正文（旧文档仍保留在本地库中）。"
+                : "将本次内容保存为新歌词文档并替换当前曲目关联（旧文档保留在本地库中）。",
+            isSelected: commitMode == .replaceBinding,
+            isDisabled: isBusy
+        ) {
+            onSelectMode(.replaceBinding)
+        }
+
+        if commitMode == .replaceBinding, merge.replaceableInheritedTranslationCount > 0 {
+            Toggle(
+                "自动保留原歌词中匹配的译文（\(merge.replaceableInheritedTranslationCount) 句）",
+                isOn: Binding(
+                    get: { inheritExistingTranslations },
+                    set: { onToggleInheritTranslations($0) }
+                )
+            )
+            .toggleStyle(.checkbox)
+            .font(.caption)
+            .disabled(isBusy)
+            .padding(.leading, 28)
+            .padding(.vertical, 2)
         }
     }
 
@@ -218,7 +264,7 @@ struct ImportWordTimingMergeCard: View {
 
     private var missingWordTimingHintText: String {
         let missing = merge.mergedMissingWordTimingLineCount
-        if !merge.existingHasUserStudyData {
+        if !existingHasProtectedContent {
             return "当前原歌词无额外译注、笔记、生词或时间偏移；合并后仍有 \(missing) 句缺逐字，"
                 + "如需整首完整逐字与和声效果，可改选「导入为新歌词并替换关联」。"
         }

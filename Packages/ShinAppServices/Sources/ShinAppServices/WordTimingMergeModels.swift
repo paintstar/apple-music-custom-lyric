@@ -70,17 +70,37 @@ public struct WordTimingMergePreview: Equatable, Sendable {
     public let existingVocabularyCount: Int
     /// 待导入源文档是否包含未并入原文档的内置译文、内置注音或未消费的背景和声行。
     public let incomingHasExtraAnnotationsOrBackgrounds: Bool
+    /// 原文档中含有非 `.imported`（即 `.manual` 人工录入/编辑）非空译文的行数；
+    /// 预览期或入库后生成的 AI 译文均递增 `revision` 并由 `existingIsManuallyImportedOrEdited` 捕获保护。
+    public let existingUserTranslationCount: Int
+    /// 原文档中含有非 `.imported`（即 `source.kind != .imported`）非空注音的行数。
+    public let existingUserPronunciationCount: Int
+    /// 原文档是否为手动导入（无在线获取注记）或在线获取后经过编辑（`revision != revisionAtFetch`）。
+    public let existingIsManuallyImportedOrEdited: Bool
+    /// 在 `.replaceBinding` 模式下可从原文档安全补齐到新文档缺失译文行的行数。
+    public let replaceableInheritedTranslationCount: Int
     public let lineResults: [WordTimingMergeLineResult]
 
     public var canApply: Bool { matchedExactCount > 0 }
 
-    /// 原文档是否存在需要重点保护的用户学习数据或同步延迟。
+    /// 原文档是否存在真正属于用户或 AI 生成的学习数据或同步延迟（不含在线源原样附带的 `.imported` 译注）。
     public var existingHasUserStudyData: Bool {
-        existingTranslationCount > 0
-            || existingPronunciationCount > 0
+        existingUserTranslationCount > 0
+            || existingUserPronunciationCount > 0
             || existingStudyNoteCount > 0
             || existingVocabularyCount > 0
             || existingUserDelayMs != 0
+    }
+
+    /// 动态推荐的确认提交模式：
+    /// 原文档含个人学习成果或系手动导入/获取后编辑过时推荐 `.mergeWordTimings`；
+    /// 原文档仅为未经编辑的在线获取歌词且无个人学习成果（或不可应用合并）时推荐 `.replaceBinding`。
+    public var recommendedCommitMode: ImportCommitMode {
+        guard canApply else { return .replaceBinding }
+        if existingHasUserStudyData || existingIsManuallyImportedOrEdited {
+            return .mergeWordTimings
+        }
+        return .replaceBinding
     }
 
     public init(
@@ -99,7 +119,11 @@ public struct WordTimingMergePreview: Equatable, Sendable {
         mergedWordTimedLineCount: Int? = nil,
         mergedMissingWordTimingLineCount: Int? = nil,
         existingVocabularyCount: Int = 0,
-        incomingHasExtraAnnotationsOrBackgrounds: Bool = false
+        incomingHasExtraAnnotationsOrBackgrounds: Bool = false,
+        existingUserTranslationCount: Int = 0,
+        existingUserPronunciationCount: Int = 0,
+        existingIsManuallyImportedOrEdited: Bool = false,
+        replaceableInheritedTranslationCount: Int = 0
     ) {
         self.existingDocumentId = existingDocumentId
         self.existingRevision = existingRevision
@@ -118,10 +142,24 @@ public struct WordTimingMergePreview: Equatable, Sendable {
             ?? max(0, totalTargetLines - resolvedWordTimed)
         self.existingVocabularyCount = existingVocabularyCount
         self.incomingHasExtraAnnotationsOrBackgrounds = incomingHasExtraAnnotationsOrBackgrounds
+        self.existingUserTranslationCount = existingUserTranslationCount
+        self.existingUserPronunciationCount = existingUserPronunciationCount
+        self.existingIsManuallyImportedOrEdited = existingIsManuallyImportedOrEdited
+        self.replaceableInheritedTranslationCount = replaceableInheritedTranslationCount
         self.lineResults = lineResults
     }
 
     func withExistingVocabularyCount(_ count: Int) -> WordTimingMergePreview {
+        withWorkflowEnrichment(
+            existingVocabularyCount: count,
+            replaceableInheritedTranslationCount: replaceableInheritedTranslationCount
+        )
+    }
+
+    func withWorkflowEnrichment(
+        existingVocabularyCount: Int,
+        replaceableInheritedTranslationCount: Int
+    ) -> WordTimingMergePreview {
         WordTimingMergePreview(
             existingDocumentId: existingDocumentId,
             existingRevision: existingRevision,
@@ -137,8 +175,12 @@ public struct WordTimingMergePreview: Equatable, Sendable {
             lineResults: lineResults,
             mergedWordTimedLineCount: mergedWordTimedLineCount,
             mergedMissingWordTimingLineCount: mergedMissingWordTimingLineCount,
-            existingVocabularyCount: count,
-            incomingHasExtraAnnotationsOrBackgrounds: incomingHasExtraAnnotationsOrBackgrounds
+            existingVocabularyCount: existingVocabularyCount,
+            incomingHasExtraAnnotationsOrBackgrounds: incomingHasExtraAnnotationsOrBackgrounds,
+            existingUserTranslationCount: existingUserTranslationCount,
+            existingUserPronunciationCount: existingUserPronunciationCount,
+            existingIsManuallyImportedOrEdited: existingIsManuallyImportedOrEdited,
+            replaceableInheritedTranslationCount: replaceableInheritedTranslationCount
         )
     }
 }

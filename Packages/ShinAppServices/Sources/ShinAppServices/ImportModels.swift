@@ -136,8 +136,12 @@ public struct ImportPreview: Equatable, Sendable {
     public let includeEmbeddedPronunciations: Bool
     /// 当目标曲目已有绑定文档且新导入文档含逐字时间轴时生成的无损合并预览；否则为 `nil`。
     public let wordTimingMerge: WordTimingMergePreview?
-    /// 当前生效的确认提交模式（有可应用的无损合并预览时默认 `.mergeWordTimings`，否则 `.replaceBinding`）。
+    /// 当前生效的确认提交模式（按原文档是否有个人学习成果或人工编辑动态推荐）。
     public let commitMode: ImportCommitMode
+    /// 在 `.replaceBinding` 模式下是否开启自动保留原文档匹配行的译文（默认 `true`）。
+    public let inheritExistingTranslationsOnReplace: Bool
+    /// 当前生效预览中从原绑定文档实际补齐的译文行数（仅 `.replaceBinding` 且开启继承时 `> 0`）。
+    public let inheritedTranslationLineCount: Int
 
     public init(
         documentId: UUID,
@@ -162,7 +166,9 @@ public struct ImportPreview: Equatable, Sendable {
         commitMode: ImportCommitMode = .replaceBinding,
         nonBlankLineCount: Int = 0,
         expectsWordTimings: Bool = false,
-        previewLines: [ImportPreviewLine] = []
+        previewLines: [ImportPreviewLine] = [],
+        inheritExistingTranslationsOnReplace: Bool = true,
+        inheritedTranslationLineCount: Int = 0
     ) {
         self.documentId = documentId
         self.filename = filename
@@ -187,6 +193,8 @@ public struct ImportPreview: Equatable, Sendable {
         self.includeEmbeddedPronunciations = includeEmbeddedPronunciations
         self.wordTimingMerge = wordTimingMerge
         self.commitMode = commitMode
+        self.inheritExistingTranslationsOnReplace = inheritExistingTranslationsOnReplace
+        self.inheritedTranslationLineCount = inheritedTranslationLineCount
     }
 
     /// 有效非空正文中缺少逐字时间轴的句数。

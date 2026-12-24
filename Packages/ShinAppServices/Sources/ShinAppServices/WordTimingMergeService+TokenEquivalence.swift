@@ -20,6 +20,25 @@ extension WordTimingMergeService {
         "uh", "uuh", "uu", "mm", "mmm", "hm", "hmm", "ha", "ho", "woah", "whoa"
     ]
 
+    /// 严格受限的句首/句尾独立纯语气叹词白名单（严禁加入 la/le/el/a/i/no/so/to/do/go/na/yo 等跨语种实义或语法词）。
+    static let boundaryVocalFillerWords: Set<String> = vocalFillerSyllables.union([
+        "yeah", "yea", "haha", "hahaha", "hey"
+    ])
+
+    static func isBoundaryVocalFillerToken(_ token: CanonicalToken) -> Bool {
+        guard case let .word(parts, _) = token.kind, !parts.isEmpty else {
+            return false
+        }
+        return parts.allSatisfy { part in
+            boundaryVocalFillerWords.contains(part)
+                || (hasTripleRepeatedLetter(part) && boundaryVocalFillerWords.contains(collapseRepeatedLetters(part)))
+        }
+    }
+
+    static func isAllBoundaryVocalFillerLine(_ tokens: [CanonicalToken]) -> Bool {
+        !tokens.isEmpty && tokens.allSatisfy(isBoundaryVocalFillerToken)
+    }
+
     /// 常见英文 1:1 口语拼写变体归约表。
     private static let colloquialOneToOneCanonical: [String: String] = [
         "yea": "yeah",

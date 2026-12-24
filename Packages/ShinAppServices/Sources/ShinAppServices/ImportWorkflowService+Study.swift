@@ -15,6 +15,7 @@ extension ImportWorkflowService {
         guard phase != .completed else { return nil }
         includeEmbeddedTranslations = include
         guard phase == .open, let file = ingested else { return nil }
+        recomputeWordTimingMerge(for: file, resetCommitModeToDefault: false)
         return makeCurrentPreview(for: file)
     }
 
@@ -26,6 +27,7 @@ extension ImportWorkflowService {
         guard phase != .completed else { return nil }
         includeEmbeddedPronunciations = include
         guard phase == .open, let file = ingested else { return nil }
+        recomputeWordTimingMerge(for: file, resetCommitModeToDefault: false)
         return makeCurrentPreview(for: file)
     }
 
@@ -67,7 +69,7 @@ extension ImportWorkflowService {
     /// 仅在 `.open` 且已成功 `ingest` 时返回文档，其余状态返回 nil。
     public func currentDraftDocumentForStudy() -> LyricDocument? {
         guard phase == .open, let file = ingested else { return nil }
-        let baseDocument = projectedBaseDocument(for: file)
+        let baseDocument = effectiveReplaceBaseDocument(for: file).document
         return mergingStudyAnnotations(into: baseDocument)
     }
 
@@ -83,7 +85,7 @@ extension ImportWorkflowService {
         expectedDocument: LyricDocument? = nil
     ) -> ImportPreview? {
         guard !Task.isCancelled, phase == .open, let file = ingested else { return nil }
-        let baseDocument = projectedBaseDocument(for: file)
+        let baseDocument = effectiveReplaceBaseDocument(for: file).document
         if let expectedDocument, mergingStudyAnnotations(into: baseDocument) != expectedDocument {
             return nil
         }

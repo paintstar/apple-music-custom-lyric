@@ -67,7 +67,7 @@ extension WordTimingMergeService {
 
     private struct LocalSwapCandidate {
         let sourcePos: Int
-        let projectedSpans: [LyricWordSpan]
+        let projection: CanonicalLineProjection
         let isExactKey: Bool
         let qualification: LocalSwapQualification
 
@@ -142,7 +142,7 @@ extension WordTimingMergeService {
         diffs.sort()
         let mid = diffs.count / 2
         if diffs.count.isMultiple(of: 2) {
-            return diffs[mid - 1] + (diffs[mid] - diffs[mid - 1]) / 2
+            return overflowSafeMidpoint(diffs[mid - 1], diffs[mid])
         }
         return diffs[mid]
     }
@@ -212,9 +212,9 @@ extension WordTimingMergeService {
             let source = context.sources[best.sourcePos]
             matchesByTarget[tPos] = PreparedMatch(
                 targetPos: tPos,
-                sourceStartMs: source.startMs,
-                sourceEndMs: source.line.endMs,
-                projectedSpans: best.projectedSpans,
+                sourceStartMs: best.projection.startMs,
+                sourceEndMs: best.projection.endMs,
+                projectedSpans: best.projection.spans,
                 sourceLineText: source.line.text,
                 anchorMinSourcePos: best.sourcePos,
                 anchorMaxSourcePos: best.sourcePos,
@@ -286,13 +286,18 @@ extension WordTimingMergeService {
                 continue
             }
             let isExactKey = source.matchKey == target.matchKey
-            let projected: [LyricWordSpan]? = isExactKey
-                ? projectWordSpans(from: source, onto: target)
-                : projectCanonicalWordSpans(from: source, onto: target)
-            guard let projected else { continue }
+            let projection: CanonicalLineProjection?
+            if isExactKey {
+                projection = projectWordSpans(from: source, onto: target).map {
+                    CanonicalLineProjection(spans: $0, startMs: source.startMs, endMs: source.line.endMs)
+                }
+            } else {
+                projection = projectCanonicalLine(from: source, onto: target)
+            }
+            guard let projection else { continue }
             let candidate = LocalSwapCandidate(
                 sourcePos: sPos,
-                projectedSpans: projected,
+                projection: projection,
                 isExactKey: isExactKey,
                 qualification: qualification
             )
