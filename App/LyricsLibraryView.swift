@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 import ShinAppleKit
@@ -137,13 +138,6 @@ struct LyricsLibraryView: View {
             Text("本地歌词库")
                 .font(.title3.weight(.semibold))
             Spacer()
-            LibraryBatchSyncButton(
-                syncModel: model.appleMusicLyricsSync,
-                canBatchSync: model.canBatchSyncLyricsToAppleMusic,
-                hasEligibleItems: LyricsLibrarySyncEligibility.hasAnyEligibleItem(in: library.items),
-                isDeletingResources: library.isDeletingResources,
-                onTap: { model.openBatchAppleMusicLyricsSync() }
-            )
             Button {
                 Task { await library.refresh() }
             } label: {
@@ -158,16 +152,35 @@ struct LyricsLibraryView: View {
     }
 
     private var storageNote: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Label(
-                "歌词数据只保存在本机（\(model.lyricsDatabaseNote)）",
-                systemImage: "internaldrive"
-            )
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            Text("注意：数据目录在应用外的普通文件夹中，删除 App 不会自动删除数据，也不会自动备份。JSON 备份是唯一可靠备份方式，请定期导出完整备份并妥善保存。")
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .center, spacing: 8) {
+                if let directory = model.lyricsDatabaseDirectory {
+                    Label(
+                        "本地数据目录：\((directory.path as NSString).abbreviatingWithTildeInPath)",
+                        systemImage: "internaldrive"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                    .help(directory.path)
+                    if !model.isMock {
+                        Spacer(minLength: 8)
+                        Button("在访达中显示") {
+                            NSWorkspace.shared.activateFileViewerSelecting([directory])
+                        }
+                        .controlSize(.small)
+                        .help("在访达中定位本地歌词数据文件夹")
+                    }
+                } else {
+                    Label(model.lyricsDatabaseNote, systemImage: "internaldrive")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Text("歌词与学习数据仅保存在本机、不上传云端；更新或删除应用时数据会保留（如需彻底清理可直接删除该目录）。建议定期导出 JSON 完整备份以防误删或换机丢失。")
                 .font(.caption)
-                .foregroundStyle(.orange)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(10)
@@ -196,19 +209,14 @@ struct LyricsLibraryView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
             } else {
                 List(library.items, id: \.documentId) { item in
-                    let hasSyncableTrack = LyricsLibrarySyncEligibility.hasValidScriptBinding(item)
                     LibraryItemRow(
                         item: item,
-                        syncModel: model.appleMusicLyricsSync,
                         canReassociate: model.currentTrackKey != nil,
-                        canBatchSync: model.canBatchSyncLyricsToAppleMusic,
-                        hasSyncableTrack: hasSyncableTrack,
                         onEdit: {
                             model.beginLyricsEditing(documentId: item.documentId)
                             dismiss()
                         },
                         onExportLRC: { Task { await library.beginLRCExport(item) } },
-                        onSyncToAppleMusic: { model.syncDocumentToAppleMusic(documentId: item.documentId) },
                         onReassociate: { reassociateTarget = item },
                         onDelete: { Task { deletionTarget = await library.requestDeletion(item) } }
                     )
@@ -303,13 +311,9 @@ struct LyricsLibraryView: View {
 
 private struct LibraryItemRow: View {
     let item: LyricsLibraryOverviewItem
-    let syncModel: AppleMusicLyricsSyncModel
     let canReassociate: Bool
-    let canBatchSync: Bool
-    let hasSyncableTrack: Bool
     let onEdit: () -> Void
     let onExportLRC: () -> Void
-    let onSyncToAppleMusic: () -> Void
     let onReassociate: () -> Void
     let onDelete: () -> Void
 
@@ -335,14 +339,6 @@ private struct LibraryItemRow: View {
             HStack(spacing: 10) {
                 Button("编辑", action: onEdit)
                 Button("导出 LRC", action: onExportLRC)
-                LibraryRowAppleMusicSyncButton(
-                    syncModel: syncModel,
-                    documentId: item.documentId,
-                    canBatchSync: canBatchSync,
-                    hasLyricsContent: item.lineCount > 0,
-                    hasValidScriptBinding: hasSyncableTrack,
-                    onTap: onSyncToAppleMusic
-                )
                 Button("重新关联当前歌曲", action: onReassociate)
                     .disabled(!canReassociate)
                     .help(canReassociate
