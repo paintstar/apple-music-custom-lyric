@@ -29,14 +29,22 @@ enum KaraokeCoverage: Equatable {
     case lit
 }
 
-/// 强调音节内单个字符的独立缩放。
+/// 强调音节内单个字符的行基线锁定微膨胀与水平防挤补偿。
 struct KaraokeEmphasisGlyph: Equatable {
     let glyphRange: NSRange
     let rect: CGRect
     let scale: CGFloat
+    let offsetX: CGFloat
+
+    init(glyphRange: NSRange, rect: CGRect, scale: CGFloat, offsetX: CGFloat = 0) {
+        self.glyphRange = glyphRange
+        self.rect = rect
+        self.scale = scale
+        self.offsetX = offsetX
+    }
 }
 
-/// 物理折行内互不重叠的字形片（词片或词间间隙，已按隐藏区间拆分）。
+/// 物理折行内互不重叠的字形片（整词快路径片、逐字符空间波浪片或间隙片，已按隐藏区间拆分）。
 struct KaraokeGlyphPiece: Equatable {
     let characterRange: NSRange
     let glyphRange: NSRange
@@ -45,7 +53,7 @@ struct KaraokeGlyphPiece: Equatable {
     let coverage: KaraokeCoverage
     let isHidden: Bool
     let glow: CGFloat
-    /// 仅强调长音在起落期间非空；普通词为空且缩放严格为 `1`。
+    /// 仅强调长音已达前沿字符在起落期间非空；普通词或未达前沿右侧字符为空且缩放严格为 `1`。
     let emphasisGlyphs: [KaraokeEmphasisGlyph]
 }
 
@@ -55,6 +63,8 @@ struct KaraokeLinePlan {
     /// 扫词前沿中心（文本容器坐标）。
     let frontX: CGFloat
     let featherWidth: CGFloat
+    /// 该物理行统一锁定的垂直缩放基准线（文本容器坐标），同一行所有字符缩放严格共享该锚点。
+    let scaleAnchorY: CGFloat
     let pieces: [KaraokeGlyphPiece]
 }
 
@@ -78,7 +88,7 @@ struct KaraokeDrawOptions {
     let isBackground: Bool
     let safeHorizontalBounds: ClosedRange<CGFloat>?
     let releaseFactor: CGFloat
-    /// 是否在已唱通道内联绘制强调光晕（悬浮窗黑投影通道关闭，改由独立光晕通道绘制）。
+    /// 是否在已唱通道内联绘制前沿追光（悬浮窗黑投影通道关闭，改由独立光晕通道绘制）。
     let includeGlow: Bool
 
     func withGlow(_ enabled: Bool) -> KaraokeDrawOptions {
@@ -90,10 +100,10 @@ struct KaraokeDrawOptions {
 }
 
 /// 桌面悬浮歌词与主歌词面板共享的逐字扫词内核：
-/// - 整句按物理折行字形宽度拼成一维轴，用 `KaraokeSweepTrack` 求出连续单调的前沿；
-/// - 每个物理行至多一个透明层：底色逐词按各自上浮绘制，前沿带内的已唱色在同一透明层内绘制后，
-///   以一次行级 smoothstep 渐变 `.destinationIn` 遮罩；完全已唱片直接画已唱色；
-/// - 只有强调长音使用阴影光晕与逐字符缩放。
+/// - 整句按物理折行字形宽度拼成一维轴，用 `KaraokeSweepTrack` 求出保单调三次样条前沿；
+/// - 活跃词段按组合字符拆出空间连续波浪，静止词段合并为整片快路径；
+/// - 每个物理行至多一个透明层：底色与前沿带已唱色共享完全一致的几何变换，以一次行级五次柔边遮罩实现零重影；
+/// - 强调长音绕物理行统一 `scaleAnchorY` 微膨胀，并以 `Frontier Bloom` 将白光聚焦于扫词前沿波峰处。
 @MainActor
 enum KaraokeSweepGeometry {
     static let featherMaskGradient: CGGradient? = {
@@ -104,7 +114,7 @@ enum KaraokeSweepGeometry {
         return CGGradient(colorsSpace: space, colors: colors, locations: locations)
     }()
 
-    /// 将指定原文字符范围切分为物理折行片段（自动剔除末尾换行符等越界字形）。
+    /// 将指定原文字符范围切分为物理折行片段，并由排版行基线锁定该行恒定垂直缩放锚点 `scaleAnchorY`。
     static func physicalLines(
         in layoutManager: NSLayoutManager,
         characterRange baseRange: NSRange
@@ -119,14 +129,43 @@ enum KaraokeSweepGeometry {
             let rawChars = layoutManager.characterRange(forGlyphRange: clippedGlyphs, actualGlyphRange: nil)
             let clippedChars = NSIntersectionRange(rawChars, baseRange)
             guard clippedChars.length > 0 else { return }
+            let anchorY = resolvedLineScaleAnchorY(
+                in: layoutManager,
+                firstGlyph: clippedGlyphs.location,
+                firstChar: clippedChars.location,
+                lineFragmentRect: rect,
+                usedRect: usedRect
+            )
             fragments.append(KaraokePhysicalLine(
                 glyphRange: clippedGlyphs,
                 characterRange: clippedChars,
                 lineFragmentRect: rect,
-                usedRect: usedRect
+                usedRect: usedRect,
+                scaleAnchorY: anchorY
             ))
         }
         return fragments
+    }
+
+    private static func resolvedLineScaleAnchorY(
+        in layoutManager: NSLayoutManager,
+        firstGlyph: Int,
+        firstChar: Int,
+        lineFragmentRect: CGRect,
+        usedRect: CGRect
+    ) -> CGFloat {
+        let baselineOffset = layoutManager.location(forGlyphAt: firstGlyph).y
+        guard baselineOffset.isFinite, baselineOffset > 0 else { return usedRect.midY }
+        let storage = layoutManager.textStorage
+        let fontSize: CGFloat
+        if let storage, firstChar < storage.length,
+           let font = storage.attribute(.font, at: firstChar, effectiveRange: nil) as? NSFont {
+            fontSize = max(1, font.pointSize)
+        } else {
+            fontSize = max(1, usedRect.height * 0.72)
+        }
+        let baselineY = lineFragmentRect.minY + baselineOffset
+        return baselineY - fontSize * 0.38
     }
 
     // MARK: - 帧计划
@@ -154,16 +193,7 @@ enum KaraokeSweepGeometry {
         let sweepAxis = KaraokeSweepTrack(words: axisWords, featherWidth: feather).position(atVisualMs: visualMs)
         let release = min(max(context.releaseFactor, 0), 1)
         let wordStates = words.map { entry in
-            WordState(
-                range: entry.range,
-                word: entry.word,
-                liftY: KaraokeWaveEnvelope.liftY(
-                    for: entry.word, atVisualMs: visualMs,
-                    fontSize: context.fontSize, isBackground: context.isBackground
-                ) * release,
-                intensity: KaraokeWaveEnvelope.emphasisIntensity(for: entry.word, atVisualMs: visualMs) * release,
-                progress: KaraokeWaveEnvelope.smoothProgress(for: entry.word, atVisualMs: visualMs)
-            )
+            buildWordState(entry: entry, visualMs: visualMs, release: release, context: context)
         }
         let hidden = context.hiddenRanges
             .map { NSIntersectionRange($0, context.baseRange) }
@@ -174,10 +204,19 @@ enum KaraokeSweepGeometry {
             let line = lines[index]
             let frontX = axis.minX[index] + (sweepAxis - axis.offsets[index])
             let pieces = linePieces(
-                line: line, front: SweepFront(x: frontX, feather: feather),
-                wordStates: wordStates, hidden: hidden, context: context
+                line: line,
+                front: SweepFront(x: frontX, feather: feather),
+                wordStates: wordStates,
+                hidden: hidden,
+                context: context
             )
-            return KaraokeLinePlan(line: line, frontX: frontX, featherWidth: feather, pieces: pieces)
+            return KaraokeLinePlan(
+                line: line,
+                frontX: frontX,
+                featherWidth: feather,
+                scaleAnchorY: line.scaleAnchorY,
+                pieces: pieces
+            )
         }
     }
 
@@ -192,10 +231,11 @@ enum KaraokeSweepGeometry {
     ) {
         let release = min(max(options.releaseFactor, 0), 1)
         let isReleasing = release < 0.999
-        // Pass 1：未唱底色（含隐藏段）；回落期间全部字形先画底色，已唱色再按回落系数叠加淡出。
+        let anchorY = plan.scaleAnchorY
+        // Pass 1：未唱底色（含隐藏段）；前沿带底色与已唱色保持完全相同的几何位移与行锚点缩放，100% 零重影。
         let basePieces = plan.pieces.filter { isReleasing || $0.isHidden || $0.coverage != .lit }
         for group in drawGroups(basePieces) {
-            drawGroup(group, in: context, options: options.withGlow(false), draw: hooks.drawBase)
+            drawGroup(group, scaleAnchorY: anchorY, in: context, options: options.withGlow(false), draw: hooks.drawBase)
         }
 
         let litPieces = plan.pieces.filter { !$0.isHidden && $0.coverage == .lit }
@@ -206,7 +246,7 @@ enum KaraokeSweepGeometry {
         if isReleasing { context.setAlpha(release) }
         hooks.beginPlayed()
         for group in drawGroups(litPieces) {
-            drawGroup(group, in: context, options: options) { glyphs in
+            drawGroup(group, scaleAnchorY: anchorY, in: context, options: options) { glyphs in
                 hooks.drawPlayed(glyphs, isReleasing)
             }
         }
@@ -219,7 +259,7 @@ enum KaraokeSweepGeometry {
         context.restoreGState()
     }
 
-    /// 仅绘制强调长音的柔和白光（悬浮窗黑投影之外的独立光晕通道）。
+    /// 仅绘制强调长音在扫词前沿附近的柔和追光（悬浮窗黑投影之外的独立光晕通道）。
     static func drawGlowOverlay(
         _ plan: KaraokeLinePlan,
         in context: CGContext,
@@ -232,12 +272,13 @@ enum KaraokeSweepGeometry {
         }
         guard !glowing.isEmpty else { return }
         let glowOptions = options.withGlow(true)
-        for piece in glowing {
-            if piece.coverage == .lit {
-                drawGroup([piece], in: context, options: glowOptions, draw: drawPlayed)
-            } else {
-                drawMaskedBand([piece], plan: plan, in: context, options: glowOptions, draw: drawPlayed)
-            }
+        let litGlowing = glowing.filter { $0.coverage == .lit }
+        let bandGlowing = glowing.filter { $0.coverage == .band }
+        for piece in litGlowing {
+            drawEmphasis(piece, scaleAnchorY: plan.scaleAnchorY, in: context, options: glowOptions, draw: drawPlayed)
+        }
+        if !bandGlowing.isEmpty {
+            drawMaskedBand(bandGlowing, plan: plan, in: context, options: glowOptions, draw: drawPlayed)
         }
     }
 

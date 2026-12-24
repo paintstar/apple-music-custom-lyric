@@ -11,13 +11,13 @@ extension LyricsTextLayout {
         var startMonotonicMs: Int64?
     }
 
-    /// 主歌词逐字脏矩形水平/垂直外扩（点）：容纳约 0.06em 上浮、强调音节 1.07x 放大与光晕及回落尾迹；
+    /// 主歌词逐字脏矩形水平/垂直外扩（点）：容纳 1.08em 宽柔边、约 0.088em 波峰上浮、1.038x 微膨胀与前沿追光；
     /// 垂直外扩小于背景和声段后间距减去最大模糊半径的余量，不触及相邻模糊行的 vImage 卷积。
-    private static let karaokeDirtyInsetX: CGFloat = -18
+    private static let karaokeDirtyInsetX: CGFloat = -24
     private static let karaokeDirtyInsetY: CGFloat = -16
 
     static func karaokeUnplayedOpacity(isBackground: Bool) -> Double {
-        isBackground ? 0.32 : 0.40
+        isBackground ? 0.30 : 0.36
     }
 
     static func karaokePlayedColor(isBackground: Bool) -> NSColor {
