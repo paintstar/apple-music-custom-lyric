@@ -642,6 +642,190 @@ enum LyricsMotionUICheck {
         precondition(rowPixels(2) == nextEndpoint && view.textLayout.rows.map(\.interactionFrame) == frames,
                      "歌词动画完成后保持原生字形与行坐标")
         print("PASS 换句的真实清晰度中间帧、快速接续、回跳及减少动态效果")
+        try await checkProgressiveDepthBlur()
+    }
+
+    private struct RowBlurSample {
+        let png: Data
+        let peakLuma: Double
+        let normalizedEdgeContrast: Double
+    }
+
+    private static func sampleRowBlur(of view: NSView, inside rect: NSRect) -> RowBlurSample {
+        view.layoutSubtreeIfNeeded()
+        view.displayIfNeeded()
+        guard let bitmap = view.bitmapImageRepForCachingDisplay(in: rect) else {
+            preconditionFailure("无法创建渐进景深采样位图")
+        }
+        view.cacheDisplay(in: rect, to: bitmap)
+        guard let png = bitmap.representation(using: .png, properties: [:]),
+              let cgImage = bitmap.cgImage else {
+            preconditionFailure("无法读取渐进景深采样图像")
+        }
+        let width = cgImage.width
+        let height = cgImage.height
+        var rgba = [UInt8](repeating: 0, count: width * height * 4)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: &rgba, width: width, height: height, bitsPerComponent: 8,
+            bytesPerRow: width * 4, space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            preconditionFailure("无法建立渐进景深灰度分析上下文")
+        }
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+
+        var luma = [Double](repeating: 0, count: width * height)
+        var peakLuma = 0.0
+        var totalLuma = 0.0
+        for idx in 0..<(width * height) {
+            let base = idx * 4
+            let value = 0.2126 * Double(rgba[base]) + 0.7152 * Double(rgba[base + 1]) + 0.0722 * Double(rgba[base + 2])
+            luma[idx] = value
+            if value > peakLuma { peakLuma = value }
+            totalLuma += value
+        }
+        var edgeGradientSum = 0.0
+        for y in 0..<height {
+            let rowOffset = y * width
+            for x in 0..<width {
+                let current = luma[rowOffset + x]
+                if x + 1 < width { edgeGradientSum += abs(luma[rowOffset + x + 1] - current) }
+                if y + 1 < height { edgeGradientSum += abs(luma[rowOffset + width + x] - current) }
+            }
+        }
+        return RowBlurSample(
+            png: png,
+            peakLuma: peakLuma,
+            normalizedEdgeContrast: edgeGradientSum / max(1.0, totalLuma)
+        )
+    }
+
+    private static func checkProgressiveDepthBlur() async throws {
+        let identicalProbeLine = "紙の舟が静かな浅瀬を渡る Harbor Light 47"
+        let document = LyricDocument(lines: [
+            LyricLine(startMs: 0, text: "夕暮れの桟橋に小さな灯りがともる"),
+            LyricLine(startMs: 2_000, text: identicalProbeLine),
+            LyricLine(startMs: 4_000, text: identicalProbeLine),
+            LyricLine(startMs: 6_000, text: identicalProbeLine),
+            LyricLine(startMs: 8_000, text: "遠い水面にやわらかな風が吹く")
+        ])
+        let (window, view) = try await makeWindow(size: NSSize(width: 620, height: 720))
+        defer { view.prepareForRemoval(); window.orderOut(nil) }
+        let textView = view.textLayout.textView
+        textView.onHoverLine = nil
+        textView.clearInteraction()
+
+        func show(focused: Bool, radius: CGFloat = 3.0, current: [Int] = [0], reduceMotion: Bool = true) {
+            view.configure(NativeLyricsScrollView(
+                document: document,
+                typography: .resolved(line: 28, translation: 14, width: view.frame.width),
+                showTranslations: false,
+                currentLineIds: Set(current.map { document.lines[$0].id }),
+                request: nil,
+                followsPlayback: true,
+                reduceMotion: reduceMotion,
+                onInteraction: {},
+                onDragStateChange: { _ in },
+                onTapLine: { _ in },
+                focusesPlayback: focused,
+                focusBlurRadius: radius
+            ))
+            view.layoutSubtreeIfNeeded()
+        }
+
+        show(focused: false)
+        let frames = view.textLayout.rows.map(\.interactionFrame)
+        func rowCaptureRect(_ index: Int) -> NSRect {
+            let expanded = frames[index].insetBy(dx: 0, dy: -8)
+            let converted = view.convert(expanded, from: textView).integral
+            precondition(view.bounds.contains(converted), "渐进景深夹具第 \(index) 行必须完整落在视口内")
+            return converted
+        }
+        func sampleRow(_ index: Int) -> RowBlurSample {
+            sampleRowBlur(of: view, inside: rowCaptureRect(index))
+        }
+
+        let sharpSamples = (0..<5).map(sampleRow)
+        show(focused: true, radius: 3.0)
+        let depthSamples = (0..<5).map(sampleRow)
+        precondition(depthSamples[0].png == sharpSamples[0].png, "第 0 行（当前活跃行）必须与全清晰基准逐字节一致")
+        precondition(
+            depthSamples[1].png != sharpSamples[1].png
+                && depthSamples[2].png != sharpSamples[2].png
+                && depthSamples[3].png != sharpSamples[3].png,
+            "开启播放焦点模糊后，distance=1/2/3 各行均应柔化"
+        )
+        precondition(
+            Set([depthSamples[1].png, depthSamples[2].png, depthSamples[3].png]).count == 3,
+            "distance=1（近邻）、distance=2（中景）、distance=3（远景）同文行像素必须彼此严格区分"
+        )
+        precondition(
+            depthSamples[1].peakLuma > depthSamples[2].peakLuma
+                && depthSamples[2].peakLuma > depthSamples[3].peakLuma,
+            "同文行峰值亮度必须随距离 1 -> 2 -> 3 单调递减"
+        )
+        let peakRetention1 = depthSamples[1].peakLuma / sharpSamples[1].peakLuma
+        let peakRetention2 = depthSamples[2].peakLuma / sharpSamples[2].peakLuma
+        let peakRetention3 = depthSamples[3].peakLuma / sharpSamples[3].peakLuma
+        precondition(
+            peakRetention1 > peakRetention2 && peakRetention2 > peakRetention3,
+            "扣除行透明度后的归一化峰值保持率也必须随距离 1 -> 2 -> 3 单调递减"
+        )
+        precondition(
+            depthSamples[0].normalizedEdgeContrast > depthSamples[1].normalizedEdgeContrast
+                && depthSamples[1].normalizedEdgeContrast > depthSamples[2].normalizedEdgeContrast
+                && depthSamples[2].normalizedEdgeContrast > depthSamples[3].normalizedEdgeContrast,
+            "透明度无关的归一化高频边缘对比度必须随距离 0 -> 1 -> 2 -> 3 单调递减：\(depthSamples.map(\.normalizedEdgeContrast))"
+        )
+
+        // distance == 1 处 0 / 0.5 / 1.5 / 3.0 / 5.0 仍须产出彼此严格区分的柔化像素
+        var nearRadiusSamples: [Data] = []
+        for radius: CGFloat in [0, 0.5, 1.5, 3.0, 5.0] {
+            show(focused: true, radius: radius)
+            precondition(sampleRow(0).png == sharpSamples[0].png, "半径 \(radius) 下当前行必须保持全清晰")
+            let near = sampleRow(1).png
+            if radius == 0 {
+                precondition(near == sharpSamples[1].png, "blurRadius=0 时近邻行必须全清晰")
+            } else {
+                precondition(near != sharpSamples[1].png, "blurRadius=\(radius) 时近邻行柔化必须真实生效")
+            }
+            nearRadiusSamples.append(near)
+        }
+        precondition(Set(nearRadiusSamples).count == 5, "近邻行在 0 / 0.5 / 1.5 / 3.0 / 5.0 下必须产出 5 种不同柔化像素")
+
+        // 换句连续过渡：0 -> 1 时各层景深平滑过渡，无首帧阶跃跳变
+        func sharpness(_ index: Int) -> Double {
+            let start = view.textLayout.rows[index].originalRange.location
+            return view.textLayout.manager.focusedRanges?.first { $0.characters.location == start }?.sharpness ?? 0
+        }
+        func bandScale(_ index: Int) -> Double? {
+            let start = view.textLayout.rows[index].originalRange.location
+            return view.textLayout.manager.distanceBlurBands?.first { $0.characters.location == start }?.blurScale
+        }
+        show(focused: false, current: [1])
+        let sharpRow1Active = sampleRow(1).png
+        show(focused: true, radius: 3.0, current: [0], reduceMotion: true)
+        let before1 = sampleRow(1).png
+        let before2 = sampleRow(2).png
+        let before3 = sampleRow(3).png
+        show(focused: true, radius: 3.0, current: [1], reduceMotion: false)
+        precondition(
+            sampleRow(1).png == before1 && sampleRow(2).png == before2 && sampleRow(3).png == before3,
+            "换句触发首帧不得发生模糊半径阶跃跳变"
+        )
+        try await settle("换句期间近邻与中远景模糊倍率应平滑连续过渡") {
+            guard (0.15..<0.85).contains(sharpness(1)),
+                  let scale2 = bandScale(2), let scale3 = bandScale(3) else { return false }
+            return (0.73..<0.99).contains(scale2) && (1.01..<1.29).contains(scale3)
+        }
+        let midTransition2 = sampleRow(2).png
+        precondition(midTransition2 != before2, "行距 2->1 过渡帧必须绘制平滑中间景深像素")
+        try await settle("换句完成后景深动画必须收敛并停帧") {
+            sharpness(1) == 1 && !view.hasActiveDisplayLink
+        }
+        precondition(sampleRow(1).png == sharpRow1Active, "新当前行收敛后必须与全清晰原生字形逐字节一致")
+        print("PASS 按行距渐进景深模糊（0 / 1 / 2 / 3+ 单调对比度递减、近邻5档区分与换句无跳变过渡）")
     }
 
     private static func checkContinuousMotion() async throws {

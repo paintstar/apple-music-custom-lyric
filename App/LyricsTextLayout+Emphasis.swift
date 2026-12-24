@@ -26,40 +26,67 @@ extension LyricsTextLayout {
     private func paintFocus() {
         guard focusesPlayback, activeIds.contains(where: { id in rowIndices[id].map { !rows[$0].isBlank } == true }) else {
             manager.focusedRanges = nil
+            manager.distanceBlurBands = nil
             return
         }
-        manager.focusedRanges = emphasisMotions.keys.sorted().compactMap { index in
+        var focused: [LyricsFocusLayoutManager.FocusedRange] = []
+        var bands: [LyricsFocusLayoutManager.DistanceBlurBand] = []
+        for index in emphasisMotions.keys.sorted() where index < rows.count {
             let row = rows[index]
+            let range = NSUnionRange(
+                row.originalRange,
+                row.translationRange ?? row.pronunciationRange ?? row.originalRange
+            )
+            guard range.length > 0 else { continue }
             let sharpness = row.id == hoveredId ? 1 : (emphasisMotions[index]?.sharpness.position ?? 0)
-            guard sharpness > 0 else { return nil }
-            let range = NSUnionRange(row.originalRange, row.translationRange ?? row.pronunciationRange ?? row.originalRange)
-            return LyricsFocusLayoutManager.FocusedRange(characters: range, sharpness: sharpness)
+            let blurScale = manager.distanceBlurMotions[index]?.position ?? LyricsFocusDepthStyle.farBlurScale
+            let rendersContent = !row.isBlank || row.pronunciationRange != nil || row.translationRange != nil
+            if sharpness > 0 {
+                focused.append(LyricsFocusLayoutManager.FocusedRange(
+                    characters: range,
+                    sharpness: sharpness,
+                    blurScale: blurScale
+                ))
+            } else if rendersContent,
+                      abs(blurScale - LyricsFocusDepthStyle.farBlurScale) > LyricsFocusDepthStyle.farSettlementTolerance {
+                bands.append(LyricsFocusLayoutManager.DistanceBlurBand(
+                    characters: range,
+                    blurScale: blurScale
+                ))
+            }
         }
+        manager.focusedRanges = focused
+        manager.distanceBlurBands = bands
     }
 
     func finishFocus() {
         for index in Array(emphasisMotions.keys) { emphasisMotions[index]?.sharpness.finish() }
+        for index in Array(manager.distanceBlurMotions.keys) { manager.distanceBlurMotions[index]?.finish() }
         paintFocus()
     }
 
     /// 计算目标亮度并启动过渡（或直接应用终值）。
     func refreshEmphasis(animatingFocus: Bool? = nil) {
         let currentIndices = activeIds.compactMap { rowIndices[$0] }
+        let focusAnchors = currentIndices.filter { !rows[$0].isBlank }
         var next: Set<Int> = []
-        if let anchor = currentIndices.min() {
+        if let minAnchor = currentIndices.min(), let maxAnchor = currentIndices.max() {
             // 超过四行的远端维持底色；只更新前后少量范围，不重建整首文本。
-            next = Set(max(0, anchor - 4)...min(rows.count - 1, anchor + 4))
+            next = Set(max(0, minAnchor - 4)...min(rows.count - 1, maxAnchor + 4))
         }
         next.formUnion(currentIndices)
         if let hoveredId, let index = rowIndices[hoveredId] { next.insert(index) }
 
         let canUseKaraokeBase = karaokeHighlightEnabled && hasKaraokeProgressData && !textView.hasTextSelection
+        let blurAnchors = focusAnchors.isEmpty ? currentIndices : focusAnchors
         // 移出邻近范围的行回到底色；保留正在呈现的亮度和速度以接续快速换句。
         for index in emphasizedIndices.union(next).union(emphasisMotions.keys) {
             let row = rows[index]
             let current = activeIds.contains(row.id)
             let hovered = row.id == hoveredId
             let distance = currentIndices.map { abs(index - $0) }.min() ?? Int.max
+            let blurDistance = blurAnchors.map { abs(index - $0) }.min() ?? Int.max
+            let targetBlurScale = LyricsFocusDepthStyle.targetBlurScale(forDistance: blurDistance)
             let currentOriginal = (canUseKaraokeBase && row.hasWordSpans)
                 ? Self.karaokeUnplayedOpacity(isBackground: row.isBackground)
                 : (row.isBackground ? 0.82 : 1.0)
@@ -75,14 +102,22 @@ extension LyricsTextLayout {
                 pronunciation: row.pronunciationRange == nil ? nil : LyricsScalarMotion(position: 0.60),
                 translation: row.translationRange == nil ? nil : LyricsScalarMotion(position: 0.45)
             )
+            var blurMotion = manager.distanceBlurMotions[index] ?? LyricsScalarMotion(
+                position: animatingFocus == true ? LyricsFocusDepthStyle.farBlurScale : targetBlurScale
+            )
             motion.original.retarget(original, omega: LyricsMotionStyle.omega)
             motion.pronunciation?.retarget(pronunciation, omega: LyricsMotionStyle.omega)
             motion.translation?.retarget(translation, omega: LyricsMotionStyle.omega)
             if let animatingFocus {
                 motion.sharpness.retarget(current && !row.isBlank ? 1 : 0, omega: LyricsMotionStyle.omega)
-                if !animatingFocus { motion.sharpness.finish() }
+                blurMotion.retarget(targetBlurScale, omega: LyricsMotionStyle.omega)
+                if !animatingFocus {
+                    motion.sharpness.finish()
+                    blurMotion.finish()
+                }
             }
             emphasisMotions[index] = motion
+            manager.distanceBlurMotions[index] = blurMotion
         }
         emphasizedIndices = next
         if animatesEmphasis {
@@ -104,16 +139,23 @@ extension LyricsTextLayout {
             motion.pronunciation?.advanceEmphasis(by: delta, focusStep: focusStep)
             motion.translation?.advanceEmphasis(by: delta, focusStep: focusStep)
             motion.sharpness.advanceEmphasis(by: delta, focusStep: focusStep)
+            var blurMotion = manager.distanceBlurMotions[index]
+            blurMotion?.advanceEmphasis(by: delta, focusStep: focusStep)
+            manager.distanceBlurMotions[index] = blurMotion
             running = running
                 || !motion.original.isSettled
                 || motion.pronunciation?.isSettled == false
                 || motion.translation?.isSettled == false
                 || !motion.sharpness.isSettled
+                || blurMotion?.isSettled == false
             emphasisMotions[index] = motion
             paint(index: index, motion: motion)
         }
         hasActiveEmphasis = running
-        if !running { emphasisMotions = emphasisMotions.filter { emphasizedIndices.contains($0.key) } }
+        if !running {
+            emphasisMotions = emphasisMotions.filter { emphasizedIndices.contains($0.key) }
+            manager.distanceBlurMotions = manager.distanceBlurMotions.filter { emphasizedIndices.contains($0.key) }
+        }
         paintFocus()
         textView.needsDisplay = true
     }
@@ -125,11 +167,13 @@ extension LyricsTextLayout {
             motion.pronunciation?.finish()
             motion.translation?.finish()
             motion.sharpness.finish()
+            manager.distanceBlurMotions[index]?.finish()
             emphasisMotions[index] = motion
             paint(index: index, motion: motion)
         }
         hasActiveEmphasis = false
         emphasisMotions = emphasisMotions.filter { emphasizedIndices.contains($0.key) }
+        manager.distanceBlurMotions = manager.distanceBlurMotions.filter { emphasizedIndices.contains($0.key) }
         paintFocus()
         textView.needsDisplay = true
     }
@@ -187,6 +231,8 @@ extension LyricsTextLayout {
             .foregroundColor, forCharacterRange: NSRange(location: 0, length: storage.length)
         )
         emphasisMotions = [:]
+        manager.distanceBlurMotions = [:]
+        manager.distanceBlurBands = nil
         emphasizedIndices = []
     }
 }
