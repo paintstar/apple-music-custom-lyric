@@ -219,6 +219,11 @@ extension AppModel {
         Int64(DispatchTime.now().uptimeNanoseconds / 1_000_000)
     }
 
+    /// 宿主进程亚毫秒双精度单调时钟毫秒（与 `monotonicNowMs()` 同一定义域，供 60/120Hz 展示层平滑帧步进）。
+    static func preciseMonotonicNowMs() -> Double {
+        Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000.0
+    }
+
     /// 当前可作为关联目标的曲目键（命名空间化；快照 trackRef/目录身份推导，
     /// 回退到用户明确选定项）。无可定位身份为 nil。
     var currentTrackKey: String? {

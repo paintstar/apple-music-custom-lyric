@@ -225,14 +225,14 @@ private struct ObservedFloatingLyricsContent: View {
             ), snapshot.positionMs)
         }
 
-        let nowMs = AppModel.monotonicNowMs()
-        let rawEstimate = model.estimatedPositionMs(nowMonotonicMs: nowMs)
+        let preciseNowMs = AppModel.preciseMonotonicNowMs()
+        let rawEstimate = model.estimatedPositionMs(nowMonotonicMs: Int64(preciseNowMs))
         reportStaleClockIfNeeded(isPlaying: snapshot.status == .playing, isStale: rawEstimate.isStale)
 
         let isPlayingTrack = snapshot.status == .playing && model.pendingSeek == nil && isReadyForCurrentTrack
         let isContinuousPlaying = isPlayingTrack && !rawEstimate.isStale && !reduceMotion
         let visualMs = stepVisualClock(
-            coordinator: coordinator, rawEstimate: rawEstimate, nowMs: nowMs,
+            coordinator: coordinator, rawEstimate: rawEstimate, preciseNowMs: preciseNowMs,
             isPlayingTrack: isPlayingTrack, isContinuousPlaying: isContinuousPlaying
         )
         let usesVisualQuery = karaokeHighlightEnabled
@@ -283,7 +283,7 @@ private struct ObservedFloatingLyricsContent: View {
 
     private func stepVisualClock(
         coordinator: PlaybackLyricsCoordinator, rawEstimate: PlaybackEstimate,
-        nowMs: Int64, isPlayingTrack: Bool, isContinuousPlaying: Bool
+        preciseNowMs: Double, isPlayingTrack: Bool, isContinuousPlaying: Bool
     ) -> Double? {
         guard karaokeHighlightEnabled, isReadyForCurrentTrack, let documentId = panel.currentDocumentId else {
             cursorGuard.reset(); return nil
@@ -294,7 +294,7 @@ private struct ObservedFloatingLyricsContent: View {
         let context = smoothClockContext(coordinator: coordinator, documentId: documentId, isPlaying: isContinuousPlaying)
         // 播放中遇短暂陈旧样本时冻结在最后有效视觉位置，不回跳也不清空闪屏。
         return cursorGuard.step(
-            estimate: effectiveEstimate, nowMonotonicMs: nowMs, context: context, allowStaleFreeze: isPlayingTrack
+            estimate: effectiveEstimate, preciseNowMonotonicMs: preciseNowMs, context: context, allowStaleFreeze: isPlayingTrack
         )
     }
 

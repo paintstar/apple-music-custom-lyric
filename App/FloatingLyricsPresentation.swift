@@ -248,6 +248,20 @@ final class FloatingKaraokeCursorGuard {
         context: KaraokeSmoothClock.Context,
         allowStaleFreeze: Bool = true
     ) -> Double? {
+        step(
+            estimate: estimate,
+            preciseNowMonotonicMs: Double(nowMonotonicMs),
+            context: context,
+            allowStaleFreeze: allowStaleFreeze
+        )
+    }
+
+    func step(
+        estimate: PlaybackEstimate,
+        preciseNowMonotonicMs: Double,
+        context: KaraokeSmoothClock.Context,
+        allowStaleFreeze: Bool = true
+    ) -> Double? {
         if allowStaleFreeze, estimate.isStale, matchesTrackIdentity(context), let frozen = lastValidVisualPositionMs {
             if !wasFrozenByStale {
                 _ = smoothClock.step(
@@ -256,7 +270,7 @@ final class FloatingKaraokeCursorGuard {
                         isExtrapolated: false,
                         isStale: true
                     ),
-                    nowMonotonicMs: nowMonotonicMs,
+                    preciseNowMonotonicMs: preciseNowMonotonicMs,
                     context: context
                 )
                 wasFrozenByStale = true
@@ -265,7 +279,11 @@ final class FloatingKaraokeCursorGuard {
         }
 
         wasFrozenByStale = false
-        let next = smoothClock.step(estimate: estimate, nowMonotonicMs: nowMonotonicMs, context: context)
+        let next = smoothClock.step(
+            estimate: estimate,
+            preciseNowMonotonicMs: preciseNowMonotonicMs,
+            context: context
+        )
         if let next {
             lastContext = context
             lastValidVisualPositionMs = next

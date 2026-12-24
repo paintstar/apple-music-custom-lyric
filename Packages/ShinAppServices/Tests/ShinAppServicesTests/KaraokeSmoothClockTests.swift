@@ -406,3 +406,79 @@ struct KaraokeSmoothClockTests {
         #expect(afterHitch <= 10_150.0 + KaraokeSmoothClock.maxLeadMs)
     }
 }
+
+extension KaraokeSmoothClockTests {
+
+    @Test("120Hz 亚毫秒双精度（1000.0 / 120.0 ms）连续帧步进零量化抖动")
+    func subMs120HzZeroJitter() throws {
+        var smooth = KaraokeSmoothClock()
+        var interp = InterpolatedPlaybackClock()
+        let ctx = makeContext()
+        let framePeriodMs = 1_000.0 / 120.0
+
+        interp.apply(sample: PlaybackSample(
+            positionMs: 10_000, sampledAtMonotonicMs: 0, isPlaying: true, trackEpoch: 1
+        ))
+
+        let initialRaw = smooth.step(
+            estimate: interp.estimate(nowMonotonicMs: 0),
+            preciseNowMonotonicMs: 0.0,
+            context: ctx
+        )
+        var previous = try #require(initialRaw)
+        #expect(previous == 10_000.0)
+
+        var lastSampleBucket: Int64 = 0
+        for frame in 1...180 {
+            let preciseNowMs = Double(frame) * framePeriodMs
+            let nowIntMs = Int64(preciseNowMs)
+            let sampleBucket = (nowIntMs / 400) * 400
+            if sampleBucket > lastSampleBucket {
+                lastSampleBucket = sampleBucket
+                interp.apply(sample: PlaybackSample(
+                    positionMs: 10_000 + sampleBucket,
+                    sampledAtMonotonicMs: sampleBucket,
+                    isPlaying: true,
+                    trackEpoch: 1
+                ))
+            }
+
+            let estimate = interp.estimate(nowMonotonicMs: nowIntMs)
+            let stepped = smooth.step(
+                estimate: estimate,
+                preciseNowMonotonicMs: preciseNowMs,
+                context: ctx
+            )
+            let current = try #require(stepped)
+            let delta = current - previous
+            #expect(abs(delta - framePeriodMs) < 1e-6)
+            previous = current
+        }
+        #expect(abs(previous - 11_500.0) < 1e-6)
+
+        // 非有限帧时间戳（NaN / Infinity）安全回退按归正冻结处理，且不污染后续正常帧步进
+        for nonFinite in [Double.nan, .infinity, -.infinity] {
+            let frozenRaw = smooth.step(
+                estimate: PlaybackEstimate(positionMs: 11_520, isExtrapolated: false, isStale: false),
+                preciseNowMonotonicMs: nonFinite,
+                context: ctx
+            )
+            let frozen = try #require(frozenRaw)
+            #expect(frozen == 11_520.0)
+        }
+        let recoveredAnchorRaw = smooth.step(
+            estimate: PlaybackEstimate(positionMs: 11_525, isExtrapolated: true, isStale: false),
+            preciseNowMonotonicMs: 1_525.0,
+            context: ctx
+        )
+        let recoveredAnchor = try #require(recoveredAnchorRaw)
+        #expect(recoveredAnchor == 11_525.0)
+        let recoveredNextRaw = smooth.step(
+            estimate: PlaybackEstimate(positionMs: 11_533, isExtrapolated: true, isStale: false),
+            preciseNowMonotonicMs: 1_525.0 + framePeriodMs,
+            context: ctx
+        )
+        let recoveredNext = try #require(recoveredNextRaw)
+        #expect(abs((recoveredNext - recoveredAnchor) - framePeriodMs) < 1e-6)
+    }
+}

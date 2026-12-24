@@ -29,7 +29,8 @@ extension LyricsScrollView {
             return
         }
 
-        let nowMs = AppModel.monotonicNowMs()
+        let preciseNowMs = AppModel.preciseMonotonicNowMs()
+        let nowMs = Int64(preciseNowMs)
         let rawPositionMs = value.karaokePosition?()
         let isContinuousPlaying = value.karaokeIsPlaying && !value.reduceMotion
         let isTransientStale = rawPositionMs == nil && value.karaokeIsPlaying
@@ -57,7 +58,7 @@ extension LyricsScrollView {
         // 播放期间短暂 estimate.isStale 时冻结在最后有效视觉位置，不清空闪白/闪暗。
         let visualPositionMs = karaokeCursorGuard.step(
             estimate: estimate,
-            nowMonotonicMs: nowMs,
+            preciseNowMonotonicMs: preciseNowMs,
             context: smoothContext,
             allowStaleFreeze: value.karaokeIsPlaying
         )
