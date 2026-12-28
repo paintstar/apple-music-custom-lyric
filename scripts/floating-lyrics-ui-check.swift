@@ -87,6 +87,11 @@ private struct FloatingToggleFramePreference: PreferenceKey {
     var time: TimeInterval = 100
 }
 
+@MainActor private final class FloatingClockProbe {
+    var nowMs: Int64
+    init(_ nowMs: Int64) { self.nowMs = nowMs }
+}
+
 @MainActor private final class FloatingScreensProbe {
     var frames: [NSRect]
     init(_ frames: [NSRect]) { self.frames = frames }
@@ -138,6 +143,7 @@ private struct FloatingLyricsUICheck {
                                           defaults: defaults, typographyOnly: typographyOnly)
         if !typographyOnly {
             try await checkCornerCompanionKaraokeAndLockedBackdrop(store: store, directory: directory)
+            try await checkDualWindowSyncAndBoundaryWake(store: store, directory: directory)
         }
     }
 
@@ -298,7 +304,76 @@ private struct FloatingLyricsUICheck {
         precondition(KaraokeLineStyle.kernRange(in: "") == nil && KaraokeLineStyle.kernRange(in: "A") == nil)
         precondition(KaraokeLineStyle.kernRange(in: "echo") == NSRange(location: 0, length: 3),
                      "尾随 .kern 应只施加在末尾组合字符之前")
-        print("PASS 悬浮设置重叠模式/底衬透明度归一化边界、嵌套空括号拒绝与尾随字距范围")
+
+        // 5 项悬浮歌词外观偏好默认值、归一化边界与派生属性校验。
+        precondition(FloatingLyricsSettings.defaultFontWeight == .bold)
+        precondition(FloatingLyricsSettings.normalizedFontWeight("") == .bold)
+        precondition(FloatingLyricsSettings.normalizedFontWeight("unknown") == .bold)
+        for weight in FloatingLyricsFontWeight.allCases {
+            precondition(FloatingLyricsSettings.normalizedFontWeight(weight.rawValue) == weight)
+        }
+        precondition(FloatingLyricsSettings.defaultShadowStyle == .soft)
+        precondition(FloatingLyricsSettings.normalizedShadowStyle("") == .soft)
+        precondition(FloatingLyricsSettings.normalizedShadowStyle("invalid") == .soft)
+        for style in FloatingLyricsShadowStyle.allCases {
+            precondition(FloatingLyricsSettings.normalizedShadowStyle(style.rawValue) == style)
+        }
+        precondition(FloatingLyricsShadowStyle.none.karaokeShadows.isEmpty)
+        precondition(FloatingLyricsShadowStyle.soft.karaokeShadows.count == 2)
+        precondition(FloatingLyricsShadowStyle.standard.karaokeShadows.count == 2)
+        precondition(FloatingLyricsShadowStyle.strong.karaokeShadows == KaraokeLineStyle.floatingShadows)
+
+        precondition(abs(FloatingLyricsSettings.defaultUnplayedOpacity - 0.50) < 0.0001)
+        precondition(abs(FloatingLyricsSettings.normalizedUnplayedOpacity(.nan) - 0.50) < 0.0001)
+        precondition(abs(FloatingLyricsSettings.normalizedUnplayedOpacity(.infinity) - 0.50) < 0.0001)
+        precondition(abs(FloatingLyricsSettings.normalizedUnplayedOpacity(0.10) - 0.25) < 0.0001)
+        precondition(abs(FloatingLyricsSettings.normalizedUnplayedOpacity(0.95) - 0.85) < 0.0001)
+        precondition(abs(FloatingLyricsSettings.normalizedUnplayedOpacity(0.65) - 0.65) < 0.0001)
+
+        precondition(abs(FloatingLyricsSettings.defaultTranslationOpacity - 0.65) < 0.0001)
+        precondition(abs(FloatingLyricsSettings.normalizedTranslationOpacity(.nan) - 0.65) < 0.0001)
+        precondition(abs(FloatingLyricsSettings.normalizedTranslationOpacity(-.infinity) - 0.65) < 0.0001)
+        precondition(abs(FloatingLyricsSettings.normalizedTranslationOpacity(0.10) - 0.35) < 0.0001)
+        precondition(abs(FloatingLyricsSettings.normalizedTranslationOpacity(1.40) - 1.00) < 0.0001)
+        precondition(abs(FloatingLyricsSettings.normalizedTranslationOpacity(0.80) - 0.80) < 0.0001)
+
+        precondition(abs(FloatingLyricsSettings.defaultTranslationScale - 0.60) < 0.0001)
+        precondition(abs(FloatingLyricsSettings.normalizedTranslationScale(.nan) - 0.60) < 0.0001)
+        precondition(abs(FloatingLyricsSettings.normalizedTranslationScale(.infinity) - 0.60) < 0.0001)
+        precondition(abs(FloatingLyricsSettings.normalizedTranslationScale(0.20) - 0.45) < 0.0001)
+        precondition(abs(FloatingLyricsSettings.normalizedTranslationScale(0.95) - 0.80) < 0.0001)
+        precondition(abs(FloatingLyricsSettings.normalizedTranslationScale(0.70) - 0.70) < 0.0001)
+
+        let defaultAppearance = FloatingLyricsAppearance.default
+        precondition(defaultAppearance.isDefault)
+        precondition(abs(defaultAppearance.backgroundUnplayedOpacity - 0.42) < 0.0001)
+        precondition(abs(defaultAppearance.pronunciationOpacity - 0.71) < 0.0001)
+        precondition(abs(defaultAppearance.cornerTranslationOpacity - 0.65) < 0.0001)
+        let customAppearance = FloatingLyricsAppearance(
+            fontWeight: .heavy, shadowStyle: .strong,
+            unplayedOpacity: 0.70, translationOpacity: 0.85, translationScale: 0.75
+        )
+        precondition(!customAppearance.isDefault)
+
+        // KaraokeLineStyle.floatingLyrics 响应自定义字重、未唱亮度与阴影（含 .none 保留 >= 16pt 动效安全边距）。
+        let noShadowStyle = KaraokeLineStyle.floatingLyrics(
+            fontSize: 26, weight: FloatingLyricsFontWeight.medium.primaryNSWeight,
+            characterSpacing: 0, lineSpacing: 3, isBackground: false,
+            unplayedOpacity: 0.35, shadows: FloatingLyricsShadowStyle.none.karaokeShadows
+        )
+        precondition(noShadowStyle.shadows.isEmpty && noShadowStyle.shadowPadding >= 16,
+                     "关闭阴影时 shadows 为空但仍保留 >= 16pt 动效绘制外扩")
+        precondition(abs(noShadowStyle.unplayedColor.alphaComponent - 0.35) < 0.001,
+                     "主唱未唱亮度应精确应用归一化后的自定义值")
+        let bgStrongStyle = KaraokeLineStyle.floatingLyrics(
+            fontSize: 24, weight: FloatingLyricsFontWeight.heavy.backgroundNSWeight,
+            characterSpacing: 0, lineSpacing: 3, isBackground: true,
+            unplayedOpacity: 0.60, shadows: FloatingLyricsShadowStyle.strong.karaokeShadows
+        )
+        precondition(bgStrongStyle.shadows == KaraokeLineStyle.floatingShadows)
+        precondition(abs(bgStrongStyle.unplayedColor.alphaComponent - 0.504) < 0.001,
+                     "伴唱未唱亮度按主唱 0.84 衰减且不低于 0.20")
+        print("PASS 悬浮设置重叠模式/底衬/外观 5 项归一化边界、自定义逐字样式、嵌套空括号拒绝与尾随字距范围")
     }
 
     @MainActor private static func checkOverlapLayoutPolicy() {
@@ -503,6 +578,38 @@ private struct FloatingLyricsUICheck {
         )
         precondition(karaokeStyle.alignment == .left && f1.topPadding >= karaokeStyle.shadowPadding
                      && f1.bottomPadding >= karaokeStyle.shadowPadding)
+
+        // 不同 fontWeight 与 shadowStyle 在布局策略下安全留白不裁切且 CacheKey 正确隔离。
+        var appearanceMetrics = metrics(width: 420, height: 118, mode: .compactMultiLine)
+        appearanceMetrics.fontWeight = .medium
+        appearanceMetrics.shadowStyle = .none
+        let mediumNoneLayout = FloatingLyricsLayoutPolicy.resolve(
+            lines: [longMain, parenEcho], metrics: appearanceMetrics
+        )
+        appearanceMetrics.fontWeight = .heavy
+        appearanceMetrics.shadowStyle = .strong
+        let heavyStrongLayout = FloatingLyricsLayoutPolicy.resolve(
+            lines: [longMain, parenEcho], metrics: appearanceMetrics
+        )
+        let heavyStrongStyle = KaraokeLineStyle.floatingLyrics(
+            fontSize: 26 * heavyStrongLayout.contentScale,
+            weight: FloatingLyricsFontWeight.heavy.primaryNSWeight,
+            characterSpacing: 0, lineSpacing: 3, isBackground: false,
+            shadows: FloatingLyricsShadowStyle.strong.karaokeShadows
+        )
+        precondition(heavyStrongLayout.topPadding >= heavyStrongStyle.shadowPadding
+                     && heavyStrongLayout.bottomPadding >= heavyStrongStyle.shadowPadding,
+                     "特粗+浓郁阴影下留白必须完整容纳 shadowPadding 不裁切")
+        precondition(heavyStrongLayout.contentScale <= mediumNoneLayout.contentScale + 0.0001,
+                     "CacheKey 须隔离 fontWeight/shadowStyle，特粗+浓郁阴影不得复用纤细+无阴影缓存")
+        var paddingShadowMetrics = metrics(width: 600, height: 120, mode: .cornerCompanion)
+        paddingShadowMetrics.originalFontSize = 18
+        paddingShadowMetrics.shadowStyle = .none
+        let noShadowResolved = FloatingLyricsLayoutPolicy.resolve(lines: [shortMain], metrics: paddingShadowMetrics)
+        paddingShadowMetrics.shadowStyle = .strong
+        let strongShadowResolved = FloatingLyricsLayoutPolicy.resolve(lines: [shortMain], metrics: paddingShadowMetrics)
+        precondition(strongShadowResolved.bottomPadding >= noShadowResolved.bottomPadding,
+                     "切换 shadowStyle 后布局留白应实时响应且不被旧缓存污染")
 
         var cacheMetrics = metrics(width: 600.4, height: 180.6, mode: .fixedSplit)
         let resolvedFrac = FloatingLyricsLayoutPolicy.resolve(lines: [shortMain, parenEcho], metrics: cacheMetrics)
@@ -878,6 +985,406 @@ private struct FloatingLyricsUICheck {
         }
         isolatedDefaults.set(0.0, forKey: FloatingLyricsSettings.backdropOpacityPreferenceKey)
         print("PASS 真实浮窗角落伴唱主句零位移、紧凑胶囊实测无撑满、主句结束后粘性留角与非零底衬锁态穿透")
+    }
+
+    @MainActor private static func checkDualWindowSyncAndBoundaryWake(
+        store: GRDBLyricsStore, directory: URL
+    ) async throws {
+        try await checkShortGapDualWindowParity(store: store, directory: directory)
+        checkSharedCursorGuardMultiDriverLifecycle()
+        try await checkPlainLRCSyncDriverAndRealFloatingWake(store: store, directory: directory)
+        print("PASS 双窗同步回归：<3s 短间隙同步切句、共享平滑时钟多驱动零相位差与停帧复位、普通 LRC 插值精确边界切行及主窗隔离")
+    }
+
+    @MainActor private static func checkShortGapDualWindowParity(
+        store: GRDBLyricsStore, directory: URL
+    ) async throws {
+        let line1 = LyricLine(
+            startMs: 1_000, text: "Lantern river", endMs: 4_000,
+            wordSpans: [
+                LyricWordSpan(utf16Location: 0, utf16Length: 7, startMs: 1_000, endMs: 1_500),
+                LyricWordSpan(utf16Location: 8, utf16Length: 5, startMs: 1_600, endMs: 2_200)
+            ]
+        )
+        let line2 = LyricLine(
+            startMs: 6_000, text: "Harbor morning", endMs: 9_000,
+            wordSpans: [
+                LyricWordSpan(utf16Location: 0, utf16Length: 6, startMs: 6_000, endMs: 6_800),
+                LyricWordSpan(utf16Location: 7, utf16Length: 7, startMs: 6_900, endMs: 7_600)
+            ]
+        )
+        let line3 = LyricLine(
+            startMs: 13_000, text: "Paper chime", endMs: 16_000,
+            wordSpans: [
+                LyricWordSpan(utf16Location: 0, utf16Length: 5, startMs: 13_000, endMs: 13_600),
+                LyricWordSpan(utf16Location: 6, utf16Length: 5, startMs: 13_700, endMs: 14_300)
+            ]
+        )
+        let doc = LyricDocument(sourceLanguage: "en", lines: [line1, line2, line3])
+        let trackKey = SongBinding.trackKey(persistentID: "A000000000000099")
+        try await store.save(document: doc, binding: SongBinding(persistentID: "A000000000000099", lyricDocumentId: doc.id))
+
+        let snapAtGap = PlaybackSnapshot(
+            trackEpoch: 31, title: "原创短换气双窗同步", positionMs: 4_200, durationMs: 20_000,
+            status: .paused, seq: 1, sessionEpoch: 1, trackRef: trackKey
+        )
+        let player = FloatingCheckController(snapAtGap)
+        let model = AppModel(isMock: true, controller: player, searchService: nil, makeLyricsDatabase: {
+            LyricsDatabase.Database(store: store, locationDescription: "短换气同步检查库", directory: directory)
+        })
+        await model.start()
+        try await eventually("短换气文档应加载就绪") { model.lyricsPanel?.currentDocumentId == doc.id }
+        guard let panel = model.lyricsPanel, let coordinator = model.lyricsCoordinator else {
+            preconditionFailure("短换气同步检查缺少面板或协调器")
+        }
+
+        // 1. 句尾 500ms 前瞻内（3_700ms，距离 4_000ms 切入短间隙 300ms）须保活高刷帧平滑跨边界
+        precondition(
+            FloatingKaraokeCursorGuard.needsWaveFrames(
+                coordinator: coordinator, playbackMs: 3_700, visualPositionMs: 3_700, durationMs: 20_000
+            ),
+            "句尾 500ms 前瞻内即将跨入 <3s 短间隙切句时，needsWaveFrames 必须保持 true 不漏帧"
+        )
+
+        // 2. <3s 短换气间隙（4_200ms）：侧边与悬浮同步提前切到 line2（暂停与播放态一致）
+        panel.refreshLivePresentation()
+        precondition(panel.effectiveCurrentLineIds == [line2.id], "侧边在 <3s 短换气间隙应提前切出下一句")
+        let clockProbe = FloatingClockProbe(10_000)
+        let driver = FloatingLyricsSyncDriver(
+            monotonicNowMs: { clockProbe.nowMs },
+            sleeper: { _ in try await Task.sleep(for: .seconds(60)) }
+        )
+        defer { driver.reset(); panel.karaokeCursorGuard.reset() }
+        let floatingDriverId = UUID()
+
+        let pausedGapFrame = driver.resolveFrame(
+            FloatingLyricsSyncDriver.FrameInput(
+                snapshot: snapAtGap, isPendingSeek: false, panel: panel, coordinator: coordinator,
+                rawEstimate: PlaybackEstimate(positionMs: 4_200, isExtrapolated: false, isStale: false),
+                preciseNowMs: 10_000, showsTranslations: true, showsPronunciations: true,
+                karaokeHighlightEnabled: true, reduceMotion: false, isScreenSleeping: false,
+                isAnimatingTimeline: false, clockReportedStale: false
+            ),
+            driverId: floatingDriverId
+        )
+        guard case let .current(pausedLines) = pausedGapFrame.presentation,
+              pausedLines.map(\.id) == [line2.id] else {
+            preconditionFailure("暂停在 <3s 短换气间隙时悬浮歌词必须与侧边同步展示 line2")
+        }
+
+        let playingGapSnap = PlaybackSnapshot(
+            trackEpoch: 31, title: "原创短换气双窗同步", positionMs: 4_200, durationMs: 20_000,
+            status: .playing, seq: 2, sessionEpoch: 1, trackRef: trackKey, sampledAtMonotonicMs: 10_000
+        )
+        let playingGapFrame = driver.resolveFrame(
+            FloatingLyricsSyncDriver.FrameInput(
+                snapshot: playingGapSnap, isPendingSeek: false, panel: panel, coordinator: coordinator,
+                rawEstimate: PlaybackEstimate(positionMs: 4_200, isExtrapolated: false, isStale: false),
+                preciseNowMs: 10_000, showsTranslations: true, showsPronunciations: true,
+                karaokeHighlightEnabled: true, reduceMotion: false, isScreenSleeping: false,
+                isAnimatingTimeline: true, clockReportedStale: false
+            ),
+            driverId: floatingDriverId
+        )
+        guard case let .current(playingLines) = playingGapFrame.presentation,
+              playingLines.map(\.id) == [line2.id] else {
+            preconditionFailure("播放在 <3s 短换气间隙时悬浮歌词必须与侧边同步提前切出 line2")
+        }
+        precondition(
+            !FloatingKaraokeCursorGuard.needsWaveFrames(
+                coordinator: coordinator, playbackMs: 4_200, visualPositionMs: 4_200, durationMs: 20_000
+            ),
+            "切出短间隙下一句后若距起唱 >600ms，needsWaveFrames 应返回 false 进入静止等待"
+        )
+        precondition(panel.karaokeCursorGuard.activeDriverCount == 0
+                     && panel.karaokeCursorGuard.lastValidVisualPositionMs == nil,
+                     "悬浮进入短间隙停帧且侧边未驱动时，共享平滑时钟必须立即复位防后续 >100ms 滞后")
+        precondition(driver.hasScheduledWake && driver.scheduledTargetPlaybackMs == 5_850,
+                     "逐字模式短换气间隙应挂起提前 150ms（5_850ms）预唤醒定时器")
+
+        // 验证 makeWakePlan 钳位与 150ms 预唤醒边界，以及进入 5_850ms 后恢复高刷帧驱动
+        let (_, gapPresentation) = FloatingKaraokeCursorGuard.synchronizedDisplay(
+            coordinator: coordinator, atPlaybackMs: 5_200, durationMs: 20_000
+        )
+        let preWakePlan = FloatingLyricsSyncDriver.makeWakePlan(
+            presentation: gapPresentation, currentClockMs: 5_200, canPreWakeKaraoke: true
+        )
+        precondition(preWakePlan == FloatingLyricsSyncDriver.WakePlan(
+            targetPlaybackMs: 5_850, waitMs: 650, isKaraokePreWake: true
+        ), "逐字短换气唤醒计划应为 6_000 - 150 = 5_850ms（wait=650ms）")
+        let nonKaraokePlan = FloatingLyricsSyncDriver.makeWakePlan(
+            presentation: gapPresentation, currentClockMs: 5_200, canPreWakeKaraoke: false
+        )
+        precondition(nonKaraokePlan == FloatingLyricsSyncDriver.WakePlan(
+            targetPlaybackMs: 6_000, waitMs: 800, isKaraokePreWake: false
+        ), "关闭逐字时无需提前 150ms，直接按 nextTransitionMs=6_000ms 调度")
+        precondition(
+            FloatingKaraokeCursorGuard.needsWaveFrames(
+                coordinator: coordinator, playbackMs: 5_850, visualPositionMs: 5_850, durationMs: 20_000
+            ),
+            "预唤醒抵达 5_850ms 后应立即满足 needsWaveFrames 启动逐字扫词"
+        )
+
+        // 3. >=3s 长间奏（10_500ms）仍正常展示等待态，不提前跳出 line3
+        let interludeSnap = PlaybackSnapshot(
+            trackEpoch: 31, title: "原创短换气双窗同步", positionMs: 10_500, durationMs: 20_000,
+            status: .paused, seq: 3, sessionEpoch: 1, trackRef: trackKey
+        )
+        clockProbe.nowMs = 12_000
+        let interludeFrame = driver.resolveFrame(
+            FloatingLyricsSyncDriver.FrameInput(
+                snapshot: interludeSnap, isPendingSeek: false, panel: panel, coordinator: coordinator,
+                rawEstimate: PlaybackEstimate(positionMs: 10_500, isExtrapolated: false, isStale: false),
+                preciseNowMs: 12_000, showsTranslations: true, showsPronunciations: true,
+                karaokeHighlightEnabled: true, reduceMotion: false, isScreenSleeping: false,
+                isAnimatingTimeline: false, clockReportedStale: false
+            ),
+            driverId: floatingDriverId
+        )
+        guard case let .waiting(interval) = interludeFrame.presentation,
+              interval.nextLineId == line3.id else {
+            preconditionFailure(">=3s 长间奏应继续展示等待指示而非提前切出下一句")
+        }
+    }
+
+    @MainActor private static func checkSharedCursorGuardMultiDriverLifecycle() {
+        let sharedGuard = FloatingKaraokeCursorGuard()
+        let sidebarId = UUID()
+        let floatingId = UUID()
+        let docId = UUID()
+        let canonicalKey = SongBinding.trackKey(persistentID: "A00000000000009A")
+        let ctx = KaraokeSmoothClock.Context(
+            isPlaying: true, trackEpoch: 7, trackKey: canonicalKey, documentId: docId, userDelayMs: 100
+        )
+
+        // 1. 双窗同 Context 交替推进（模拟 60Hz 侧边 + 悬浮异相帧），含 +40ms 采样抖动仍零重置、零相位差
+        sharedGuard.setDriverActive(sidebarId, active: true)
+        sharedGuard.setDriverActive(floatingId, active: true)
+        precondition(sharedGuard.activeDriverCount == 2)
+        var interp = InterpolatedPlaybackClock()
+        interp.apply(sample: PlaybackSample(positionMs: 10_000, sampledAtMonotonicMs: 0, isPlaying: true, trackEpoch: 7))
+
+        var lastVisual = 0.0
+        for stepIndex in 0..<40 {
+            let now = Double(stepIndex) * 8.0
+            let intNow = Int64(now)
+            if stepIndex == 25 {
+                interp.apply(sample: PlaybackSample(
+                    positionMs: 10_240, sampledAtMonotonicMs: intNow, isPlaying: true, trackEpoch: 7
+                ))
+            }
+            let estimate = interp.estimate(nowMonotonicMs: intNow)
+            let visual = sharedGuard.step(estimate: estimate, preciseNowMonotonicMs: now, context: ctx)
+            guard let visual else { preconditionFailure("共享时钟连续推进不得返回 nil") }
+            if stepIndex > 0 {
+                precondition(visual > lastVisual, "双窗交替推进必须严格单调，绝不因 Context 不一致反复重置")
+                precondition(visual - lastVisual <= 8.0 * (1.0 + KaraokeSmoothClock.gentleMaxRateDelta) + 1e-6,
+                             "双窗交替推进应平滑锁相而非重置跳变（Δ=\(visual - lastVisual)）")
+            }
+            lastVisual = visual
+        }
+
+        // 2. 单窗停帧（floating 停帧）不得误复位仍在驱动的 sidebar
+        sharedGuard.setDriverActive(floatingId, active: false)
+        precondition(sharedGuard.activeDriverCount == 1 && sharedGuard.lastValidVisualPositionMs == lastVisual,
+                     "单窗停帧时另一窗仍在驱动，共享时钟绝不得被误复位")
+        let nextSidebar = sharedGuard.step(
+            estimate: interp.estimate(nowMonotonicMs: 320), preciseNowMonotonicMs: 320.0, context: ctx
+        )
+        guard let nextSidebar, nextSidebar > lastVisual, nextSidebar - lastVisual < 10.0 else {
+            preconditionFailure("单窗停帧后另一窗应无缝续接平滑轨迹")
+        }
+
+        // 3. 短暂 isStale 冻结停帧：保留最后有效视觉位置防闪白
+        sharedGuard.setDriverActive(sidebarId, active: false, allowStaleFreeze: true)
+        precondition(sharedGuard.activeDriverCount == 0 && sharedGuard.lastValidVisualPositionMs == nextSidebar,
+                     "短暂 isStale 冻结释放驱动不得清空 lastValidVisualPositionMs")
+        let frozen = sharedGuard.step(
+            estimate: PlaybackEstimate(positionMs: nil, isExtrapolated: false, isStale: true),
+            preciseNowMonotonicMs: 350.0, context: ctx, allowStaleFreeze: true
+        )
+        precondition(frozen == nextSidebar, "短暂 isStale 应原位冻结在最后有效视觉位置")
+
+        // 4. 双窗全部正常停帧后自动复位，200ms 后唤醒（>100ms 钳位窗口、<=260ms 归正阈值）零截断滞后
+        sharedGuard.setDriverActive(sidebarId, active: false, allowStaleFreeze: false)
+        precondition(sharedGuard.activeDriverCount == 0 && sharedGuard.lastValidVisualPositionMs == nil,
+                     "全部驱动正常停帧后必须自动复位平滑时钟")
+        let woken = sharedGuard.step(
+            estimate: PlaybackEstimate(positionMs: 10_560, isExtrapolated: true, isStale: false),
+            preciseNowMonotonicMs: 520.0, context: ctx
+        )
+        precondition(woken == 10_560.0, "停帧复位后 200ms 唤醒应瞬时锚定 10_560.0，零截断滞后（实际 \(String(describing: woken))）")
+
+        // 5. LyricsScrollView 绑定共享 guard 后卸载（prepareForRemoval）不得泄漏 driverId
+        let scrollView = LyricsScrollView()
+        let dummyDoc = LyricDocument(lines: [
+            LyricLine(startMs: 1_000, text: "Test line", endMs: 2_000,
+                      wordSpans: [LyricWordSpan(utf16Location: 0, utf16Length: 4, startMs: 1_000, endMs: 2_000)])
+        ])
+        scrollView.configure(NativeLyricsScrollView(
+            document: dummyDoc,
+            typography: LyricsTypography.resolved(line: 30, translation: 15, width: 420),
+            showTranslations: false, currentLineIds: [dummyDoc.lines[0].id], request: nil,
+            followsPlayback: true, reduceMotion: false,
+            onInteraction: {}, onDragStateChange: { _ in }, onTapLine: { _ in },
+            interactionIdentity: "1:7:\(canonicalKey)", canonicalTrackKey: canonicalKey,
+            trackEpoch: 7, karaokeHighlightEnabled: true, karaokeCursorGuard: sharedGuard,
+            karaokePosition: { 1_200 }, karaokeIsPlaying: true
+        ))
+        sharedGuard.setDriverActive(scrollView.karaokeDriverId, active: true)
+        precondition(sharedGuard.activeDriverCount == 1)
+        scrollView.prepareForRemoval()
+        precondition(sharedGuard.activeDriverCount == 0, "LyricsScrollView.prepareForRemoval 必须释放共享时钟驱动计数")
+    }
+
+    @MainActor private static func checkPlainLRCSyncDriverAndRealFloatingWake(
+        store: GRDBLyricsStore, directory: URL
+    ) async throws {
+        let shortLine = LyricLine(startMs: 1_000, text: "Short lantern")
+        let longLine = LyricLine(
+            startMs: 1_260,
+            text: "Morning lanterns drift across the quiet river while paper boats follow the silver water "
+                + "past every stone bridge and warm window along the waking harbor lane."
+        )
+        let thirdLine = LyricLine(startMs: 5_000, text: "Harbor dawn")
+        let doc = LyricDocument(sourceLanguage: "en", lines: [shortLine, longLine, thirdLine])
+        let trackKey = SongBinding.trackKey(persistentID: "A00000000000009B")
+        try await store.save(document: doc, binding: SongBinding(persistentID: "A00000000000009B", lyricDocumentId: doc.id))
+
+        let pausedSnap = PlaybackSnapshot(
+            trackEpoch: 41, title: "原创普通行级LRC精确切行", positionMs: 1_000, durationMs: 20_000,
+            status: .paused, seq: 1, sessionEpoch: 1, trackRef: trackKey
+        )
+        let player = FloatingCheckController(pausedSnap)
+        let model = AppModel(isMock: true, controller: player, searchService: nil, makeLyricsDatabase: {
+            LyricsDatabase.Database(store: store, locationDescription: "普通LRC精确切行库", directory: directory)
+        })
+        await model.start()
+        try await eventually("普通 LRC 文档应加载就绪") { model.lyricsPanel?.currentDocumentId == doc.id }
+        guard let panel = model.lyricsPanel, let coordinator = model.lyricsCoordinator else {
+            preconditionFailure("普通 LRC 检查缺少面板或协调器")
+        }
+
+        // 1. 确定性校验：普通 LRC 播放态走 rawEstimate 即时切行、短暂 isStale 冻结不回跳、暂停/息屏取消调度
+        let clockProbe = FloatingClockProbe(50_000)
+        let driver = FloatingLyricsSyncDriver(
+            monotonicNowMs: { clockProbe.nowMs },
+            sleeper: { _ in try await Task.sleep(for: .seconds(60)) }
+        )
+        defer { driver.reset() }
+        let driverId = UUID()
+        let playingSnap = PlaybackSnapshot(
+            trackEpoch: 41, title: "原创普通行级LRC精确切行", positionMs: 1_000, durationMs: 20_000,
+            status: .playing, seq: 2, sessionEpoch: 1, trackRef: trackKey, sampledAtMonotonicMs: 50_000
+        )
+        let frameAt1000 = driver.resolveFrame(
+            FloatingLyricsSyncDriver.FrameInput(
+                snapshot: playingSnap, isPendingSeek: false, panel: panel, coordinator: coordinator,
+                rawEstimate: PlaybackEstimate(positionMs: 1_000, isExtrapolated: false, isStale: false),
+                preciseNowMs: 50_000, showsTranslations: true, showsPronunciations: true,
+                karaokeHighlightEnabled: true, reduceMotion: false, isScreenSleeping: false,
+                isAnimatingTimeline: false, clockReportedStale: false
+            ),
+            driverId: driverId
+        )
+        guard case let .current(lines1) = frameAt1000.presentation, lines1.map(\.id) == [shortLine.id] else {
+            preconditionFailure("1_000ms 应显示第一行")
+        }
+        precondition(driver.hasScheduledWake && driver.scheduledTargetPlaybackMs == 1_260,
+                     "普通 LRC 播放态必须挂起精确边界唤醒定时器（target=1_260ms）")
+
+        clockProbe.nowMs = 50_260
+        let frameAt1260 = driver.resolveFrame(
+            FloatingLyricsSyncDriver.FrameInput(
+                snapshot: playingSnap, isPendingSeek: false, panel: panel, coordinator: coordinator,
+                rawEstimate: PlaybackEstimate(positionMs: 1_260, isExtrapolated: true, isStale: false),
+                preciseNowMs: 50_260, showsTranslations: true, showsPronunciations: true,
+                karaokeHighlightEnabled: false, reduceMotion: true, isScreenSleeping: false,
+                isAnimatingTimeline: false, clockReportedStale: false
+            ),
+            driverId: driverId
+        )
+        guard case let .current(lines2) = frameAt1260.presentation, lines2.map(\.id) == [longLine.id] else {
+            preconditionFailure("普通 LRC / 关闭逐字 / 减少动态效果下，插值抵达 1_260ms 必须即时切行（无需等待新快照）")
+        }
+
+        // 短暂 isStale 时冻结在最近有效展示位置 1_260（longLine），绝不回跳到 snapshot.positionMs=1_000（shortLine）
+        clockProbe.nowMs = 51_100
+        let staleFrame = driver.resolveFrame(
+            FloatingLyricsSyncDriver.FrameInput(
+                snapshot: playingSnap, isPendingSeek: false, panel: panel, coordinator: coordinator,
+                rawEstimate: PlaybackEstimate(positionMs: 2_000, isExtrapolated: false, isStale: true),
+                preciseNowMs: 51_100, showsTranslations: true, showsPronunciations: true,
+                karaokeHighlightEnabled: false, reduceMotion: true, isScreenSleeping: false,
+                isAnimatingTimeline: false, clockReportedStale: false
+            ),
+            driverId: driverId
+        )
+        guard case let .current(staleLines) = staleFrame.presentation,
+              staleLines.map(\.id) == [longLine.id], staleFrame.playbackMs == 1_260 else {
+            preconditionFailure("普通 LRC 短暂 isStale 必须冻结在最近有效展示位置 1_260，不得回跳旧句")
+        }
+        precondition(!driver.hasScheduledWake, "陈旧样本冻结期间应取消边界唤醒等待新快照")
+
+        // 暂停态回退权威 snapshot.positionMs 并取消调度
+        let pausedFrame = driver.resolveFrame(
+            FloatingLyricsSyncDriver.FrameInput(
+                snapshot: pausedSnap, isPendingSeek: false, panel: panel, coordinator: coordinator,
+                rawEstimate: PlaybackEstimate(positionMs: 1_000, isExtrapolated: false, isStale: false),
+                preciseNowMs: 51_200, showsTranslations: true, showsPronunciations: true,
+                karaokeHighlightEnabled: false, reduceMotion: false, isScreenSleeping: false,
+                isAnimatingTimeline: false, clockReportedStale: false
+            ),
+            driverId: driverId
+        )
+        guard case let .current(pausedLines) = pausedFrame.presentation,
+              pausedLines.map(\.id) == [shortLine.id], !driver.hasScheduledWake else {
+            preconditionFailure("暂停态应使用权威 snapshot.positionMs 并取消边界调度")
+        }
+
+        // 2. 真实悬浮窗端到端验证：主窗无可见歌词区 + 手动浏览 + 编辑挂起时，仅发 1 条 playing 快照无后续轮询仍准时切行
+        precondition(panel.visibleAreas.isEmpty, "主窗歌词区未挂载（模拟主窗关闭/最小化）")
+        panel.enterManualBrowsing()
+        panel.setAutoScrollSuspended(true)
+        precondition(panel.browseMode == .manual && panel.isAutoScrollSuspended)
+
+        let suite = "ShinApple.FloatingCheck.PlainLRCWake.\(UUID().uuidString)"
+        let isolatedDefaults = UserDefaults(suiteName: suite)!
+        defer { isolatedDefaults.removePersistentDomain(forName: suite) }
+        isolatedDefaults.set(26.0, forKey: FloatingLyricsSettings.fontSizePreferenceKey)
+        let visible = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1_280, height: 800)
+        let controller = FloatingLyricsWindowController(defaults: isolatedDefaults, visibleFrames: { [visible] })
+        defer { controller.close() }
+        controller.show(model: model)
+        guard let window = controller.window else { preconditionFailure("普通 LRC 端到端检查缺少悬浮窗") }
+        var frame = window.frame
+        frame.size = NSSize(width: 420, height: 180)
+        window.setFrame(frame, display: true)
+
+        var shortHeight: CGFloat = 0
+        try await eventually("普通 LRC 初始短句应完成布局") {
+            window.contentView?.layoutSubtreeIfNeeded()
+            guard let scroll = findScrollView(window.contentView), let docView = scroll.documentView,
+                  docView.frame.height >= 170 else { return false }
+            shortHeight = docView.frame.height
+            return true
+        }
+
+        // 仅发布一条 1_000ms 的 playing 快照，之后绝不再发任何快照：260ms 后悬浮窗须由边界定时器主动切到长句
+        player.publish(PlaybackSnapshot(
+            trackEpoch: 41, title: "原创普通行级LRC精确切行", positionMs: 1_000, durationMs: 20_000,
+            status: .playing, seq: 3, sessionEpoch: 1, trackRef: trackKey,
+            sampledAtMonotonicMs: AppModel.monotonicNowMs()
+        ))
+        try await eventually("无后续 400ms 快照轮询且主窗关闭/手动/编辑挂起时，悬浮窗仍应由边界调度器在 1_260ms 即时切到长句") {
+            window.contentView?.layoutSubtreeIfNeeded()
+            guard let scroll = findScrollView(window.contentView), let docView = scroll.documentView else { return false }
+            return docView.frame.height > shortHeight + 40
+        }
+        controller.close()
+        try await eventually("关闭悬浮窗后共享时钟不得泄漏驱动计数") {
+            panel.karaokeCursorGuard.activeDriverCount == 0
+        }
     }
 
     @MainActor private static func checkGeometry() {

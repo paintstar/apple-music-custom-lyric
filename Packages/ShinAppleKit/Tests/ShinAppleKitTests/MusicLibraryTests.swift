@@ -195,52 +195,44 @@ struct MusicLibraryTests {
         }
     }
 
-    @Test("资料库模型与磁盘快照 Codable 往返一致且来源键格式稳定")
+    @Test("资料库模型与磁盘快照 v2 归一化 Codable 往返一致且来源键格式稳定")
     func diskSnapshotAndModelsCodableRoundTrip() throws {
         let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
         let decoder = JSONDecoder()
-
         let fullTrack = MusicLibraryTrack(
-            persistentID: "A000000000000099",
-            title: "晨雾里的纸风车",
-            artist: "虚构歌者丙",
-            albumArtist: "虚构合辑",
-            album: "微风练习册",
-            durationMs: 204_500,
-            isFavorite: true,
-            dateAdded: Date(timeIntervalSince1970: 1_700_000_123)
+            persistentID: "A000000000000099", title: "晨雾里的纸风车", artist: "虚构歌者丙", albumArtist: "虚构合辑",
+            album: "微风练习册", durationMs: 204_500, isFavorite: true, dateAdded: Date(timeIntervalSince1970: 1_700_000_123)
         )
         let minimalTrack = MusicLibraryTrack(persistentID: "A00000000000009A", title: "雨滴素描")
         #expect(try decoder.decode(MusicLibraryTrack.self, from: encoder.encode(fullTrack)) == fullTrack)
         #expect(try decoder.decode(MusicLibraryTrack.self, from: encoder.encode(minimalTrack)) == minimalTrack)
-
         let playlist = MusicLibraryPlaylist(
-            id: "B000000000000099",
-            name: "精听分组",
-            isFolder: false,
-            parentID: "B000000000000001",
-            isSmart: true
+            id: "B000000000000099", name: "精听分组", isFolder: false, parentID: "B000000000000001", isSmart: true
         )
+        let secondPlaylist = MusicLibraryPlaylist(id: "B00000000000009A", name: "晨练清单")
         #expect(try decoder.decode(MusicLibraryPlaylist.self, from: encoder.encode(playlist)) == playlist)
-
         #expect(MusicLibraryDiskSnapshot.sourceKey(for: .library) == "library")
         #expect(MusicLibraryDiskSnapshot.sourceKey(for: .playlist(id: playlist.id)) == "playlist:B000000000000099")
-
-        let emptySnapshot = MusicLibraryDiskSnapshot()
-        #expect(emptySnapshot.schemaVersion == MusicLibraryDiskSnapshot.currentSchemaVersion)
-        #expect(emptySnapshot.schemaVersion == 1)
-        #expect(emptySnapshot.playlists.isEmpty && emptySnapshot.sources.isEmpty)
-
+        let empty = MusicLibraryDiskSnapshot()
+        #expect(empty.schemaVersion == MusicLibraryDiskSnapshot.currentSchemaVersion && empty.schemaVersion == 2)
+        #expect(MusicLibraryDiskSnapshot.supportedSchemaVersions == [1, 2] && empty.isSupportedSchemaVersion)
+        #expect(empty.playlists.isEmpty && empty.sources.isEmpty)
         let snapshot = MusicLibraryDiskSnapshot(
-            updatedAt: Date(timeIntervalSince1970: 1_700_000_500),
-            playlists: [playlist],
+            updatedAt: Date(timeIntervalSince1970: 1_700_000_500), playlists: [playlist, secondPlaylist],
             sources: [
                 MusicLibraryDiskSnapshot.sourceKey(for: .library): [fullTrack, minimalTrack],
-                MusicLibraryDiskSnapshot.sourceKey(for: .playlist(id: playlist.id)): [fullTrack]
+                MusicLibraryDiskSnapshot.sourceKey(for: .playlist(id: playlist.id)): [fullTrack],
+                MusicLibraryDiskSnapshot.sourceKey(for: .playlist(id: secondPlaylist.id)): [minimalTrack, fullTrack]
             ]
         )
-        let decoded = try decoder.decode(MusicLibraryDiskSnapshot.self, from: encoder.encode(snapshot))
-        #expect(decoded == snapshot)
+        let encoded = try encoder.encode(snapshot)
+        let jsonText = try #require(String(data: encoded, encoding: .utf8))
+        let obj = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        #expect(obj["tracksByID"] != nil && obj["sourceTrackIDs"] != nil && obj["sources"] == nil && obj["sourceTrackOverrides"] == nil)
+        #expect(jsonText.components(separatedBy: fullTrack.title).count - 1 == 1)
+        #expect(jsonText.components(separatedBy: minimalTrack.title).count - 1 == 1)
+        #expect(try decoder.decode(MusicLibraryDiskSnapshot.self, from: encoded) == snapshot)
     }
 
     @Test("增量 ID 读取、按 ID 批量过滤及协议默认实现语义正确")
@@ -465,4 +457,42 @@ private final class DefaultPlaybackControllerStub: PlaybackController {
     func previous() async throws {}
     func dispose() {}
     private final class StubHandle: PlaybackSubscriptionHandle { func cancel() {} }
+}
+
+@Suite("资料库磁盘快照跨源冲突覆盖与 v1 兼容")
+struct MusicLibraryDiskSnapshotTests {
+    @Test("跨源同 ID 字段差异无损往返、v1 旧格式无缝兼容且损坏引用抛错")
+    func snapshotOverridesAndLegacyCompat() throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let base = MusicLibraryTrack(persistentID: "A001", title: "小径", isFavorite: false)
+        let variant = MusicLibraryTrack(persistentID: "A001", title: "小径", isFavorite: true)
+        let playlist = MusicLibraryPlaylist(id: "P001", name: "常听")
+        let libKey = MusicLibraryDiskSnapshot.sourceKey(for: .library)
+        let plKey = MusicLibraryDiskSnapshot.sourceKey(for: .playlist(id: "P001"))
+        let ts = Date(timeIntervalSince1970: 1_700_000_500)
+        let conflict = MusicLibraryDiskSnapshot(updatedAt: ts, playlists: [playlist], sources: [libKey: [base], plKey: [variant]])
+        let conflictData = try encoder.encode(conflict)
+        let conflictObj = try #require(JSONSerialization.jsonObject(with: conflictData) as? [String: Any])
+        let overrides = try #require(conflictObj["sourceTrackOverrides"] as? [String: Any])
+        #expect(overrides[plKey] != nil && overrides[libKey] == nil)
+        #expect(try decoder.decode(MusicLibraryDiskSnapshot.self, from: conflictData) == conflict)
+        let v1Raw = #"{"schemaVersion":1,"updatedAt":"2023-11-14T22:21:40Z","playlists":[{"id":"P001","name":"常听","#
+            + #""isFolder":false,"isSmart":false}],"sources":{"library":[{"persistentID":"A001","title":"小径","#
+            + #""isFavorite":false}],"playlist:P001":[{"persistentID":"A001","title":"小径","isFavorite":true}]}}"#
+        let expectedV1 = MusicLibraryDiskSnapshot(schemaVersion: 1, updatedAt: ts, playlists: [playlist], sources: conflict.sources)
+        let decodedV1 = try decoder.decode(MusicLibraryDiskSnapshot.self, from: Data(v1Raw.utf8))
+        #expect(decodedV1 == expectedV1 && decodedV1.schemaVersion == 1 && decodedV1.isSupportedSchemaVersion)
+        let v1Obj = try #require(JSONSerialization.jsonObject(with: try encoder.encode(expectedV1)) as? [String: Any])
+        #expect(v1Obj["sources"] != nil && v1Obj["tracksByID"] == nil)
+        let missing = Data((#"{"schemaVersion":2,"updatedAt":"2023-11-14T22:21:40Z","playlists":[],"tracksByID":{},"#
+            + #""sourceTrackIDs":{"library":["MISSING"]}}"#).utf8)
+        #expect(throws: DecodingError.self) { _ = try decoder.decode(MusicLibraryDiskSnapshot.self, from: missing) }
+        let futureRaw = Data(#"{"schemaVersion":101,"updatedAt":"2023-11-14T22:21:40Z","playlists":[],"sources":{}}"#.utf8)
+        let future = try decoder.decode(MusicLibraryDiskSnapshot.self, from: futureRaw)
+        #expect(future.schemaVersion == 101 && !future.isSupportedSchemaVersion)
+    }
 }

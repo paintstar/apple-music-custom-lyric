@@ -8,13 +8,13 @@ import Testing
 struct AMLLTTMLClientTests {
 
     private func makeClient(
-        cacheDirectory: URL? = nil,
-        interval: TimeInterval = 0
+        cacheDirectory: URL? = nil, interval: TimeInterval = 0,
+        indexRefreshTTL: TimeInterval? = AMLLTTMLClient.defaultIndexRefreshTTL,
+        now: @escaping @Sendable () -> Date = Date.init
     ) -> AMLLTTMLClient {
         AMLLTTMLClient(
-            session: AMLLMockURLProtocol.makeSession(),
-            cacheDirectory: cacheDirectory,
-            minimumRequestInterval: interval
+            session: AMLLMockURLProtocol.makeSession(), cacheDirectory: cacheDirectory,
+            minimumRequestInterval: interval, indexRefreshTTL: indexRefreshTTL, now: now
         )
     }
 
@@ -433,5 +433,68 @@ extension AMLLTTMLClientTests {
         let corruptClient = makeClient(cacheDirectory: tempDir)
         #expect(await corruptClient.findCachedMatch(neteaseSongId: 5001) == nil)
         #expect(networkHits.withLock { $0 } == 0)
+    }
+
+    @Test("索引 TTL：6 天内零网络、满 7 天 ETag 304 续期、再次到期 200 原子更新并搜到新曲目")
+    func indexTTLRefreshHandles304And200() async throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        #expect(AMLLTTMLClient.defaultIndexRefreshTTL == 7 * 24 * 60 * 60)
+        let (day, baseDate) = (TimeInterval(24 * 60 * 60), Date(timeIntervalSince1970: 1_700_000_000))
+        let (clock, seenINM) = (AMLLLockedBox(baseDate), AMLLLockedBox<[String?]>([]))
+        let nextResp = AMLLLockedBox<AMLLMockResponse>(.text(AMLLTestFixtures.sampleIndexJSONL(), headers: ["ETag": "\"v1\""]))
+        AMLLMockURLProtocol.setHandler { req in
+            seenINM.withLock { $0.append(req.value(forHTTPHeaderField: "If-None-Match")) }
+            return nextResp.withLock { $0 }
+        }
+        let client = makeClient(cacheDirectory: tempDir, now: { clock.withLock { $0 } })
+        _ = try await client.searchCandidates(title: "星河纸船")
+        // 1. 6 天内及回拨零网络
+        clock.withLock { $0 = baseDate.addingTimeInterval(6 * day) }
+        #expect(!(try await client.searchCandidates(title: "星河纸船")).usedOfflineFallback)
+        clock.withLock { $0 = baseDate.addingTimeInterval(-3_600) }
+        _ = try await client.searchCandidates(title: "星河纸船")
+        #expect(seenINM.withLock { $0.count } == 1)
+        // 2. 满 7 天带 If-None-Match 命中 304 刷新 updatedAt，随后及重载均零网络
+        let day7 = baseDate.addingTimeInterval(7 * day)
+        nextResp.withLock { $0 = .data(Data(), status: 304, headers: ["ETag": "\"v1\""]) }
+        clock.withLock { $0 = day7 }
+        let r304 = try await client.searchCandidates(title: "星河纸船")
+        #expect(r304.indexStatus.updatedAt == day7 && r304.indexStatus.isFromCache && !r304.usedOfflineFallback)
+        #expect(seenINM.withLock { $0 } == [nil, "\"v1\""])
+        clock.withLock { $0 = day7.addingTimeInterval(3_600) }
+        _ = try await client.searchCandidates(title: "星河纸船")
+        let reloaded = makeClient(cacheDirectory: tempDir, now: { clock.withLock { $0 } })
+        #expect((try await reloaded.searchCandidates(title: "星河纸船")).indexStatus.updatedAt == day7)
+        #expect(seenINM.withLock { $0.count } == 2)
+        // 3. 再次满 7 天命中 200 原子更新索引并立即搜到新曲目
+        let v2Line = #"{"metadata":[["musicName",["潮汐信标"]],["artists",["森田秋"]]],"rawLyricFile":"1700000006-15-v2.ttml"}"#
+        nextResp.withLock { $0 = .text(AMLLTestFixtures.sampleIndexJSONL() + "\n" + v2Line, headers: ["ETag": "\"v2\""]) }
+        clock.withLock { $0 = day7.addingTimeInterval(7 * day) }
+        let r200 = try await reloaded.searchCandidates(title: "潮汐信标")
+        #expect(!r200.indexStatus.isFromCache && r200.indexStatus.etag == "\"v2\"" && !r200.usedOfflineFallback)
+        #expect(r200.candidates.first?.providerItemKey == "1700000006-15-v2.ttml" && seenINM.withLock { $0.count } == 3)
+    }
+
+    @Test("索引 TTL：过期遇断网/503 静默降级旧缓存，且 findCachedMatch 始终零网络")
+    func indexTTLOfflineFallbackAndCachedMatch() async throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
+        try await AMLLIndexCache(cacheDirectory: tempDir).save(
+            rawData: Data(AMLLTestFixtures.sampleIndexJSONL().utf8), etag: "\"v1\"", updatedAt: baseDate, entryCount: 4
+        )
+        let (hits, nextResp) = (AMLLLockedBox(0), AMLLLockedBox<AMLLMockResponse>(.error(URLError(.notConnectedToInternet))))
+        AMLLMockURLProtocol.setHandler { _ in hits.withLock { $0 += 1 }; return nextResp.withLock { $0 } }
+        // 5. 超过 TTL 后调用 findCachedMatch 仍零网络命中；4. 断网与 503 非强刷均静默离线降级
+        let client = makeClient(cacheDirectory: tempDir, now: { baseDate.addingTimeInterval(8 * 24 * 60 * 60) })
+        let cached = try #require(await client.findCachedMatch(neteaseSongId: 5001))
+        #expect(cached.providerItemKey == "1700000004-13-new1.ttml" && hits.withLock { $0 } == 0)
+        let offline = try await client.searchCandidates(title: "星河纸船")
+        #expect(offline.usedOfflineFallback && offline.indexStatus.isFromCache && hits.withLock { $0 } == 1)
+        #expect(offline.candidates.first?.providerItemKey == "1700000004-13-new1.ttml")
+        nextResp.withLock { $0 = .text("Service Unavailable", status: 503) }
+        let status503 = try await client.searchCandidates(title: "星河纸船")
+        #expect(status503.usedOfflineFallback && status503.indexStatus.isFromCache && hits.withLock { $0 } == 2)
     }
 }

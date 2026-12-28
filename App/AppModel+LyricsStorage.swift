@@ -18,6 +18,7 @@ extension AppModel {
         lyricsStoreChangesTask?.cancel()
         lyricsStoreChangesTask = nil
         autoFetch?.invalidateCurrentRun()
+        playlistBatchLyrics?.invalidate()
         library?.deactivateResources()
         lyricsDatabaseNote = note
         let panel = LyricsPanelModel(store: store)
@@ -93,6 +94,7 @@ extension AppModel {
             self?.refreshLyricsPanel()
         }
         autoFetch = autoFetchModel
+        playlistBatchLyrics = makePlaylistBatchLyricsModel(store: store, libraryModel: libraryModel)
         installLyricsStudy(store: store)
         configureAppleMusicLyricsSync(store: store)
         observeLyricsStoreChanges(store, panel: panel)
@@ -188,11 +190,74 @@ extension AppModel {
         beginLyricsEditing(documentId: docId, enterTapSyncOnOpen: true)
     }
 
+    private func makePlaylistBatchLyricsModel(
+        store: GRDBLyricsStore,
+        libraryModel: LyricsLibraryModel
+    ) -> PlaylistBatchLyricsModel {
+        let batchLyrics = PlaylistBatchLyricsModel(
+            store: store,
+            fetchService: isMock ? MockLyricsFetchService() : LiveLyricsFetchService(amllClient: amllClient)
+        )
+        batchLyrics.onDidImportTrack = { [weak self] trackKey in
+            guard let self, self.currentTrackKey == trackKey else { return }
+            self.refreshLyricsPanel()
+        }
+        batchLyrics.onLibraryChanged = { [weak self] in
+            guard let self else { return }
+            self.refreshLyricsPanel()
+            Task { await self.library?.refresh() }
+            NotificationCenter.default.post(name: .shinVocabularyDidChange, object: store)
+        }
+        batchLyrics.canDeleteAssociations = { [weak self, weak batchLyrics] in
+            guard let self, let batchLyrics else { return false }
+            return self.playlistBatchLyrics === batchLyrics && !self.isSwitchingStorage && !self.isTerminating
+        }
+        batchLyrics.beginDeletionLock = { [weak self, weak libraryModel] in
+            guard let self, let libraryModel, self.library === libraryModel else { return false }
+            return libraryModel.beginAssociationDeletion()
+        }
+        batchLyrics.endDeletionLock = { [weak libraryModel] in
+            libraryModel?.finishAssociationDeletion()
+        }
+        batchLyrics.onWillDeleteAssociations = { [weak self, weak batchLyrics] trackKeys in
+            guard let self, let batchLyrics, self.playlistBatchLyrics === batchLyrics,
+                  let autoFetch = self.autoFetch else { return nil }
+            let shouldResume = try await autoFetch.suspendForResourceDeletion(trackKeys: trackKeys)
+            return { [weak self, weak autoFetch] in
+                guard let self, let autoFetch, self.autoFetch === autoFetch, shouldResume else { return }
+                autoFetch.resume()
+            }
+        }
+        return batchLyrics
+    }
+
+    private func suspendServicesForStorageSwitch() async -> (() -> Void)? {
+        let previousAutoFetch = autoFetch
+        let previousBatch = playlistBatchLyrics
+        let previousStore = lyricsStore
+        let restore: () -> Void = { [weak self] in
+            self?.restoreAfterAbortedStorageSwitch(
+                previousAutoFetch: previousAutoFetch, previousBatchLyrics: previousBatch, previousStore: previousStore
+            )
+        }
+        do {
+            try await previousAutoFetch?.suspendAndWait()
+            await previousBatch?.suspendAndWait()
+            return restore
+        } catch {
+            restore()
+            storageSwitchMessage = "无法安全停止自动获取，已继续使用原位置：\(ErrorText.describe(error))"
+            return nil
+        }
+    }
+
     private func restoreAfterAbortedStorageSwitch(
         previousAutoFetch: AutoFetchModel?,
+        previousBatchLyrics: PlaylistBatchLyricsModel?,
         previousStore: GRDBLyricsStore?
     ) {
         if autoFetch === previousAutoFetch { previousAutoFetch?.resume() }
+        if playlistBatchLyrics === previousBatchLyrics { previousBatchLyrics?.resume() }
         if lyricsStore === previousStore, let previousStore {
             configureAppleMusicLyricsSync(store: previousStore)
         }
@@ -200,10 +265,16 @@ extension AppModel {
 
     private func prepareLyricsStorageSwitch() -> Bool {
         guard !isSwitchingStorage else { return false }
+        guard playlistBatchLyrics?.isDeleting != true else {
+            storageSwitchMessage = "正在删除列表关联歌词，请完成后再切换保存位置。"
+            return false
+        }
         guard library?.isDeletingResources != true else {
             storageSwitchMessage = "正在删除本地资源，请完成后再切换保存位置。"
             return false
         }
+        playlistBatchLyrics?.cancelFetchConfirmation()
+        playlistBatchLyrics?.cancelDeleteConfirmation()
         library?.cancelResourceDeletion()
         library?.cancelDeletion()
         return true
@@ -259,16 +330,8 @@ extension AppModel {
         }
         lyricsStudy?.dismissLinePopover(clearSelection: false)
         appleMusicLyricsSync.invalidate()
-        let previousAutoFetch = autoFetch
-        let previousStore = lyricsStore
-        do {
-            try await previousAutoFetch?.suspendAndWait()
-        } catch {
-            restoreAfterAbortedStorageSwitch(previousAutoFetch: previousAutoFetch, previousStore: previousStore)
-            storageSwitchMessage = "无法安全停止自动获取，已继续使用原位置：\(ErrorText.describe(error))"
-            return
-        }
-        defer { restoreAfterAbortedStorageSwitch(previousAutoFetch: previousAutoFetch, previousStore: previousStore) }
+        guard let restoreAfterSwitch = await suspendServicesForStorageSwitch() else { return }
+        defer { restoreAfterSwitch() }
 
         let targetPath = targetDirectory.appendingPathComponent("lyrics.sqlite").path
         let targetHasDatabase = FileManager.default.fileExists(atPath: targetPath)

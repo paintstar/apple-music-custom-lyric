@@ -21,6 +21,8 @@ public actor AMLLTTMLClient {
     /// 单份索引体积上限（10 MiB）与单份 TTML 文件体积上限（2 MiB）。
     public static let maxIndexBytes = AMLLIndexCache.maxIndexBytes
     public static let maxTTMLBytes = 2 * 1024 * 1024
+    /// 本地静态索引默认低频自动刷新周期（7 天，配合 ETag 304 与离线降级）。
+    public static let defaultIndexRefreshTTL: TimeInterval = 7 * 24 * 60 * 60
 
     static let userAgent = "ShinApple/1.0 (AMLL TTML lyrics fetch)"
     private static let redirectDelegate = AMLLSameOriginRedirectDelegate()
@@ -53,6 +55,8 @@ public actor AMLLTTMLClient {
     private let session: URLSession
     private let cache: AMLLIndexCache
     private let minimumRequestInterval: TimeInterval
+    private let indexRefreshTTL: TimeInterval?
+    private let now: @Sendable () -> Date
     private var lastRequestAt: ContinuousClock.Instant?
     private let clock = ContinuousClock()
     private var memoryIndex: LoadedIndex?
@@ -60,11 +64,15 @@ public actor AMLLTTMLClient {
     public init(
         session: URLSession = AMLLTTMLClient.makeDefaultSession(),
         cacheDirectory: URL? = nil,
-        minimumRequestInterval: TimeInterval = 0.8
+        minimumRequestInterval: TimeInterval = 0.8,
+        indexRefreshTTL: TimeInterval? = AMLLTTMLClient.defaultIndexRefreshTTL,
+        now: @escaping @Sendable () -> Date = Date.init
     ) {
         self.session = session
         self.cache = AMLLIndexCache(cacheDirectory: cacheDirectory)
         self.minimumRequestInterval = minimumRequestInterval
+        self.indexRefreshTTL = indexRefreshTTL
+        self.now = now
     }
 
     /// 默认会话：临时无持久化、禁用 Cookie/凭据/URLCache、同源 HTTPS 443 重定向守护、短超时（10s/20s）。
@@ -109,7 +117,7 @@ public actor AMLLTTMLClient {
     // MARK: - 本机检索
 
     /// 按歌名、歌手、专辑及可选网易云 ID 在本机索引中检索 AMLL 候选。
-    /// - Note: 若 `forceRefreshIndex == true` 且联网失败但已有本地缓存，优雅降级返回本地缓存并标注 `usedOfflineFallback = true`。
+    /// - Note: 当 `forceRefreshIndex == true` 或本地索引超过 `indexRefreshTTL` 时携带 ETag 刷新；联网失败但已有本地缓存时优雅降级并标注 `usedOfflineFallback = true`。
     public func searchCandidates(
         title: String,
         artist: String? = nil,
@@ -151,7 +159,7 @@ public actor AMLLTTMLClient {
         forceRefresh: Bool
     ) async throws -> (index: LoadedIndex, usedOfflineFallback: Bool) {
         let local = try await loadLocalIndexIfNeeded()
-        if !forceRefresh, let local {
+        if !forceRefresh, let local, !isIndexStale(local) {
             return (local, false)
         }
 
@@ -175,6 +183,12 @@ public actor AMLLTTMLClient {
             }
             throw error
         }
+    }
+
+    private func isIndexStale(_ loaded: LoadedIndex) -> Bool {
+        guard let ttl = indexRefreshTTL, ttl > 0 else { return false }
+        guard let updatedAt = loaded.status.updatedAt else { return true }
+        return now().timeIntervalSince(updatedAt) >= ttl
     }
 
     private func loadLocalIndexIfNeeded() async throws -> LoadedIndex? {
@@ -230,15 +244,15 @@ public actor AMLLTTMLClient {
             }
             let refreshedETag = Self.normalizedHeader(http.value(forHTTPHeaderField: "ETag"))
                 ?? existing.status.etag
-            let now = Date()
+            let timestamp = now()
             try? await cache.updateMetadata(
                 etag: refreshedETag,
-                updatedAt: now,
+                updatedAt: timestamp,
                 entryCount: existing.entries.count
             )
             let status = AMLLIndexStatus(
                 entryCount: existing.entries.count,
-                updatedAt: now,
+                updatedAt: timestamp,
                 isFromCache: true,
                 etag: refreshedETag
             )
@@ -256,9 +270,9 @@ public actor AMLLTTMLClient {
 
         let entries = try AMLLIndexParser.parse(data: data)
         let etag = Self.normalizedHeader(http.value(forHTTPHeaderField: "ETag"))
-        let now = Date()
+        let timestamp = now()
         do {
-            try await cache.save(rawData: data, etag: etag, updatedAt: now, entryCount: entries.count)
+            try await cache.save(rawData: data, etag: etag, updatedAt: timestamp, entryCount: entries.count)
         } catch let cacheError as AMLLIndexCacheError {
             if case let .indexTooLarge(limitBytes, actualBytes) = cacheError {
                 throw OnlineLyricsError.apiChanged(
@@ -268,7 +282,7 @@ public actor AMLLTTMLClient {
         }
         let status = AMLLIndexStatus(
             entryCount: entries.count,
-            updatedAt: now,
+            updatedAt: timestamp,
             isFromCache: false,
             etag: etag
         )

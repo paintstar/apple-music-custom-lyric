@@ -369,6 +369,16 @@ extension OpenAICompatibleClientTests {
         #expect(session.configuration.timeoutIntervalForResource == 300)
     }
 
+    @Test("默认会话隔离：显式禁用 Cookie、URLCache 与凭据存储")
+    func defaultSessionDisablesCookiesCacheAndCredentialStorage() {
+        let config = OpenAICompatibleClient.makeDefaultSession().configuration
+        #expect(config.httpCookieStorage == nil)
+        #expect(config.httpCookieAcceptPolicy == .never)
+        #expect(config.httpShouldSetCookies == false)
+        #expect(config.urlCache == nil)
+        #expect(config.urlCredentialStorage == nil)
+    }
+
     @Test("错误处理：URLError.cancelled 透传为 CancellationError")
     func urlCancelledMapsToCancellationError() async {
         let client = MockAIURLProtocol.makeClient()

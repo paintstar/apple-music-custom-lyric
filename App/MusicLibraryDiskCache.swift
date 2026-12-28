@@ -1,7 +1,7 @@
 import Foundation
 import ShinAppleKit
 
-/// 资料库本地磁盘快照存储：以易读 JSON 落盘至 `library-cache.json`，仅保存歌单与曲目元数据。
+/// 资料库本地磁盘快照存储：以按曲目去重归一化的紧凑 JSON 落盘至 `library-cache.json`，仅保存歌单与曲目元数据。
 actor MusicLibraryDiskCache: MusicLibraryDiskCaching {
     private var directory: URL
 
@@ -29,7 +29,7 @@ actor MusicLibraryDiskCache: MusicLibraryDiskCaching {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         guard let snapshot = try? decoder.decode(MusicLibraryDiskSnapshot.self, from: data),
-              snapshot.schemaVersion == MusicLibraryDiskSnapshot.currentSchemaVersion else {
+              MusicLibraryDiskSnapshot.supportedSchemaVersions.contains(snapshot.schemaVersion) else {
             return nil
         }
         return snapshot
@@ -38,7 +38,7 @@ actor MusicLibraryDiskCache: MusicLibraryDiskCaching {
     func saveSnapshot(_ snapshot: MusicLibraryDiskSnapshot) async throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.outputFormatting = [.sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
         let data = try encoder.encode(snapshot)
         try data.write(to: snapshotFileURL, options: .atomic)

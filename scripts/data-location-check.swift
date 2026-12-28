@@ -287,7 +287,7 @@ private struct DataLocationCheck {
         }
         defer { testDefaults.removePersistentDomain(forName: suiteName) }
 
-        // A) MusicLibraryDiskCache：ISO-8601 JSON 读写往返、非法 schemaVersion 返回 nil、relocate 搬迁并清理旧文件
+        // A) MusicLibraryDiskCache：紧凑 v2 去重 JSON 读写往返、兼容 v1 旧格式、非法 schemaVersion 返回 nil、relocate 搬迁并清理旧文件
         let cacheDirA = root.appendingPathComponent("disk-cache-a", isDirectory: true)
         let cacheDirB = root.appendingPathComponent("disk-cache-b", isDirectory: true)
         let track = MusicLibraryTrack(
@@ -314,8 +314,66 @@ private struct DataLocationCheck {
         let fileA = cacheDirA.appendingPathComponent(MusicLibraryCacheLocation.libraryCacheFileName)
         let rawJSON = try String(contentsOf: fileA, encoding: .utf8)
         precondition(rawJSON.contains("2023-11-14T22:15:23Z"), "应以 ISO-8601 格式落盘 updatedAt")
+        precondition(!rawJSON.contains("\n"), "library-cache.json 应为紧凑单行 JSON（无多行缩进）")
+        precondition(rawJSON.contains("\"tracksByID\"") && rawJSON.contains("\"sourceTrackIDs\""),
+                     "library-cache.json 应采用 v2 归一化结构")
+        precondition(!rawJSON.contains("\"sources\""), "v2 library-cache.json 不应包含旧顶层 sources 字段")
+        precondition(rawJSON.components(separatedBy: track.title).count - 1 == 1,
+                     "跨源重复曲目标题应仅序列化一次")
         let loaded = await diskCache.loadSnapshot()
         precondition(loaded == diskSnapshot, "MusicLibraryDiskCache JSON 读写往返应完全一致")
+
+        let legacyV1Dir = root.appendingPathComponent("disk-cache-v1", isDirectory: true)
+        try FileManager.default.createDirectory(at: legacyV1Dir, withIntermediateDirectories: true)
+        let legacyV1File = legacyV1Dir.appendingPathComponent(MusicLibraryCacheLocation.libraryCacheFileName)
+        let legacyV1JSON = """
+        {
+          "playlists": [
+            {
+              "id": "PL-CACHE",
+              "isFolder": false,
+              "isSmart": false,
+              "name": "磁盘缓存歌单"
+            }
+          ],
+          "schemaVersion": 1,
+          "sources": {
+            "library": [
+              {
+                "album": "缓存原创集",
+                "artist": "海风合唱",
+                "dateAdded": "2023-11-14T22:13:20Z",
+                "durationMs": 195000,
+                "isFavorite": true,
+                "persistentID": "ABCD1234EF567890",
+                "title": "磁盘往返曲目"
+              }
+            ],
+            "playlist:PL-CACHE": [
+              {
+                "album": "缓存原创集",
+                "artist": "海风合唱",
+                "dateAdded": "2023-11-14T22:13:20Z",
+                "durationMs": 195000,
+                "isFavorite": true,
+                "persistentID": "ABCD1234EF567890",
+                "title": "磁盘往返曲目"
+              }
+            ]
+          },
+          "updatedAt": "2023-11-14T22:15:23Z"
+        }
+        """
+        try Data(legacyV1JSON.utf8).write(to: legacyV1File, options: .atomic)
+        let legacyV1Cache = MusicLibraryDiskCache(directory: legacyV1Dir)
+        let legacyV1Loaded = await legacyV1Cache.loadSnapshot()
+        let expectedLegacyV1 = MusicLibraryDiskSnapshot(
+            schemaVersion: 1,
+            updatedAt: diskSnapshot.updatedAt,
+            playlists: diskSnapshot.playlists,
+            sources: diskSnapshot.sources
+        )
+        precondition(legacyV1Loaded == expectedLegacyV1, "手工写入的 v1 旧格式 library-cache.json 应兼容读取")
 
         let invalidDir = root.appendingPathComponent("disk-cache-invalid", isDirectory: true)
         try FileManager.default.createDirectory(at: invalidDir, withIntermediateDirectories: true)

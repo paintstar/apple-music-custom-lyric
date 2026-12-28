@@ -437,6 +437,18 @@ extension NeteaseLyricsFetchModel {
         searchScope = .lrclib
         await search()
     }
+
+    /// 清理标题末尾括号附注（如 `(Live)`、`[Remaster]`）；纯括号标题保留原样。
+    static func prefilledTitle(_ title: String) -> String {
+        let original = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        var result = original
+        while let annotationStart = trailingAnnotationStart(in: result) {
+            result = String(result[..<annotationStart]).trimmingCharacters(in: .whitespacesAndNewlines)
+            // 只有括号的标题仍可由用户直接搜索，不能回填成空白。
+            if result.isEmpty { return original }
+        }
+        return result
+    }
 }
 
 private extension NeteaseLyricsFetchModel {
@@ -462,17 +474,6 @@ private extension NeteaseLyricsFetchModel {
             fallbackLRC: payload.fallbackLRC,
             fallbackTranslatedLRC: payload.fallbackTranslatedLRC
         )
-    }
-    /// 仅在打开弹窗时清理附注；原始目标及用户后续输入保持原样。
-    static func prefilledTitle(_ title: String) -> String {
-        let original = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        var result = original
-        while let annotationStart = trailingAnnotationStart(in: result) {
-            result = String(result[..<annotationStart]).trimmingCharacters(in: .whitespacesAndNewlines)
-            // 只有括号的标题仍可由用户直接搜索，不能回填成空白。
-            if result.isEmpty { return original }
-        }
-        return result
     }
 
     // 标题附注的标点配对规则，不依赖歌名或版本关键词。

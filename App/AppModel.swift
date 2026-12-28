@@ -77,6 +77,7 @@ final class AppModel: ObservableObject {
     @Published var library: LyricsLibraryModel?
     /// 歌单自动获取（nil = 歌词库初始化失败）。
     @Published var autoFetch: AutoFetchModel?
+    @Published var playlistBatchLyrics: PlaylistBatchLyricsModel?
     /// 本地歌词库页呈现开关。
     @Published var isLibraryPresented = false
     /// 播放-歌词同步协调器（nil = 歌词库初始化失败）。宿主持有，面板弱关联。
@@ -482,7 +483,8 @@ extension AppModel {
         lyricsRefreshTask?.cancel(); lyricsStoreChangesTask?.cancel(); importTask?.cancel()
         clearVocabularyReturnContext()
         pendingPostImportTapSyncDocumentId = nil
-        autoFetch?.invalidateCurrentRun(); lyricsFetchModel?.cancel(); audioLinkImportModel?.cancelImport()
+        autoFetch?.invalidateCurrentRun(); playlistBatchLyrics?.invalidate()
+        lyricsFetchModel?.cancel(); audioLinkImportModel?.cancelImport()
         aiStudyPreviewModel?.invalidate(); aiStudyPreviewModel = nil
         aiKeyPointsModel?.invalidate(); aiKeyPointsModel = nil
         lyricsStudy?.invalidate(); appleMusicLyricsSync.invalidate(); terminateAppUpdate()

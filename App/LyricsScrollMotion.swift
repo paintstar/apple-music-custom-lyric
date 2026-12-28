@@ -180,7 +180,7 @@ extension LyricsScrollView {
         cancelAnimation()
         textLayout.finishEmphasis()
         karaokeNeedsFrames = false
-        karaokeCursorGuard.reset()
+        karaokeCursorGuard.setDriverActive(karaokeDriverId, active: false)
         stopDisplayLink()
     }
 

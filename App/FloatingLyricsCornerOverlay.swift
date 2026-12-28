@@ -1,12 +1,36 @@
 import AppKit
 import SwiftUI
 
-/// 悬浮歌词共用双层暗影（高对比护眼描边感 + 柔和深投影）。
+/// 悬浮歌词共用暗影修饰器：按用户选择的 `FloatingLyricsShadowStyle` 动态叠加 0/2 层投影，与 CoreGraphics 渲染一致。
 struct FloatingLyricsTextShadow: ViewModifier {
+    var style: FloatingLyricsShadowStyle = FloatingLyricsSettings.defaultShadowStyle
+
     func body(content: Content) -> some View {
-        content
-            .shadow(color: .black.opacity(0.98), radius: 1.5)
-            .shadow(color: .black.opacity(0.86), radius: 5, x: 0, y: 1)
+        let layers = style.karaokeShadows
+        if layers.count >= 2 {
+            content
+                .shadow(
+                    color: Color(nsColor: layers[1].color),
+                    radius: layers[1].blurRadius,
+                    x: layers[1].offset.width,
+                    y: layers[1].offset.height
+                )
+                .shadow(
+                    color: Color(nsColor: layers[0].color),
+                    radius: layers[0].blurRadius,
+                    x: layers[0].offset.width,
+                    y: layers[0].offset.height
+                )
+        } else if let first = layers.first {
+            content.shadow(
+                color: Color(nsColor: first.color),
+                radius: first.blurRadius,
+                x: first.offset.width,
+                y: first.offset.height
+            )
+        } else {
+            content
+        }
     }
 }
 
@@ -20,6 +44,7 @@ struct FloatingLyricsCornerOverlay: View {
     let karaokeHighlightEnabled: Bool
     let maxWidth: CGFloat
     let reduceMotion: Bool
+    var appearance: FloatingLyricsAppearance = .default
 
     private static let wrappedLineSpacing: CGFloat = 2
     private static let horizontalInset: CGFloat = 12
@@ -39,7 +64,10 @@ struct FloatingLyricsCornerOverlay: View {
 
     private var karaokeWidth: CGFloat {
         let natural = FloatingLyricsLayoutPolicy.measureSingleLineWidth(
-            item.line.text, fontSize: mainFontSize, weight: .medium, characterSpacing: characterSpacing
+            item.line.text,
+            fontSize: mainFontSize,
+            weight: appearance.fontWeight.backgroundNSWeight,
+            characterSpacing: characterSpacing
         )
         return min(maxInnerWidth, max(24, ceil(natural) + 2))
     }
@@ -50,11 +78,13 @@ struct FloatingLyricsCornerOverlay: View {
             if karaokeHighlightEnabled, line.hasWordSpans, let progresses = line.wordProgresses {
                 let style = KaraokeLineStyle.floatingLyrics(
                     fontSize: mainFontSize,
-                    weight: .medium,
+                    weight: appearance.fontWeight.backgroundNSWeight,
                     characterSpacing: characterSpacing,
                     lineSpacing: Self.wrappedLineSpacing,
                     isBackground: true,
-                    alignment: .right
+                    alignment: .right,
+                    unplayedOpacity: appearance.unplayedOpacity,
+                    shadows: appearance.shadowStyle.karaokeShadows
                 )
                 KaraokeLineView(
                     text: line.text,
@@ -69,18 +99,18 @@ struct FloatingLyricsCornerOverlay: View {
             } else {
                 Text(line.text)
                     .tracking(characterSpacing)
-                    .font(.system(size: mainFontSize, weight: .medium))
+                    .font(.system(size: mainFontSize, weight: appearance.fontWeight.backgroundSwiftUIWeight))
                     .foregroundStyle(.white.opacity(0.88))
-                    .modifier(FloatingLyricsTextShadow())
+                    .modifier(FloatingLyricsTextShadow(style: appearance.shadowStyle))
             }
             if let translation = line.translation {
                 Text(translation)
                     .tracking(characterSpacing)
-                    .font(.system(size: compactTranslationFontSize, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.76))
+                    .font(.system(size: compactTranslationFontSize, weight: appearance.fontWeight.annotationSwiftUIWeight))
+                    .foregroundStyle(.white.opacity(appearance.cornerTranslationOpacity))
                     .lineLimit(1)
                     .truncationMode(.tail)
-                    .modifier(FloatingLyricsTextShadow())
+                    .modifier(FloatingLyricsTextShadow(style: appearance.shadowStyle))
             }
         }
         .multilineTextAlignment(.trailing)

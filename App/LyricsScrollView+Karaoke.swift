@@ -6,13 +6,31 @@ import ShinLyricsEngine
 /// 短暂陈旧冻结、局部重绘与选区保护扩展。
 @MainActor
 extension LyricsScrollView {
+    func bindKaraokeCursorGuard(_ sharedGuard: FloatingKaraokeCursorGuard?) {
+        let nextGuard = sharedGuard ?? fallbackKaraokeCursorGuard
+        if let previous = boundKaraokeCursorGuard, previous !== nextGuard {
+            previous.setDriverActive(karaokeDriverId, active: false)
+        }
+        boundKaraokeCursorGuard = nextGuard
+    }
+
+    func releaseAllKaraokeCursorGuards() {
+        let current = karaokeCursorGuard
+        current.setDriverActive(karaokeDriverId, active: false)
+        if let bound = boundKaraokeCursorGuard, bound !== current {
+            bound.setDriverActive(karaokeDriverId, active: false)
+        }
+        fallbackKaraokeCursorGuard.setDriverActive(karaokeDriverId, active: false)
+        boundKaraokeCursorGuard = nil
+    }
+
     /// 复用 `CADisplayLink`（60/120Hz）与 `KaraokeSmoothClock` 刷新逐字扫词叠加层；
     /// 仅对受影响行做局部 `setNeedsDisplay(dirtyRect)`，扫词、上浮、强调与整句回落全部静止后自动停帧省电。
     func updateKaraokeHighlights() {
         guard let value = configuration,
               value.karaokeHighlightEnabled,
               !textLayout.textView.hasTextSelection else {
-            karaokeCursorGuard.reset()
+            karaokeCursorGuard.setDriverActive(karaokeDriverId, active: false)
             clearKaraokeOverlaysAndInvalidate()
             karaokeNeedsFrames = false
             stopDisplayLinkIfIdle()
@@ -22,7 +40,7 @@ extension LyricsScrollView {
         let activeWordLineIds = textLayout.activeWordTimedLineIds
         // 无活跃逐字行但仍有退场行在回落时继续驱动，保证句末清屏或接无逐字行时也平滑收回。
         guard !activeWordLineIds.isEmpty || textLayout.hasPendingKaraokeReleases else {
-            karaokeCursorGuard.reset()
+            karaokeCursorGuard.setDriverActive(karaokeDriverId, active: false)
             clearKaraokeOverlaysAndInvalidate()
             karaokeNeedsFrames = false
             stopDisplayLinkIfIdle()
@@ -34,10 +52,11 @@ extension LyricsScrollView {
         let rawPositionMs = value.karaokePosition?()
         let isContinuousPlaying = value.karaokeIsPlaying && !value.reduceMotion
         let isTransientStale = rawPositionMs == nil && value.karaokeIsPlaying
+        let resolvedTrackKey = value.canonicalTrackKey.isEmpty ? value.interactionIdentity : value.canonicalTrackKey
         let smoothContext = KaraokeSmoothClock.Context(
             isPlaying: isContinuousPlaying,
             trackEpoch: value.trackEpoch,
-            trackKey: value.interactionIdentity,
+            trackKey: resolvedTrackKey,
             documentId: value.document.id,
             userDelayMs: value.userDelayMs
         )
@@ -66,6 +85,7 @@ extension LyricsScrollView {
         guard let visualPositionMs else {
             clearKaraokeOverlaysAndInvalidate()
             karaokeNeedsFrames = false
+            karaokeCursorGuard.setDriverActive(karaokeDriverId, active: false, allowStaleFreeze: isTransientStale)
             stopDisplayLinkIfIdle(resetClockIfStopped: !isTransientStale)
             return
         }
@@ -87,6 +107,11 @@ extension LyricsScrollView {
             && textLayout.hasActiveOrUpcomingKaraokeWave(atVisualMs: visualPositionMs)
         // 整句回落按单调时钟推进，暂停或无逐字活跃行时也须把回落播完。
         karaokeNeedsFrames = isWindowVisible && (hasWaveWork || textLayout.hasPendingKaraokeReleases)
+        karaokeCursorGuard.setDriverActive(
+            karaokeDriverId,
+            active: isWindowVisible && hasWaveWork,
+            allowStaleFreeze: isTransientStale
+        )
         if !karaokeNeedsFrames {
             stopDisplayLinkIfIdle(resetClockIfStopped: !isTransientStale)
         }
@@ -112,7 +137,7 @@ extension LyricsScrollView {
             + ":\(value.typography.translationSize):\(value.userDelayMs)"
         guard key != contentKey else { return false }
         cancelAnimation()
-        karaokeCursorGuard.reset()
+        karaokeCursorGuard.setDriverActive(karaokeDriverId, active: false)
         contentKey = key
         textLayout.textView.clearInteraction()
         clearActiveSelectionOnRebuild()
@@ -174,10 +199,14 @@ extension LyricsScrollView {
               !waitingNeedsFrames, !karaokeNeedsFrames else { return }
         let wasRunning = hasActiveDisplayLink
         stopDisplayLink()
-        // 空闲真正停帧后清空平滑时钟锚点，避免下次唤醒因停帧间隔 >100ms 触发截断滞后与加速冲刺；
-        // 短暂 isStale 冻结期间（resetClockIfStopped == false）保留最后锚点防闪白/闪暗。
-        if wasRunning, resetClockIfStopped {
-            karaokeCursorGuard.reset()
+        // 空闲真正停帧后释放本窗驱动计数：当全部窗口均停帧且非短暂 isStale 冻结时自动清空平滑时钟锚点，
+        // 避免停帧 >100ms 触发截断滞后；另一窗口仍在驱动时绝不误复位。
+        if wasRunning {
+            karaokeCursorGuard.setDriverActive(
+                karaokeDriverId,
+                active: false,
+                allowStaleFreeze: !resetClockIfStopped
+            )
         }
     }
 }

@@ -4,7 +4,7 @@ import SwiftUI
 // - 播放与来源：授权状态（含「打开自动化权限设置」出口）、退出清理、Apple Music 自定义歌词同步偏好及播放诊断；
 // - 歌词获取：网易云音乐自动获取总开关、列表勾选、待确认队列与记录；
 // - AI 与学习：AI 服务商、钥匙串密钥、注音偏好与划词窗口尺寸；
-// - 歌词显示：「显示译文」「显示注音」、注音字号与「逐字高亮」与主歌词和浮窗互通，非当前歌词模糊程度与主歌词和播放器互通，悬浮字号和字距与浮窗设置互通，减少动态效果跟随系统；
+// - 歌词显示：「显示译文」「显示注音」、注音字号与「逐字高亮」与主歌词和浮窗互通，非当前歌词模糊程度与主歌词和播放器互通，悬浮歌词字号、字距与外观（字重、阴影、亮度、译文比例）与浮窗设置互通，减少动态效果跟随系统；
 // - 本地数据：保存位置、歌词资源和备份与导出。
 
 struct SettingsPageView: View {
@@ -266,7 +266,7 @@ struct SettingsPageView: View {
             ), in: FloatingLyricsSettings.fontSizeRange, step: FloatingLyricsSettings.fontSizeStep) {
                 Text("悬浮歌词字体大小：\(formattedSetting(FloatingLyricsSettings.normalizedFontSize(floatingLyricsFontSize))) 点")
             }
-            .help("原文和译文按比例缩放，仅作用于悬浮歌词。")
+            .help("按当前译文比例同步缩放原文与译文，仅作用于悬浮歌词。")
             Stepper(value: Binding(
                 get: { FloatingLyricsSettings.normalizedCharacterSpacing(floatingLyricsCharacterSpacing) },
                 set: { floatingLyricsCharacterSpacing = FloatingLyricsSettings.normalizedCharacterSpacing($0) }
@@ -274,6 +274,7 @@ struct SettingsPageView: View {
                 Text("悬浮歌词字间距：\(formattedSetting(FloatingLyricsSettings.normalizedCharacterSpacing(floatingLyricsCharacterSpacing))) 点")
             }
             .help("调整字与字之间的距离，仅作用于悬浮歌词。")
+            FloatingLyricsAppearanceControls()
             FloatingLyricsReadabilityControls()
             Toggle("逐字高亮", isOn: $karaokeHighlightEnabled)
                 .help("歌词含逐字时间轴时，在主歌词面板与悬浮歌词随演唱进度逐字高亮；开启系统「减少动态效果」时自动切换为离散词段高亮")

@@ -234,8 +234,30 @@ final class FloatingKaraokeCursorGuard {
     private var lastContext: KaraokeSmoothClock.Context?
     private(set) var lastValidVisualPositionMs: Double?
     private var wasFrozenByStale = false
+    private var activeDrivers: Set<UUID> = []
+
+    var activeDriverCount: Int { activeDrivers.count }
 
     func reset() {
+        activeDrivers.removeAll()
+        resetClockState()
+    }
+
+    /// 登记或注销一个高刷帧驱动宿主（主歌词面板 / 悬浮歌词窗）。
+    /// 当全部驱动方均进入停帧（`activeDrivers` 为空）且非短暂 `isStale` 冻结时自动复位底层平滑时钟，
+    /// 避免停帧 >100ms 后下次唤醒触发 `KaraokeSmoothClock` 掉帧钳位滞后；只要仍有另一窗口在持续驱动，绝不误复位。
+    func setDriverActive(_ driverId: UUID, active: Bool, allowStaleFreeze: Bool = false) {
+        if active {
+            activeDrivers.insert(driverId)
+            return
+        }
+        activeDrivers.remove(driverId)
+        if activeDrivers.isEmpty, !allowStaleFreeze {
+            resetClockState()
+        }
+    }
+
+    private func resetClockState() {
         smoothClock.reset()
         lastContext = nil
         lastValidVisualPositionMs = nil
@@ -318,6 +340,39 @@ final class FloatingKaraokeCursorGuard {
             && lastContext.userDelayMs == context.userDelayMs
     }
 
+    /// 按与侧边主歌词面板一致的短换气切句语义查询展示状态（`scrollLookaheadMs: 0`，`advanceShortGapToNext: true`），
+    /// 同时返回底层 `LyricsScrollPresentation` 供精确边界唤醒调度使用。
+    static func synchronizedDisplay(
+        coordinator: PlaybackLyricsCoordinator,
+        atPlaybackMs playbackMs: Int64?,
+        durationMs: Int64?
+    ) -> (display: PlaybackLyricsDisplay, presentation: LyricsScrollPresentation?) {
+        let fallback = coordinator.currentDisplay()
+        guard let presentation = coordinator.scrollPresentation(
+            atPlaybackMs: playbackMs,
+            durationMs: durationMs,
+            scrollLookaheadMs: 0,
+            advanceShortGapToNext: true
+        ) else {
+            return (fallback, nil)
+        }
+        let content: PlaybackLyricsDisplay.Content
+        switch presentation.query {
+        case .noCurrentLine:
+            content = .noCurrentLine
+        case let .cleared(boundary):
+            content = .cleared(startMs: boundary.startMs)
+        case let .current(lines):
+            content = .current(lineIds: lines.map(\.id))
+        }
+        let display = PlaybackLyricsDisplay(
+            content: content,
+            userDelayMs: fallback.userDelayMs,
+            waitingInterval: presentation.waitingInterval
+        )
+        return (display, presentation)
+    }
+
     /// 查询当前悬浮窗是否仍需保持高刷帧驱动（存在活跃/即将起扫词，或 500ms 前瞻内即将切句）。
     static func needsWaveFrames(
         coordinator: PlaybackLyricsCoordinator,
@@ -325,7 +380,11 @@ final class FloatingKaraokeCursorGuard {
         visualPositionMs: Double,
         durationMs: Int64?
     ) -> Bool {
-        let display = coordinator.display(atPlaybackMs: playbackMs, durationMs: durationMs)
+        let (display, _) = synchronizedDisplay(
+            coordinator: coordinator,
+            atPlaybackMs: playbackMs,
+            durationMs: durationMs
+        )
         let progressesByLine = wordProgresses(
             coordinator: coordinator,
             lineIds: display.currentLineIds,
@@ -347,12 +406,20 @@ final class FloatingKaraokeCursorGuard {
         visualPositionMs: Double,
         durationMs: Int64?
     ) -> Bool {
+        guard visualPositionMs.isFinite else { return false }
         let hasActiveOrUpcomingWord = progressesByLine.values.contains { progresses in
             KaraokeWaveEnvelope.needsFrameDriver(wordProgresses: progresses, atVisualMs: visualPositionMs)
         }
         if hasActiveOrUpcomingWord { return true }
         let queryMs = Int64(visualPositionMs.rounded())
-        let lookahead = coordinator.display(atPlaybackMs: queryMs + nextLineLookaheadMs, durationMs: durationMs)
+        let lookaheadMs = queryMs <= Int64.max - nextLineLookaheadMs
+            ? queryMs + nextLineLookaheadMs
+            : Int64.max
+        let (lookahead, _) = synchronizedDisplay(
+            coordinator: coordinator,
+            atPlaybackMs: lookaheadMs,
+            durationMs: durationMs
+        )
         return lookahead.currentLineIds != display.currentLineIds
     }
 

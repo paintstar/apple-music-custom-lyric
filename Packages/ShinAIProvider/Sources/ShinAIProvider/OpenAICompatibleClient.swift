@@ -22,7 +22,7 @@ public final class OpenAICompatibleClient: AIStudyProviding, Sendable {
         self.credentialStore = credentialStore
     }
 
-    /// 默认会话禁用 Cookie；测试可通过 `protocolClasses` 注入本地拦截器。
+    /// 默认会话禁用 Cookie、凭据存储与 URLCache；测试可通过 `protocolClasses` 注入本地拦截器。
     public static func makeDefaultSession(protocolClasses: [AnyClass]? = nil) -> URLSession {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = defaultRequestTimeoutSeconds
@@ -30,6 +30,8 @@ public final class OpenAICompatibleClient: AIStudyProviding, Sendable {
         config.httpCookieStorage = nil
         config.httpCookieAcceptPolicy = .never
         config.httpShouldSetCookies = false
+        config.urlCredentialStorage = nil
+        config.urlCache = nil
         if let protocolClasses {
             config.protocolClasses = protocolClasses
         }

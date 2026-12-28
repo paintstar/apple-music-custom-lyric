@@ -420,6 +420,15 @@ extension NeteaseLyricsClientTests {
             Issue.record("期望 CancellationError，实际抛出：\(error)")
         }
     }
+
+    @Test("默认会话：临时无持久化且显式禁用 URLCache 与凭据存储")
+    func defaultSessionDisablesCacheAndCredentialStorage() {
+        let config = NeteaseLyricsClient.makeDefaultSession().configuration
+        #expect(config.urlCache == nil)
+        #expect(config.urlCredentialStorage == nil)
+        #expect(config.timeoutIntervalForRequest == 15)
+        #expect(config.timeoutIntervalForResource == 30)
+    }
 }
 
 private extension NeteaseLyricsClientTests {

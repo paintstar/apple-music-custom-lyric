@@ -51,9 +51,11 @@ public actor NeteaseLyricsClient {
         self.minimumRequestInterval = minimumRequestInterval
     }
 
-    /// 默认会话：短超时，不跟随缓存（歌词/搜索结果实时性优先）。
+    /// 默认会话：临时无持久化、显式禁用 URLCache 与凭据存储、短超时（歌词/搜索结果实时性优先）。
     public static func makeDefaultSession() -> URLSession {
         let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.urlCredentialStorage = nil
         config.timeoutIntervalForRequest = 15
         config.timeoutIntervalForResource = 30
         return URLSession(configuration: config)

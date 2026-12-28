@@ -19,6 +19,7 @@ struct NativeLyricsScrollView: NSViewRepresentable {
     let onTapLine: (UUID) -> Void
     var canSeek = false
     var interactionIdentity = ""
+    var canonicalTrackKey = ""
     var viewportAnchorFraction = LyricsViewportAnchorKey.defaultValue
     var waitingInterval: LyricsWaitingInterval?
     /// 只读既有受限播放时钟；nil 表示未知、过期或 seek 中，保持静态。
@@ -29,6 +30,7 @@ struct NativeLyricsScrollView: NSViewRepresentable {
     var userDelayMs: Int64 = 0
     var trackEpoch = 0
     var karaokeHighlightEnabled = FloatingLyricsSettings.defaultKaraokeHighlightEnabled
+    var karaokeCursorGuard: FloatingKaraokeCursorGuard?
     var karaokePosition: (() -> Int64?)?
     var wordProgressesForLine: ((UUID, Int64) -> [LyricsWordProgress]?)?
     var karaokeIsPlaying = false
@@ -86,7 +88,10 @@ final class LyricsScrollView: NSScrollView {
     var rowCascade = LyricsRowCascadeMotion()
     var waitingNeedsFrames = false
     var karaokeNeedsFrames = false
-    let karaokeCursorGuard = FloatingKaraokeCursorGuard()
+    let fallbackKaraokeCursorGuard = FloatingKaraokeCursorGuard()
+    let karaokeDriverId = UUID()
+    weak var boundKaraokeCursorGuard: FloatingKaraokeCursorGuard?
+    var karaokeCursorGuard: FloatingKaraokeCursorGuard { configuration?.karaokeCursorGuard ?? fallbackKaraokeCursorGuard }
     var isConfiguring = false
     var hasActiveDisplayLink: Bool { frameLink != nil }
     var isScrollAnimating: Bool { scrollMotion != nil || jump != nil || hasActiveRowCascade }
@@ -229,6 +234,7 @@ final class LyricsScrollView: NSScrollView {
         }
         let interactionChanged = configuration?.interactionIdentity != value.interactionIdentity
             || configuration?.canSeek != value.canSeek
+        bindKaraokeCursorGuard(value.karaokeCursorGuard)
         configuration = value
         lyricsScroller.followsPlayback = value.followsPlayback
         onTapLine = value.onTapLine
@@ -375,6 +381,7 @@ final class LyricsScrollView: NSScrollView {
 
     func prepareForRemoval() {
         stopAllFrames()
+        releaseAllKaraokeCursorGuards()
         textLayout.focusesPlayback = false
         geometryTimer?.invalidate()
         geometryTimer = nil
@@ -382,7 +389,6 @@ final class LyricsScrollView: NSScrollView {
         configuration = nil
         waitingNeedsFrames = false
         karaokeNeedsFrames = false
-        karaokeCursorGuard.reset()
         _ = textLayout.clearKaraokeOverlays()
         waitingIndicator.configure(interval: nil, positionMs: nil, reduceMotion: true)
         textLayout.onNeedsAnimation = nil
@@ -420,9 +426,11 @@ final class LyricsScrollView: NSScrollView {
         if !isConfiguring, !isLayingOutText { updateAccessibilityRows() }
     }
 
-    deinit {
+    isolated deinit {
         frameLink?.invalidate()
         geometryTimer?.invalidate()
+        boundKaraokeCursorGuard?.setDriverActive(karaokeDriverId, active: false)
+        fallbackKaraokeCursorGuard.setDriverActive(karaokeDriverId, active: false)
     }
 }
 

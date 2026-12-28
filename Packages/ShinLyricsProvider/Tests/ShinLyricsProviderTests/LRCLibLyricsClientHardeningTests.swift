@@ -361,4 +361,18 @@ struct LRCLibLyricsClientHardeningTests {
         #expect(redirectedCookieHeader.withLock { $0 } == nil)
         #expect(redirectedShouldHandleCookies.withLock { $0 } == false)
     }
+
+    @Test("默认会话：显式禁用 Cookie、URLCache 与凭据存储")
+    func defaultSessionDisablesCookiesCacheAndCredentialStorage() {
+        let session = LRCLibLyricsClient.makeDefaultSession()
+        let config = session.configuration
+        #expect(config.httpCookieStorage == nil)
+        #expect(config.httpCookieAcceptPolicy == .never)
+        #expect(config.httpShouldSetCookies == false)
+        #expect(config.urlCache == nil)
+        #expect(config.urlCredentialStorage == nil)
+        #expect(config.timeoutIntervalForRequest == 15)
+        #expect(config.timeoutIntervalForResource == 30)
+        #expect(session.delegate is LRCLibSameOriginRedirectDelegate)
+    }
 }

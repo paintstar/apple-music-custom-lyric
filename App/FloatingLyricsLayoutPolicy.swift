@@ -79,6 +79,8 @@ enum FloatingLyricsLayoutPolicy {
         var overlapMode: FloatingLyricsOverlapMode = .cornerCompanion
         var karaokeHighlightEnabled = true, reservesToolbarSpace = false
         var defaultGroupSpacing: CGFloat = 12, compactGroupSpacing: CGFloat = 8
+        var fontWeight: FloatingLyricsFontWeight = FloatingLyricsSettings.defaultFontWeight
+        var shadowStyle: FloatingLyricsShadowStyle = FloatingLyricsSettings.defaultShadowStyle
     }
 
     fileprivate struct LineSlot: Equatable {
@@ -95,6 +97,8 @@ enum FloatingLyricsLayoutPolicy {
         let wrappedSpacingBucket, translationSpacingBucket, horizontalPaddingBucket: Int
         let defaultGroupSpacingBucket, compactGroupSpacingBucket: Int
         let overlapMode: FloatingLyricsOverlapMode
+        let fontWeight: FloatingLyricsFontWeight
+        let shadowStyle: FloatingLyricsShadowStyle
         let karaokeHighlightEnabled, reservesToolbarSpace: Bool
     }
 
@@ -182,6 +186,7 @@ enum FloatingLyricsLayoutPolicy {
             wrappedSpacingBucket: d10(safe.wrappedLineSpacing), translationSpacingBucket: d10(safe.translationSpacing),
             horizontalPaddingBucket: d10(safe.horizontalPadding), defaultGroupSpacingBucket: d10(safe.defaultGroupSpacing),
             compactGroupSpacingBucket: d10(safe.compactGroupSpacing), overlapMode: safe.overlapMode,
+            fontWeight: safe.fontWeight, shadowStyle: safe.shadowStyle,
             karaokeHighlightEnabled: safe.karaokeHighlightEnabled, reservesToolbarSpace: safe.reservesToolbarSpace
         )
         let decision = cache[key] ?? {
@@ -341,8 +346,11 @@ extension FloatingLyricsLayoutPolicy {
         for slot in relevant where metrics.karaokeHighlightEnabled && lines[slot.index].hasWordSpans {
             let ks = KaraokeLineStyle.floatingLyrics(
                 fontSize: metrics.originalFontSize * slot.fontScaleMultiplier * style.contentScale,
-                weight: slot.isVisualBackground ? .medium : .semibold, characterSpacing: metrics.characterSpacing,
-                lineSpacing: metrics.wrappedLineSpacing, isBackground: slot.isVisualBackground
+                weight: slot.isVisualBackground ? metrics.fontWeight.backgroundNSWeight : metrics.fontWeight.primaryNSWeight,
+                characterSpacing: metrics.characterSpacing,
+                lineSpacing: metrics.wrappedLineSpacing,
+                isBackground: slot.isVisualBackground,
+                shadows: metrics.shadowStyle.karaokeShadows
             )
             maxPad = max(maxPad, ks.shadowPadding)
         }
@@ -378,8 +386,10 @@ extension FloatingLyricsLayoutPolicy {
     ) -> CGFloat {
         let reviewFont = NSFont.systemFont(ofSize: NSFont.smallSystemFontSize)
         let reviewH = ceil(reviewFont.ascender - reviewFont.descender) + 2
-        let origFont = NSFont.systemFont(ofSize: metrics.originalFontSize * slot.fontScaleMultiplier * scale,
-                                         weight: slot.isVisualBackground ? .medium : .semibold)
+        let origFont = NSFont.systemFont(
+            ofSize: metrics.originalFontSize * slot.fontScaleMultiplier * scale,
+            weight: slot.isVisualBackground ? metrics.fontWeight.backgroundNSWeight : metrics.fontWeight.primaryNSWeight
+        )
         var total = measureTextSize(line.text, font: origFont, spacing: metrics.characterSpacing,
                                     lineSpacing: metrics.wrappedLineSpacing, width: width).height + 2
         let sub = scale * (slot.isCompactSecondary ? secondaryAnnotationScale : 1.0)
@@ -388,8 +398,8 @@ extension FloatingLyricsLayoutPolicy {
             (line.translation, metrics.translationFontSize * sub, line.translationNeedsReview)
         ] where text != nil {
             total += metrics.translationSpacing + measureTextSize(
-                text!, font: .systemFont(ofSize: size, weight: .medium), spacing: metrics.characterSpacing,
-                lineSpacing: metrics.wrappedLineSpacing, width: width
+                text!, font: .systemFont(ofSize: size, weight: metrics.fontWeight.annotationNSWeight),
+                spacing: metrics.characterSpacing, lineSpacing: metrics.wrappedLineSpacing, width: width
             ).height + 2 + (needsReview ? metrics.translationSpacing + reviewH : 0)
         }
         return total

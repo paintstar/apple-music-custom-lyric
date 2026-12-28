@@ -34,12 +34,14 @@ public actor LRCLibLyricsClient {
         self.minimumRequestInterval = minimumRequestInterval
     }
 
-    /// 默认会话：临时无持久化、完全禁用 Cookie、挂载同源重定向代理、短超时。
+    /// 默认会话：临时无持久化、完全禁用 Cookie/凭据/URLCache、挂载同源重定向代理、短超时。
     public static func makeDefaultSession() -> URLSession {
         let config = URLSessionConfiguration.ephemeral
         config.httpCookieStorage = nil
         config.httpCookieAcceptPolicy = .never
         config.httpShouldSetCookies = false
+        config.urlCredentialStorage = nil
+        config.urlCache = nil
         config.timeoutIntervalForRequest = 15
         config.timeoutIntervalForResource = 30
         return URLSession(configuration: config, delegate: redirectDelegate, delegateQueue: nil)

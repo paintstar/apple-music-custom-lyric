@@ -226,7 +226,7 @@ struct FloatingLyricsSettingsPopover: View {
                 Text("悬浮歌词字体大小：\(fontSizeBinding.wrappedValue.formatted(.number.precision(.fractionLength(0...1)))) 点")
             }
             .accessibilityIdentifier("floating-lyrics-font-size")
-            Text("原文和译文按比例缩放，仅作用于悬浮歌词。")
+            Text("按当前译文比例同步缩放原文与译文，仅作用于悬浮歌词。")
                 .font(.caption).foregroundStyle(.secondary)
             Stepper(value: characterSpacingBinding, in: FloatingLyricsSettings.characterSpacingRange,
                     step: FloatingLyricsSettings.characterSpacingStep) {
@@ -235,6 +235,7 @@ struct FloatingLyricsSettingsPopover: View {
             .accessibilityIdentifier("floating-lyrics-spacing")
             Text("调整字与字之间的距离，仅作用于悬浮歌词。")
                 .font(.caption).foregroundStyle(.secondary)
+            FloatingLyricsAppearanceControls()
             FloatingLyricsReadabilityControls()
             Toggle("显示悬浮歌词注音", isOn: $showsPronunciations)
                 .accessibilityIdentifier("floating-lyrics-show-pronunciations")

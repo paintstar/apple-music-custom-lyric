@@ -2,7 +2,7 @@ import AppKit
 import ShinLyricsEngine
 
 /// 单层 CoreGraphics 文本投影描述；`offset.height > 0` 表示视觉向下投影。
-struct KaraokeShadowLayer: Equatable {
+struct KaraokeShadowLayer: Equatable, Sendable {
     let color: NSColor
     let blurRadius: CGFloat
     let offset: CGSize
@@ -71,16 +71,20 @@ struct KaraokeLineStyle: Equatable {
         characterSpacing: CGFloat,
         lineSpacing: CGFloat,
         isBackground: Bool,
-        alignment: NSTextAlignment = .center
+        alignment: NSTextAlignment = .center,
+        unplayedOpacity: Double = FloatingLyricsSettings.defaultUnplayedOpacity,
+        shadows: [KaraokeShadowLayer] = FloatingLyricsSettings.defaultShadowStyle.karaokeShadows
     ) -> KaraokeLineStyle {
-        KaraokeLineStyle(
+        let clampedUnplayed = FloatingLyricsSettings.normalizedUnplayedOpacity(unplayedOpacity)
+        let effectiveUnplayed = isBackground ? max(0.20, clampedUnplayed * 0.84) : clampedUnplayed
+        return KaraokeLineStyle(
             font: NSFont.systemFont(ofSize: fontSize, weight: weight),
             characterSpacing: characterSpacing,
             lineSpacing: lineSpacing,
             alignment: alignment,
-            unplayedColor: NSColor.white.withAlphaComponent(isBackground ? 0.50 : 0.62),
+            unplayedColor: NSColor.white.withAlphaComponent(effectiveUnplayed),
             playedColor: NSColor.white.withAlphaComponent(isBackground ? 0.90 : 1.0),
-            shadows: floatingShadows,
+            shadows: shadows,
             featherWidth: KaraokeWaveEnvelope.featherWidth(fontSize: fontSize),
             isBackground: isBackground
         )

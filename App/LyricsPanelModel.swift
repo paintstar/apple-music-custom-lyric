@@ -87,6 +87,8 @@ final class LyricsPanelModel: ObservableObject {
     private(set) var displayedTrackEpoch: Int?
 
     let store: GRDBLyricsStore?
+    /// 主歌词面板与桌面悬浮歌词共享的展示层平滑时钟宿主（消除双窗独立锁相产生的相位漂移）。
+    let karaokeCursorGuard = FloatingKaraokeCursorGuard()
     private let service: LyricsAssociationService?
     /// 宿主（AppModel）持有的同步协调器；nil = 歌词库初始化失败。
     private(set) var coordinator: PlaybackLyricsCoordinator?

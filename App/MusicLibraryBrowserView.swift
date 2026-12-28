@@ -162,63 +162,78 @@ struct MusicLibraryBrowserView: View {
 
     private func libraryHeader(width: CGFloat) -> some View {
         let side = min(220, max(96, width * 0.25))
-        return HStack(alignment: .bottom, spacing: width < 500 ? 18 : 30) {
-            MusicLibraryArtworkView(browser: browser, trackRef: browser.displayedTracks.first?.trackRef,
-                                    symbol: browser.destination.symbol)
-                .frame(width: side, height: side)
-                .clipShape(RoundedRectangle(cornerRadius: 12))
-                .shadow(color: .black.opacity(0.10), radius: 12, x: 0, y: 5)
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 10) {
-                Text(browser.title)
-                    .font(width < 500 ? .title2.bold() : .largeTitle.bold())
-                    .lineLimit(3)
-                    .fixedSize(horizontal: false, vertical: true)
-                Text(browser.isFolder ? "播放列表文件夹" : "\(browser.displayedTracks.count) 首歌曲")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                if case let .playlist(id) = browser.destination, !browser.isFolder {
-                    MusicLibraryPlaylistSortMenu(browser: browser, playlistID: id, sort: browser.playlistSort)
-                        .equatable()
-                }
-                if browser.destination == .search {
-                    Text("搜索已同步的歌曲、艺人和专辑。")
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .bottom, spacing: width < 500 ? 18 : 30) {
+                MusicLibraryArtworkView(browser: browser, trackRef: browser.displayedTracks.first?.trackRef,
+                                        symbol: browser.destination.symbol)
+                    .frame(width: side, height: side)
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                    .shadow(color: .black.opacity(0.10), radius: 12, x: 0, y: 5)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(browser.title)
+                        .font(width < 500 ? .title2.bold() : .largeTitle.bold())
+                        .lineLimit(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text(browser.isFolder ? "播放列表文件夹" : "\(browser.displayedTracks.count) 首歌曲")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                    if case let .playlist(id) = browser.destination, !browser.isFolder {
+                        MusicLibraryPlaylistSortMenu(browser: browser, playlistID: id, sort: browser.playlistSort)
+                            .equatable()
+                    }
+                    if browser.destination == .search {
+                        Text("搜索已同步的歌曲、艺人和专辑。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    if !browser.displayedTracks.isEmpty, !browser.isFolder {
+                        HStack(spacing: 10) {
+                            Button {
+                                browser.playFromStart(shuffleEnabled: false, playbackStarted: model.playbackOptions.refreshAfterPlayback)
+                            } label: {
+                                Label("播放", systemImage: "play.fill")
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 4)
+                            }
+                            Button {
+                                browser.playFromStart(shuffleEnabled: true, playbackStarted: model.playbackOptions.refreshAfterPlayback)
+                            } label: {
+                                Label("随机播放", systemImage: "shuffle")
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 4)
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(Color.appleMusicPink)
+                        .disabled(browser.isPlayingRequest)
+                        .padding(.top, 10)
+                        if let batchModel = model.playlistBatchLyrics {
+                            MusicLibraryBatchLyricsButtons(
+                                batchModel: batchModel,
+                                tracks: browser.displayedTracks,
+                                listTitle: browser.title,
+                                isFiltered: !browser.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                                isPartialList: browser.isPartial,
+                                isDisabled: model.isSwitchingStorage || model.isTerminating
+                            )
+                        }
+                        HStack(spacing: 6) {
+                            if browser.isPlayingRequest {
+                                ProgressView().controlSize(.mini).accessibilityHidden(true)
+                            }
+                            Text(browser.isPlayingRequest ? "正在准备播放…" : "播放当前列表中的歌曲。")
+                        }
                         .font(.caption).foregroundStyle(.secondary)
-                }
-                if !browser.displayedTracks.isEmpty, !browser.isFolder {
-                    HStack(spacing: 10) {
-                        Button {
-                            browser.playFromStart(shuffleEnabled: false, playbackStarted: model.playbackOptions.refreshAfterPlayback)
-                        } label: {
-                            Label("播放", systemImage: "play.fill")
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 4)
-                        }
-                        Button {
-                            browser.playFromStart(shuffleEnabled: true, playbackStarted: model.playbackOptions.refreshAfterPlayback)
-                        } label: {
-                            Label("随机播放", systemImage: "shuffle")
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 4)
-                        }
+                        .lineLimit(1)
+                        // 固定说明行高度，准备与完成状态切换时不挤动歌曲列表。
+                        .frame(height: 18, alignment: .leading)
                     }
-                    .buttonStyle(.bordered)
-                    .tint(Color.appleMusicPink)
-                    .disabled(browser.isPlayingRequest)
-                    .padding(.top, 10)
-                    HStack(spacing: 6) {
-                        if browser.isPlayingRequest {
-                            ProgressView().controlSize(.mini).accessibilityHidden(true)
-                        }
-                        Text(browser.isPlayingRequest ? "正在准备播放…" : "播放当前列表中的歌曲。")
-                    }
-                    .font(.caption).foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    // 固定说明行高度，准备与完成状态切换时不挤动歌曲列表。
-                    .frame(height: 18, alignment: .leading)
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            if let batchModel = model.playlistBatchLyrics {
+                MusicLibraryBatchLyricsStatusView(batchModel: batchModel)
+            }
         }
         .padding(.top, 24)
         .padding(.bottom, 32)
