@@ -76,16 +76,16 @@ extension LyricsTextLayout {
 
     func drawClozeMasks(in dirtyRect: NSRect) {
         guard clozeEnabled, !clozeRangesByLine.isEmpty, storage.length > 0 else { return }
-        let visible = visibleRows(in: dirtyRect.insetBy(dx: 0, dy: -12))
+        let visible = presentedRows(in: dirtyRect.insetBy(dx: 0, dy: -12))
         guard !visible.isEmpty else { return }
         manager.ensureLayout(for: container)
-        let origin = textView.textContainerOrigin
         let fillColor = NSColor.white.withAlphaComponent(0.22)
         let strokeColor = NSColor.white.withAlphaComponent(0.32)
         let emptySelection = NSRange(location: NSNotFound, length: 0)
 
         for row in visible where row.id != hoveredId && !row.isBlank && row.originalRange.length > 0 {
             guard let ranges = clozeRangesByLine[row.id], !ranges.isEmpty else { continue }
+            let origin = presentationOrigin(for: row)
             for range in ranges where range.length > 0 && NSMaxRange(range) <= storage.length {
                 let glyphRange = manager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
                 guard glyphRange.length > 0 else { continue }
@@ -165,7 +165,7 @@ extension LyricsTextLayout {
     }
 
     func drawStudyNoteIndicators(in dirtyRect: NSRect) {
-        let visible = visibleRows(in: dirtyRect.insetBy(dx: 0, dy: -12))
+        let visible = presentedRows(in: dirtyRect.insetBy(dx: 0, dy: -12))
         guard !visible.isEmpty else { return }
         let rightEdge = textView.bounds.maxX
         guard rightEdge > 20 else { return }
@@ -196,7 +196,7 @@ extension LyricsTextLayout {
         guard let index = rowIndices[lineId] else { return nil }
         let row = rows[index]
         guard !row.isBlank, row.originalRange.length > 0 else { return nil }
-        let origin = textView.textContainerOrigin
+        let origin = presentationOrigin(for: row)
         let rectInTextView = row.frame.offsetBy(dx: origin.x, dy: origin.y)
         return viewportRectConverter(rectInTextView)
     }

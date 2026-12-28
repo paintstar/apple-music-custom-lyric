@@ -19,6 +19,12 @@ final class LyricsTextLayout {
         let translationRange: NSRange?
         var frame: NSRect = .zero
         var interactionFrame: NSRect = .zero
+
+        var fullBlockRange: NSRange {
+            guard originalRange.length > 0 else { return NSRange(location: originalRange.location, length: 0) }
+            let withPronunciation = pronunciationRange.flatMap { $0.length > 0 ? NSUnionRange(originalRange, $0) : nil } ?? originalRange
+            return translationRange.flatMap { $0.length > 0 ? NSUnionRange(withPronunciation, $0) : nil } ?? withPronunciation
+        }
     }
 
     let storage = NSTextStorage()
@@ -40,15 +46,17 @@ final class LyricsTextLayout {
     }
     var emphasizedIndices: Set<Int> = []
     var activeIds: Set<UUID> = []
+    /// 预滚只准备下一句的字色和清晰度，演唱与划词仍以 activeIds 为准。
+    var karaokePreviewId: UUID?
+    var karaokePreviewStartMs: Int64?
     var hoveredId: UUID?
     var clozeEnabled = false
     var clozeRangesByLine: [UUID: [NSRange]] = [:]
     var karaokeHighlightEnabled = FloatingLyricsSettings.defaultKaraokeHighlightEnabled {
-        didSet {
-            if oldValue != karaokeHighlightEnabled { refreshEmphasis() }
-        }
+        didSet { if oldValue != karaokeHighlightEnabled { refreshEmphasis() } }
     }
     var hasKaraokeProgressData = false
+    private(set) var hasWordTimedRows = false
     /// 离开活跃集合后仍在平滑回落的逐字行（按原文范围索引）。
     var karaokeReleases: [NSRange: KaraokeRelease] = [:]
     /// 是否为亮度渐变（由宿主随 reduceMotion 配置；false 时直接应用终值）。
@@ -94,6 +102,10 @@ final class LyricsTextLayout {
     ) {
         let text = NSMutableAttributedString(string: "")
         resetStateForRebuild()
+        hasWordTimedRows = document.lines.contains {
+            !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && $0.wordSpans?.isEmpty == false
+        }
+        manager.usesKaraokePalette = hasWordTimedRows && karaokeHighlightEnabled
         let times = Array(Set(document.lines.compactMap(\.startMs))).sorted()
         let groups = Dictionary(uniqueKeysWithValues: times.enumerated().map { ($0.element, $0.offset) })
         blankTimeGroups = Set(groups.values)
@@ -119,52 +131,42 @@ final class LyricsTextLayout {
                 at: index, in: document.lines, waitingSlotLineIds: waitingSlotLineIds,
                 syntheticSlotNextLineIds: syntheticSlotNextLineIds, showTranslations: showTranslations
             )
-            let pronunciation: LinePronunciation? = (!isBlank && showPronunciations)
-                ? line.pronunciation.flatMap {
-                    $0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0
-                }
-                : nil
+            let pronunciation = (!isBlank && showPronunciations) ? line.pronunciation.flatMap {
+                $0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0
+            } : nil
             let translation = LyricsDisplayTranslationFilter.visibleTranslation(for: line, showsTranslations: showTranslations)
             let vocalLayout = VocalRowLayout(
                 alignment: alignment, headIndent: indents.head, tailIndent: indents.tail,
-                trailingSpacing: trailingSpacing, hasPronunciation: pronunciation != nil,
-                hasTranslation: translation != nil
+                trailingSpacing: trailingSpacing, hasPronunciation: pronunciation != nil, hasTranslation: translation != nil
             )
-            let originalRange = appendOriginal(
-                line: line, isBlank: isBlank, typography: typography, vocalLayout: vocalLayout, to: text
+            let originalRange = appendOriginal(line: line, isBlank: isBlank, typography: typography, vocalLayout: vocalLayout, to: text)
+            let pronFont = NSFont.systemFont(
+                ofSize: isBackground ? typography.backgroundPronunciationSize : typography.pronunciationSize,
+                weight: isBackground ? .regular : .medium
             )
             let pronunciationRange = pronunciation.map {
                 append(
-                    $0.text + ($0.needsReview ? "  · 待复核" : ""), to: text,
-                    style: (.systemFont(
-                        ofSize: isBackground ? typography.backgroundPronunciationSize : typography.pronunciationSize,
-                        weight: isBackground ? .regular : .medium
-                    ), 0.60),
+                    $0.text + ($0.needsReview ? "  · 待复核" : ""), to: text, style: (pronFont, 0.60),
                     spacing: translation == nil ? trailingSpacing : LyricsTypography.translationSpacing,
                     lineSpacing: 2, alignment: alignment, headIndent: indents.head, tailIndent: indents.tail
                 )
             }
+            let transFont = NSFont.systemFont(
+                ofSize: isBackground ? typography.backgroundTranslationSize : typography.translationSize,
+                weight: isBackground ? .regular : .medium
+            )
             let translationRange = translation.map {
                 append(
-                    $0.text + ($0.needsReview ? "  · 待复核" : ""), to: text,
-                    style: (.systemFont(
-                        ofSize: isBackground ? typography.backgroundTranslationSize : typography.translationSize,
-                        weight: isBackground ? .regular : .medium
-                    ), 0.45),
-                    spacing: trailingSpacing, lineSpacing: 2,
-                    alignment: alignment, headIndent: indents.head, tailIndent: indents.tail
+                    $0.text + ($0.needsReview ? "  · 待复核" : ""), to: text, style: (transFont, 0.45),
+                    spacing: trailingSpacing, lineSpacing: 2, alignment: alignment, headIndent: indents.head, tailIndent: indents.tail
                 )
             }
             rowIndices[line.id] = rows.count
             rows.append(Row(
-                id: line.id, timed: line.startMs != nil,
-                isBlank: isBlank,
-                hasStudyNote: !isBlank && line.studyNote != nil,
-                hasWordSpans: !isBlank && line.wordSpans?.isEmpty == false,
-                isBackground: isBackground, alignment: alignment,
-                originalRange: originalRange,
-                pronunciationRange: pronunciationRange,
-                translationRange: translationRange
+                id: line.id, timed: line.startMs != nil, isBlank: isBlank,
+                hasStudyNote: !isBlank && line.studyNote != nil, hasWordSpans: !isBlank && line.wordSpans?.isEmpty == false,
+                isBackground: isBackground, alignment: alignment, originalRange: originalRange,
+                pronunciationRange: pronunciationRange, translationRange: translationRange
             ))
         }
         storage.setAttributedString(text)
@@ -173,18 +175,12 @@ final class LyricsTextLayout {
     private func resetStateForRebuild() {
         resetEmphasis()
         clearStudyMarks()
-        rows = []
-        rowIndices = [:]
-        timeGroupIndices = [:]
-        activeIds = []
-        hoveredId = nil
-        manager.focusedRanges = nil
-        manager.karaokeOverlays = []
-        karaokeReleases = [:]
-        hasKaraokeProgressData = false
-        syntheticWaitingSlotRanges = [:]
-        syntheticWaitingSlotFrames = [:]
-        preludeNextLineId = nil
+        rows = []; rowIndices = [:]; timeGroupIndices = [:]
+        activeIds = []; hoveredId = nil
+        karaokePreviewId = nil; karaokePreviewStartMs = nil
+        manager.focusedRanges = nil; manager.rowCascadeOffsets = []; manager.karaokeOverlays = []
+        karaokeReleases = [:]; hasKaraokeProgressData = false; hasWordTimedRows = false
+        syntheticWaitingSlotRanges = [:]; syntheticWaitingSlotFrames = [:]; preludeNextLineId = nil
     }
 
     private func appendOriginal(
@@ -208,10 +204,13 @@ final class LyricsTextLayout {
         let afterOriginalSpacing = vocalLayout.hasPronunciation
             ? LyricsTypography.pronunciationSpacing
             : (vocalLayout.hasTranslation ? LyricsTypography.translationSpacing : vocalLayout.trailingSpacing)
+        let baseOpacity: CGFloat = (hasWordTimedRows && karaokeHighlightEnabled)
+            ? CGFloat(Self.karaokeInactiveOpacity(distance: 5))
+            : (line.startMs == nil ? 0.3 : 0.35)
         return append(
             isBlank ? "\u{00a0}" : line.text, to: text,
             style: (.systemFont(ofSize: compactBlank ? 1 : originalSize, weight: compactBlank ? .bold : originalWeight),
-                    line.startMs == nil ? 0.3 : 0.35),
+                    baseOpacity),
             spacing: afterOriginalSpacing,
             lineSpacing: compactBlank ? 0 : originalSize * LyricsTypography.lineSpacingFactor,
             alignment: vocalLayout.alignment,
@@ -327,7 +326,7 @@ final class LyricsTextLayout {
     }
 
     func row(at point: NSPoint) -> Row? {
-        visibleRows(in: NSRect(origin: point, size: .zero)).first { $0.interactionFrame.contains(point) }
+        presentedRows(in: NSRect(origin: point, size: .zero)).first { $0.interactionFrame.contains(point) }
     }
 
     /// 二分找原文/译文整体与视口相交的行；不扫描整首歌词。
@@ -342,7 +341,6 @@ final class LyricsTextLayout {
         while lower < rows.count, rows[lower].interactionFrame.minY <= rect.maxY { lower += 1 }
         return rows[start..<lower]
     }
-
 }
 
 /// 保留 NSTextView 原生拖选划词；无修饰键双击歌词行只触发重听跳转且不选中文字，单击用于拖选或取消选区。

@@ -7,6 +7,8 @@ enum LyricsFocusDepthStyle {
     static let nearBlurScale = 0.72
     static let midBlurScale = 1.00
     static let farBlurScale = 1.30
+    /// 逐字歌词已有明暗分层，标准档下将近邻压到约 0.6pt，让小号译注仍可辨认。
+    static let karaokeBlurScale: CGFloat = 0.28
     static let maxEffectiveRadius: CGFloat = 8.0
     static let farSettlementTolerance = 0.0005
 
@@ -56,6 +58,12 @@ final class LyricsFocusLayoutManager: NSLayoutManager {
         let blurScale: Double
     }
 
+    /// 换句波浪滚动期间的逐行错峰视觉偏移（零排版重算，按完整图文块整体平移）。
+    struct RowCascadeOffset: Equatable {
+        let characters: NSRange
+        let offsetY: CGFloat
+    }
+
     /// 活跃行逐字高亮绘制配置；更新时由调用方只做局部 `setNeedsDisplay(dirtyRect)`，不在此触发整视图重绘。
     struct KaraokeOverlay: Equatable {
         let originalRange: NSRange
@@ -88,11 +96,13 @@ final class LyricsFocusLayoutManager: NSLayoutManager {
             self.releaseFactor = releaseFactor
         }
 
-        func with(clozeHiddenRanges: [NSRange]? = nil, releaseFactor: CGFloat? = nil) -> KaraokeOverlay {
+        func with(
+            clozeHiddenRanges: [NSRange]? = nil, releaseFactor: CGFloat? = nil, playedColor: NSColor? = nil
+        ) -> KaraokeOverlay {
             KaraokeOverlay(
                 originalRange: originalRange,
                 wordProgresses: wordProgresses,
-                playedColor: playedColor,
+                playedColor: playedColor ?? self.playedColor,
                 clozeHiddenRanges: clozeHiddenRanges ?? self.clozeHiddenRanges,
                 reduceMotion: reduceMotion,
                 visualPositionMs: visualPositionMs,
@@ -121,9 +131,13 @@ final class LyricsFocusLayoutManager: NSLayoutManager {
 
     /// 各歌词行的连续景深半径倍率运动状态（由 `LyricsTextLayout` 统一推进与收敛）。
     var distanceBlurMotions: [Int: LyricsScalarMotion] = [:]
+    var usesKaraokePalette = false
 
     /// 活跃行逐字扫词叠加层（默认空数组）；无论是否开启非当前行模糊均可独立生效。
     var karaokeOverlays: [KaraokeOverlay] = []
+
+    /// 当前逐行错峰偏移列表（为空时完全走原有快速绘制路径）。
+    var rowCascadeOffsets: [RowCascadeOffset] = []
 
     /// 标记正在绘制已唱色叠加层（前沿带或回落淡出），防止重复绘制生词下划线。
     var isDrawingKaraokeHighlightPass = false
@@ -133,6 +147,10 @@ final class LyricsFocusLayoutManager: NSLayoutManager {
     }
 
     override func drawGlyphs(forGlyphRange glyphs: NSRange, at origin: NSPoint) {
+        let context = NSGraphicsContext.current?.cgContext
+        context?.saveGState()
+        if let context { Self.applyConsistentTextRendering(to: context) }
+        defer { context?.restoreGState() }
         if Thread.isMainThread {
             // TextKit 允许后台绘制；焦点与逐字高亮需要访问主线程上的 NSTextView 状态。
             nonisolated(unsafe) let layout = self
@@ -171,17 +189,21 @@ final class LyricsFocusLayoutManager: NSLayoutManager {
         if blurRadius > 0, focusedRanges != nil, drawFocusedGlyphs(glyphs, at: origin) {
             return true
         }
-        guard !karaokeOverlays.isEmpty,
-              !hasActiveTextSelection,
+        guard !hasActiveTextSelection,
               let context = NSGraphicsContext.current?.cgContext else {
             return false
         }
+        if !rowCascadeOffsets.isEmpty {
+            drawGlyphsWithCascade(glyphs, at: origin, context: context)
+            return true
+        }
+        guard !karaokeOverlays.isEmpty else { return false }
         drawGlyphsWithKaraoke(glyphs, at: origin, context: context)
         return true
     }
 }
 
-private extension LyricsFocusLayoutManager {
+extension LyricsFocusLayoutManager {
     struct FocusedDrawItem {
         let range: NSRange
         let exclusion: NSRange
@@ -202,11 +224,15 @@ private extension LyricsFocusLayoutManager {
         let radius: CGFloat
         let sharpness: Double
         var extraPad: CGFloat = 0
+        var verticalOffset: CGFloat = 0
     }
 
     func effectiveBlurRadius(scale: Double) -> CGFloat {
         let factor = scale.isFinite ? max(0, scale) : LyricsFocusDepthStyle.midBlurScale
-        return min(LyricsFocusDepthStyle.maxEffectiveRadius, blurRadius * CGFloat(factor))
+        // 标准档以上保留用户额外增加的半径，关闭时完全清晰。
+        let standard = min(blurRadius, CGFloat(LyricsFocusBlurSettings.defaultRadius))
+        let reduction = usesKaraokePalette ? standard * (1 - LyricsFocusDepthStyle.karaokeBlurScale) : 0
+        return min(LyricsFocusDepthStyle.maxEffectiveRadius, (blurRadius - reduction) * CGFloat(factor))
     }
 
     func maxEffectiveBlurRadius(backgroundScale: Double, focusedRanges: [FocusedRange]) -> CGFloat {
@@ -230,7 +256,7 @@ private extension LyricsFocusLayoutManager {
 
     func extraKaraokePad(for characterRange: NSRange) -> CGFloat {
         guard !karaokeOverlays.isEmpty else { return 0 }
-        return karaokeOverlays.contains { NSIntersectionRange($0.originalRange, characterRange).length > 0 } ? 16 : 0
+        return karaokeOverlays.contains { NSIntersectionRange($0.originalRange, characterRange).length > 0 } ? 24 : 0
     }
 
     func resolvedFocusedItems(
@@ -285,7 +311,8 @@ private extension LyricsFocusLayoutManager {
             ? LyricsFocusDepthStyle.midBlurScale
             : LyricsFocusDepthStyle.farBlurScale
         let maxPad = ceil(maxEffectiveBlurRadius(backgroundScale: backgroundScale, focusedRanges: focusedRanges))
-        let paddedClip = visibleClip.insetBy(dx: -maxPad, dy: -maxPad)
+        let maxCascadePad = maxCascadeVerticalPadding()
+        let paddedClip = visibleClip.insetBy(dx: -maxPad, dy: -(maxPad + maxCascadePad))
         let visibleGlyphs = glyphRange(
             forBoundingRectWithoutAdditionalLayout: paddedClip.offsetBy(dx: -origin.x, dy: -origin.y), in: container
         )
@@ -297,6 +324,18 @@ private extension LyricsFocusLayoutManager {
         let excludedFromBackground = focusedGlyphs.map(\.exclusion) + nearBands.flatMap(\.exclusionRanges)
         let backgroundRadius = effectiveBlurRadius(scale: backgroundScale)
         let farSoftenedGlyphs = unfocusedGlyphs(in: visibleGlyphs, excluding: excludedFromBackground)
+        let cascadeSlices = rowCascadeOffsets.isEmpty ? [] : resolvedCascadeSlices(within: visibleCharacters)
+        if !cascadeSlices.isEmpty {
+            let layers = FocusedCascadeLayers(
+                farSoftenedGlyphs: farSoftenedGlyphs, backgroundRadius: backgroundRadius,
+                nearBands: nearBands, focusedGlyphs: focusedGlyphs
+            )
+            let render = FocusedCascadeRenderContext(
+                requestedGlyphs: glyphs, slices: cascadeSlices,
+                origin: origin, visibleClip: visibleClip, cgContext: context
+            )
+            return drawFocusedLayersWithCascade(layers, render: render)
+        }
         let farClip = glyphClip(farSoftenedGlyphs, at: origin, visible: visibleClip, radius: backgroundRadius)
         guard farClip.isEmpty || drawSoftenedGlyphs(
             SoftenPassSpec(ranges: farSoftenedGlyphs, clip: farClip, radius: backgroundRadius, sharpness: 0),
@@ -311,55 +350,9 @@ private extension LyricsFocusLayoutManager {
         return true
     }
 
-    func drawNearBands(
-        _ nearBands: [NearBandDrawItem],
-        at origin: NSPoint,
-        visibleClip: CGRect,
-        context: CGContext
-    ) -> Bool {
-        for band in nearBands where band.radius > 0 {
-            let bandClip = glyphClip(
-                band.glyphRanges, at: origin, visible: visibleClip, radius: band.radius, extraPad: band.extraPad
-            )
-            let spec = SoftenPassSpec(
-                ranges: band.glyphRanges, clip: bandClip, radius: band.radius, sharpness: 0, extraPad: band.extraPad
-            )
-            guard bandClip.isEmpty || drawSoftenedGlyphs(spec, at: origin, context: context) else {
-                return false
-            }
-        }
-        return true
-    }
-
-    func drawFocusedItems(
-        _ focusedGlyphs: [FocusedDrawItem],
-        requestedGlyphs glyphs: NSRange,
-        at origin: NSPoint,
-        visibleClip: CGRect,
-        context: CGContext
-    ) {
-        let wavePad: CGFloat = karaokeOverlays.isEmpty ? 0 : 16
-        for focus in focusedGlyphs {
-            if focus.sharpness < 1 {
-                let focusRadius = effectiveBlurRadius(scale: focus.blurScale)
-                let rowClip = glyphClip(
-                    [focus.range], at: origin, visible: visibleClip, radius: focusRadius, extraPad: wavePad
-                )
-                let spec = SoftenPassSpec(
-                    ranges: [focus.range], clip: rowClip, radius: focusRadius,
-                    sharpness: focus.sharpness, extraPad: wavePad
-                )
-                if focusRadius > 0, rowClip.isEmpty || drawSoftenedGlyphs(spec, at: origin, context: context) {
-                    continue
-                }
-            }
-            let sharp = NSIntersectionRange(focus.range, glyphs)
-            if sharp.length > 0 { drawGlyphsWithKaraoke(sharp, at: origin, context: context) }
-        }
-    }
-
     func glyphClip(
-        _ ranges: [NSRange], at origin: NSPoint, visible: CGRect, radius: CGFloat, extraPad: CGFloat = 0
+        _ ranges: [NSRange], at origin: NSPoint, visible: CGRect,
+        radius: CGFloat, extraPad: CGFloat = 0, verticalOffset: CGFloat = 0
     ) -> CGRect {
         // 为实际字形和柔化边缘分配位图，短句和未填满视口时省掉留白。
         var bounds = CGRect.null
@@ -368,8 +361,9 @@ private extension LyricsFocusLayoutManager {
                 bounds = bounds.union(used)
             }
         }
+        guard !bounds.isNull else { return .null }
         let pad = ceil(radius) + extraPad
-        return bounds.offsetBy(dx: origin.x, dy: origin.y)
+        return bounds.offsetBy(dx: origin.x, dy: origin.y + verticalOffset)
             .insetBy(dx: -pad, dy: -pad).intersection(visible)
     }
 
@@ -400,6 +394,10 @@ private extension LyricsFocusLayoutManager {
         guard scaledRadius > 0.0001 else { return false }
         bitmap.translateBy(x: -rect.minX * scale, y: rect.maxY * scale)
         bitmap.scaleBy(x: scale, y: -scale)
+        Self.applyConsistentTextRendering(to: bitmap)
+        if spec.verticalOffset != 0 {
+            bitmap.translateBy(x: 0, y: spec.verticalOffset)
+        }
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = NSGraphicsContext(cgContext: bitmap, flipped: true)
         for range in spec.ranges { drawGlyphsWithKaraoke(range, at: origin, context: bitmap) }
@@ -427,22 +425,42 @@ private extension LyricsFocusLayoutManager {
         source: inout vImage_Buffer, destination: inout vImage_Buffer, scaledRadius: CGFloat, sharpness: Float
     ) -> vImage_Error {
         guard scaledRadius > 0.0001 else { return kvImageInvalidParameter }
+        let clampedSharpness = max(0 as Float, min(1 as Float, sharpness))
+        let effectiveRadius = scaledRadius * CGFloat(1 - clampedSharpness)
+        if effectiveRadius <= 0.02 {
+            // 光学变焦半径收缩到亚像素极值以下时零失真原样输出，消除末段突跳并确保与原生字形比特一致。
+            return copyBuffer(from: &source, to: &destination)
+        }
         let flags = vImage_Flags(kvImageEdgeExtend)
-        let roundedRadius = Int(scaledRadius.rounded())
-        if sharpness == 0, abs(scaledRadius - scaledRadius.rounded()) < 0.001, roundedRadius >= 1 {
+        let roundedRadius = Int(effectiveRadius.rounded())
+        if clampedSharpness == 0, abs(effectiveRadius - effectiveRadius.rounded()) < 0.001, roundedRadius >= 1 {
             let size = UInt32(roundedRadius * 2 + 1)
             return vImageTentConvolve_ARGB8888(&source, &destination, nil, 0, 0, size, size, nil, flags)
         }
-        // 在完整三角核与原像素之间连续调节权重，并兼容小数像素半径，每帧只有一个字形图像。
-        let radius = max(1, Int(ceil(scaledRadius)))
+        // 以连续收缩的光学半径构造可分离三角核，杜绝中心冲激与三角核交叉产生的十字鬼影。
+        let radius = max(1, Int(ceil(effectiveRadius)))
         let size = UInt32(radius * 2 + 1)
-        let span = Float(scaledRadius) + 1
+        let span = Float(effectiveRadius) + 1
         let raw = (-radius...radius).map { max(0 as Float, span - Float(abs($0))) }
         let sum = raw.reduce(0, +)
         guard sum > 0 else { return kvImageInvalidParameter }
-        var kernel = raw.map { ($0 / sum) * (1 - sharpness) }
-        kernel[radius] += sharpness
+        let kernel = raw.map { $0 / sum }
         return vImageSepConvolve_ARGB8888(&source, &destination, nil, 0, 0, kernel, size, kernel, size, 0, nil, flags)
+    }
+
+    private func copyBuffer(from source: inout vImage_Buffer, to destination: inout vImage_Buffer) -> vImage_Error {
+        guard source.width == destination.width, source.height == destination.height else { return kvImageInvalidParameter }
+        let rows = Int(source.height)
+        if source.rowBytes == destination.rowBytes {
+            memcpy(destination.data, source.data, source.rowBytes * rows)
+        } else {
+            let bytesPerRow = min(source.rowBytes, destination.rowBytes)
+            for row in 0..<rows {
+                memcpy(destination.data.advanced(by: row * destination.rowBytes),
+                       source.data.advanced(by: row * source.rowBytes), bytesPerRow)
+            }
+        }
+        return kvImageNoError
     }
 
     private func makeBitmap(in pixels: CGRect) -> CGContext? {

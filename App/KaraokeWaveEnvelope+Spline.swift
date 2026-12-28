@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import ShinLyricsEngine
 
 /// 单条逻辑歌词经 TextKit 折行后的物理行切片。
 struct KaraokePhysicalLine {
@@ -25,7 +26,7 @@ struct KaraokePhysicalLine {
     }
 }
 
-/// 词段在整句一维扫词轴上的时间与水平区间。
+/// 词段或子音节在一维扫词轴上的时间与水平区间。
 ///
 /// 扫词轴把同一句歌词的各物理折行按字形宽度首尾拼接成一条直线，
 /// 跨折行时前沿从上一行行尾自然延续到下一行行首，不在折行处断裂。
@@ -36,13 +37,14 @@ struct KaraokeAxisWord: Equatable, Sendable {
     let axisEnd: CGFloat
 }
 
-/// 整句连续扫词前沿轨迹（Fritsch–Carlson 保单调三次 Hermite 样条，全程单调不减且变速平滑，无 AppKit 依赖）。
+/// 连续扫词前沿轨迹（Fritsch–Carlson 保单调三次 Hermite 样条，全程单调不减且变速平滑，无 AppKit 依赖）。
 ///
-/// - 首词从 `a₀ - f/2` 起扫（柔边整体位于首字左外，起唱瞬间不突亮）；
-/// - 末词推进到 `bₙ + f/2` 止（柔边整体越过末字，句尾完整全亮）；
-/// - 词间无时间空隙（`< minimumBridgeMs`）时并入上一词尾部连续扫过；
-///   有时间空隙时前沿在停顿期水平保持（`d_k == 0` 两侧切线置 `0`），并在下一词前至多 `gapBridgeMs` 内平滑滑过；
-/// - 严格递增时间子段采用加权调和切线与 `α² + β² <= 9` 单调圆约束，消除相邻词快慢切换拐点的折角速度突变。
+/// 既可服务逻辑词内部单音节/多音节（如 `our`+`selves`）的词级精准扫光，也服务整句连续扫光轨迹测试：
+/// - 首音节从 `a₀ - f/2` 起扫（柔边整体位于词首左外，未唱前 100% 保持纯净未唱底色）；
+/// - 末音节推进到 `bₙ + f/2` 止（柔边整体越过词尾，唱完瞬间 100% 锐利纯白）；
+/// - 音节间无时间空隙（`< minimumBridgeMs`）时并入上一音节尾部连续扫过；
+///   有短时间空隙时前沿在停顿期水平保持（`d_k == 0` 两侧切线置 `0`），并在下一音节前至多 `gapBridgeMs` 内平滑滑过；
+/// - 严格递增时间子段采用加权调和切线与 `α² + β² <= 9` 单调圆约束，保证音节交界 $C^1$ 连续且零速度折角。
 struct KaraokeSweepTrack: Equatable, Sendable {
     struct Knot: Equatable, Sendable {
         let timeMs: Double
@@ -228,5 +230,166 @@ struct KaraokeSweepTrack: Equatable, Sendable {
         let raw = ((2 * hPrimary + hAdjacent) * dPrimary - hPrimary * dAdjacent) / (hPrimary + hAdjacent)
         guard raw > 0 else { return 0 }
         return min(raw, 3 * dPrimary)
+    }
+}
+
+// MARK: - 文本分析与帧驱动时间窗口（纯 Foundation，无 AppKit 依赖）
+
+extension KaraokeWaveEnvelope {
+    /// 判断 Unicode 标量是否属于汉字、平假名、片假名、韩文音节或兼容表意文字。
+    static func isCJKScalar(_ scalar: UnicodeScalar) -> Bool {
+        switch scalar.value {
+        case 0x1100...0x11FF, 0x3005...0x3006, 0x3040...0x309F, 0x30A0...0x30FF,
+             0x3130...0x318F, 0x31F0...0x31FF, 0x3400...0x4DBF, 0x4E00...0x9FFF,
+             0xAC00...0xD7AF, 0xF900...0xFAFF, 0xFF66...0xFF9F,
+             0x20000...0x2EBEF, 0x2F800...0x2FA1F, 0x30000...0x323AF:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// 检测字符串是否包含 CJK 字符。
+    static func containsCJK(_ text: String) -> Bool {
+        text.unicodeScalars.contains(where: isCJKScalar)
+    }
+
+    /// 判断单个组合字符是否属于词核心字符（字母、数字或 CJK 字符；非空白、非纯标点符号）。
+    static func isCoreWordCharacter(_ character: Character) -> Bool {
+        character.unicodeScalars.contains { scalar in
+            isCJKScalar(scalar) || scalar.properties.isAlphabetic || scalar.properties.numericType != nil
+        }
+    }
+
+    /// 从词文本与时间戳提取 `KaraokeWordMetrics`（去除首尾空白并剥离尾部非词内标点/符号）。
+    static func wordMetrics(
+        text: String,
+        startMs: Double,
+        endMs: Double,
+        isPhraseEnding: Bool
+    ) -> KaraokeWordMetrics {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasCJK = containsCJK(trimmed)
+        var coreEnd = trimmed.endIndex
+        while coreEnd > trimmed.startIndex {
+            let previous = trimmed.index(before: coreEnd)
+            if isCoreWordCharacter(trimmed[previous]) { break }
+            coreEnd = previous
+        }
+        return KaraokeWordMetrics(
+            startMs: startMs,
+            endMs: max(startMs, endMs),
+            coreCharacterCount: trimmed[..<coreEnd].count,
+            containsCJK: hasCJK,
+            isPhraseEnding: isPhraseEnding
+        )
+    }
+
+    /// 判断逻辑词是否处于完全静止态（尚未起浮或全部字符波峰、微膨胀与光晕均已回舒落定）。
+    static func isWordWaveStatic(for metrics: KaraokeWordMetrics, atVisualMs visualMs: Double) -> Bool {
+        guard visualMs.isFinite else { return true }
+        let window = animationWindow(for: metrics)
+        return visualMs <= window.start || visualMs >= window.end
+    }
+
+    /// 判断单词段是否处于完全静止态（无文本语境兼容接口）。
+    static func isWordWaveStatic(for word: LyricsWordProgress, atVisualMs visualMs: Double) -> Bool {
+        guard visualMs.isFinite else { return true }
+        let window = animationWindow(for: word)
+        return visualMs <= window.start || visualMs >= window.end
+    }
+
+    /// 精确计算逻辑词仍可能产生视觉变化（扫光、临界阻尼缓浮或长音宽波浪收束）的时间窗口 `[start, end)`。
+    static func animationWindow(for metrics: KaraokeWordMetrics) -> (start: Double, end: Double) {
+        let start = metrics.startMs
+        let end = max(start, metrics.endMs)
+        let duration = end - start
+        let windowStart = start - liftLeadMs
+        guard isEmphasized(metrics) else {
+            let settle = wholeWordSettleDuration(forDurationMs: duration)
+            return (windowStart, max(end, start + settle))
+        }
+        let maxTail = max(letterFloatSettleMs, letterWaveMaxDurationMs)
+        let latestEnd = usesPerCharacterWave(metrics)
+            ? end + maxTail
+            : max(end + letterPulseTailMs, start + maxTail)
+        return (windowStart, max(end, latestEnd))
+    }
+
+    /// 无文本语境下的单词段保守动画窗口（覆盖 920...1200ms 临界阻尼缓浮靠岸与长音宽波浪收束，确保准时停帧）。
+    static func animationWindow(for word: LyricsWordProgress) -> (start: Double, end: Double) {
+        let start = Double(word.effectiveStartMs)
+        return conservativeWordWindow(startMs: start, endMs: max(start, Double(word.effectiveEndMs)))
+    }
+
+    /// 句中是否仍有词处于扫光、临界阻尼缓浮或长音宽波浪收尾窗口内（全部静止时返回 `false`，静默停顿期零无效重绘）。
+    static func isAnimating(wordProgresses: [LyricsWordProgress], atVisualMs visualMs: Double) -> Bool {
+        guard visualMs.isFinite else { return false }
+        return animationWindows(for: wordProgresses).contains { visualMs >= $0.start && visualMs < $0.end }
+    }
+
+    /// 是否仍需保持高刷帧驱动：整句自首词前瞻窗口至末词完全靠岸期间持续保活（避免句中停顿 >600ms 时停帧导致下词瞬移），
+    /// 末词靠岸静止后立即停帧省电。
+    static func needsFrameDriver(
+        wordProgresses: [LyricsWordProgress],
+        atVisualMs visualMs: Double,
+        upcomingHorizonMs: Double = defaultUpcomingHorizonMs
+    ) -> Bool {
+        guard visualMs.isFinite else { return false }
+        let windows = animationWindows(for: wordProgresses)
+        guard let minStart = windows.map(\.start).min(),
+              let maxEnd = windows.map(\.end).max() else { return false }
+        let horizon = max(0, upcomingHorizonMs)
+        return visualMs >= minStart - horizon && visualMs < maxEnd
+    }
+
+    private static func conservativeWordWindow(startMs: Double, endMs: Double) -> (start: Double, end: Double) {
+        let safeEnd = max(startMs, endMs)
+        let duration = safeEnd - startMs
+        let windowStart = startMs - liftLeadMs
+        let settle = wholeWordSettleDuration(forDurationMs: duration)
+        let normalEnd = max(safeEnd, startMs + settle)
+        guard duration >= phraseEndingEmphasisMinimumDurationMs else { return (windowStart, normalEnd) }
+        let emphasisEnd = safeEnd + max(letterFloatSettleMs, letterWaveMaxDurationMs)
+        return (windowStart, max(normalEnd, emphasisEnd))
+    }
+
+    /// 汇总每个词段及潜在紧邻多音节合并簇的保守动画窗口（防多音节拉丁词合并达到长音阈值后提前停帧）。
+    private static func animationWindows(for wordProgresses: [LyricsWordProgress]) -> [(start: Double, end: Double)] {
+        guard !wordProgresses.isEmpty else { return [] }
+        var windows: [(start: Double, end: Double)] = []
+        windows.reserveCapacity(wordProgresses.count + 4)
+        var clusterStartMs: Double?
+        var clusterEndMs: Double = 0
+        var clusterCount = 0
+        var previous: LyricsWordProgress?
+        func flushCluster() {
+            if clusterCount > 1, let start = clusterStartMs {
+                windows.append(conservativeWordWindow(startMs: start, endMs: clusterEndMs))
+            }
+            clusterStartMs = nil; clusterEndMs = 0; clusterCount = 0
+        }
+        for word in wordProgresses {
+            let start = Double(word.effectiveStartMs)
+            let end = max(start, Double(word.effectiveEndMs))
+            windows.append(conservativeWordWindow(startMs: start, endMs: end))
+            if let prev = previous,
+               prev.utf16Location + prev.utf16Length == word.utf16Location,
+               max(prev.utf16Length, word.utf16Length) >= 2,
+               start - Double(prev.effectiveEndMs) <= syllableMergeMaxGapMs {
+                if clusterStartMs == nil {
+                    clusterStartMs = Double(prev.effectiveStartMs)
+                    clusterEndMs = max(Double(prev.effectiveStartMs), Double(prev.effectiveEndMs))
+                    clusterCount = 1
+                }
+                clusterEndMs = max(clusterEndMs, end)
+                clusterCount += 1
+            } else {
+                flushCluster()
+            }
+            previous = word
+        }
+        flushCluster()
+        return windows
     }
 }

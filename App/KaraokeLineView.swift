@@ -120,6 +120,7 @@ final class KaraokeLineNSView: NSView {
         guard let context = NSGraphicsContext.current?.cgContext else { return }
         let pad = style.shadowPadding
         let innerWidth = max(1, bounds.width - pad * 2)
+        renderer.backingScaleFactor = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
         renderer.configure(text: text, style: style, containerWidth: innerWidth)
         renderer.draw(
             in: context,

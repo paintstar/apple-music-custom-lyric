@@ -6,6 +6,8 @@ extension LyricsTimelineIndex {
     /// 短句自适应截断比例（30%），避免快歌/rap 短句提前跳过。
     private static let adaptiveLookaheadNumerator: Int64 = 3
     private static let adaptiveLookaheadDenominator: Int64 = 10
+    /// 把尾音留在阅读区，仅在最后约 100ms 开始移动，重叠演唱时以接唱点为界。
+    private static let wordTailLookaheadMs: Int64 = 100
 
     private struct ScrollPresentationContext {
         let rawQuery: LyricsTimelineQueryResult
@@ -128,7 +130,9 @@ extension LyricsTimelineIndex {
         }
 
         let lineDurationMs = safeNonNegativeDifference(nextGroup.startMs, groups[currentGroupIndex].startMs)
-        let adaptiveLead = Self.adaptiveLookaheadMs(effectiveLookahead: context.effectiveLookahead, spanMs: lineDurationMs)
+        let adaptiveLead = adaptiveLookaheadMs(
+            effectiveLookahead: context.effectiveLookahead, spanMs: lineDurationMs, anchor: currentAnchor, next: nextGroup
+        )
         let preScrollAt = safeSubtract(nextGroup.startMs, adaptiveLead)
         if adaptiveLead > 0, let preScrollAt, context.playbackMs >= preScrollAt {
             let nextAnchor = Self.preferredAnchorLine(in: nextGroup.lines)?.id ?? currentAnchor?.id
@@ -241,7 +245,9 @@ extension LyricsTimelineIndex {
                 targetGroup.startMs,
                 currentAnchor?.effectiveStartMs ?? context.playbackMs
             )
-            let adaptiveLead = Self.adaptiveLookaheadMs(effectiveLookahead: context.effectiveLookahead, spanMs: lineSpan)
+            let adaptiveLead = adaptiveLookaheadMs(
+                effectiveLookahead: context.effectiveLookahead, spanMs: lineSpan, anchor: currentAnchor, next: targetGroup
+            )
             if adaptiveLead > 0, let preScrollAt = safeSubtract(targetGroup.startMs, adaptiveLead) {
                 if context.playbackMs >= preScrollAt {
                     scrollAnchorLineId = Self.preferredAnchorLine(in: targetGroup.lines)?.id ?? currentAnchor?.id
@@ -390,13 +396,29 @@ extension LyricsTimelineIndex {
         return preferredAnchorLine(in: lines)?.id
     }
 
-    private static func adaptiveLookaheadMs(effectiveLookahead: Int64, spanMs: Int64) -> Int64 {
+    private func adaptiveLookaheadMs(
+        effectiveLookahead: Int64, spanMs: Int64, anchor: LyricsTimelineLine?, next: Group
+    ) -> Int64 {
         guard effectiveLookahead > 0, spanMs > 0 else { return 0 }
-        let scaled = spanMs.multipliedReportingOverflow(by: adaptiveLookaheadNumerator)
+        let scaled = spanMs.multipliedReportingOverflow(by: Self.adaptiveLookaheadNumerator)
         let cap: Int64 = scaled.overflow
-            ? (spanMs / adaptiveLookaheadDenominator) * adaptiveLookaheadNumerator
-            : (scaled.partialValue / adaptiveLookaheadDenominator)
-        return min(effectiveLookahead, max(0, cap))
+            ? (spanMs / Self.adaptiveLookaheadDenominator) * Self.adaptiveLookaheadNumerator
+            : (scaled.partialValue / Self.adaptiveLookaheadDenominator)
+        let lead = min(effectiveLookahead, cap)
+        guard lead > Self.wordTailLookaheadMs, let anchor, !anchor.isBackground,
+              let index = entryIndexById[anchor.id], let words = entries[index].wordSpans,
+              let nextId = next.lines.first?.id, let nextIndex = entryIndexById[nextId] else { return lead }
+
+        // 逐字时间片允许重叠，按有效片段的最晚终点保护尾音，不生成整行进度数组。
+        let length = anchor.text.utf16.count
+        let validWords = words.lazy.filter {
+            $0.startMs >= 0 && $0.endMs >= $0.startMs && $0.utf16Location >= 0
+                && $0.utf16Length > 0 && $0.utf16Location <= length - $0.utf16Length
+        }
+        guard let lastEnd = validWords.map(\.endMs).max() else { return lead }
+        // 两个时间点的来源偏移和用户延迟相同，求差时抵消。只从下一组的有效起点减一次提前量。
+        let gap = safeNonNegativeDifference(entries[nextIndex].rawStartMs, lastEnd)
+        return Self.wordTailLookaheadMs + min(gap, lead - Self.wordTailLookaheadMs)
     }
 
     private func safeNonNegativeDifference(_ lhs: Int64, _ rhs: Int64) -> Int64 {

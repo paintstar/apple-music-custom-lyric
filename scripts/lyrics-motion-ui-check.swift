@@ -11,6 +11,7 @@ import ShinLyricsEngine
 enum LyricsMotionUICheck {
     static func run() async throws {
         runCompactWaitingChecks()
+        checkKaraokeLookahead()
         checkGlyphPixelAlignment()
         try await checkConfigurableFocusBlur()
         try await checkPlaybackFocus()
@@ -19,6 +20,38 @@ enum LyricsMotionUICheck {
         try await checkScrollerPresentation()
         try await checkVisibilityResume()
         try await checkWaitingPresentation()
+    }
+
+    private static func checkKaraokeLookahead() {
+        let fixture = KaraokeMotionUICheck.Fixture()
+        let layout = fixture.makeLayout(blurRadius: 3, focusesPlayback: true)
+        let previous = fixture.first.id
+        let next = fixture.long.id
+        let previousRange = layout.rows[0].originalRange
+        fixture.step(layout, at: 3_700)
+        layout.animatesEmphasis = true
+        func previousAlpha(at ms: Int64) -> CGFloat {
+            _ = layout.updateKaraokeOverlays(
+                enabled: true, visualPositionMs: Double(ms), reduceMotion: false, nowMonotonicMs: ms,
+                wordProgressesForLine: { id, time in fixture.index.wordProgresses(forLineId: id, playbackMs: time) }
+            )
+            return layout.manager.karaokeOverlays.first { $0.originalRange == previousRange }?.playedColor.alphaComponent ?? -1
+        }
+
+        _ = layout.highlight(lineIds: [previous], focusDistance: 400, karaokeScrollAnchor: next)
+        precondition(previousAlpha(at: 3_720) == 1)
+        layout.advanceEmphasis(by: 0.12, focusStep: 0)
+        precondition(layout.activeWordTimedLineIds == [previous] && layout.manager.karaokeOverlays.count == 1,
+                     "预滚不能把下一句加入当前演唱集合")
+        precondition((layout.emphasisMotions[1]?.sharpness.position ?? 0) > 0.75
+                     && (layout.emphasisMotions[1]?.original.position ?? 0) > 0.45,
+                     "预滚中途下一句应已清晰且提亮")
+        precondition(previousAlpha(at: 3_890) == 1, "预滚不能提前熄灭仍在唱的尾音")
+        let dimmed = previousAlpha(at: 3_990)
+        precondition((0.39...0.42).contains(dimmed), "尾音结束后快速淡至邻行亮度")
+        _ = layout.highlight(lineIds: [next], focusDistance: 400, karaokeScrollAnchor: next)
+        precondition(abs(previousAlpha(at: 4_000) - dimmed) < 0.001 && layout.hasPendingKaraokeReleases,
+                     "起唱时上一句延续退场亮度，字形继续回落")
     }
 
     /// 纯排版/圆点状态回归，可单独执行而不创建测试窗口。

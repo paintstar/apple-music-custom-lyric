@@ -125,7 +125,7 @@ enum LyricsSyncConstants {
     static let waitingSlotHeight: CGFloat = 24
     /// 译文语言（v1 固定简体中文；与编辑器一致）。
     static let translationLanguage = "zh-Hans"
-    /// 边缘渐隐高度（上下各 80pt）。
+    /// 边缘渐隐的高度上限，顶部还需避开当前句。
     static let edgeFadeHeight: CGFloat = 80
 }
 
@@ -296,9 +296,14 @@ struct SyncLyricsArea<MenuContent: View>: View {
             )
             .mask {
                 let edgeHeight = min(LyricsSyncConstants.edgeFadeHeight, geometry.size.height / 6)
+                // 窄栏锚点靠近顶部，给演唱中上浮的字形留出完整亮度。
+                let lift = KaraokeWaveEnvelope.peakLiftAmplitude(
+                    fontSize: typography.lineSize, emphasized: true, isBackground: false
+                )
+                let topFade = min(edgeHeight, max(0, geometry.size.height * viewportAnchorFraction - lift))
                 VStack(spacing: 0) {
                     LinearGradient(colors: [.clear, .white], startPoint: .top, endPoint: .bottom)
-                        .frame(height: edgeHeight)
+                        .frame(height: topFade)
                     Rectangle().fill(.white)
                     LinearGradient(colors: [.white, .clear], startPoint: .top, endPoint: .bottom)
                         .frame(height: edgeHeight)

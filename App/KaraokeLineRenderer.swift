@@ -56,13 +56,13 @@ struct KaraokeLineStyle: Equatable {
         )
     ]
 
-    /// 供外围视图预留未裁剪绘制边缘（单边点数）：完整容纳双层黑阴影、约 0.06em 上浮、强调音节放大与光晕。
+    /// 供外围视图预留未裁剪绘制边缘（单边点数）：完整容纳双层黑阴影、`0.156em` 长音拱形波峰、`1.072x` 微膨胀、水平微张与柔白光晕。
     var shadowPadding: CGFloat {
         let shadowExtent = shadows.map { layer in
             ceil(layer.blurRadius * 2 + max(abs(layer.offset.width), abs(layer.offset.height)))
         }.max() ?? 0
         let motionExtent = KaraokeWaveEnvelope.maximumMotionExtent(fontSize: font.pointSize, isBackground: isBackground)
-        return min(max(max(shadowExtent, motionExtent), 16), 24)
+        return min(max(max(shadowExtent, motionExtent), 16), 34)
     }
 
     static func floatingLyrics(
@@ -121,6 +121,8 @@ final class KaraokeLineRenderer {
     private var style: KaraokeLineStyle?
     private var physicalLines: [KaraokePhysicalLine] = []
     private(set) var measuredTextSize: NSSize = .zero
+    /// 目标屏幕像素密度（用于整设备像素稳态上浮对齐，默认 `2.0`；由 `KaraokeLineNSView` 动态同步窗口缩放因子）。
+    var backingScaleFactor: CGFloat = 2.0
 
     init() {
         storage.addLayoutManager(layoutManager)
@@ -193,28 +195,43 @@ final class KaraokeLineRenderer {
             visualPositionMs: visualPositionMs,
             fontSize: style.font.pointSize,
             isBackground: style.isBackground,
-            featherWidth: style.featherWidth
+            featherWidth: style.featherWidth,
+            backingScaleFactor: backingScaleFactor
         )
         let plans = KaraokeSweepGeometry.framePlan(wordProgresses: wordProgresses, context: waveContext)
+        let lineBounds = plans.reduce(CGRect.null) { partial, plan in
+            partial.union(plan.line.lineFragmentRect.union(plan.line.usedRect))
+        }
+        guard !lineBounds.isNull, !lineBounds.isEmpty else { return }
+        let pad = style.shadowPadding
+        let userBounds = lineBounds.offsetBy(dx: origin.x, dy: origin.y).insetBy(dx: -pad, dy: -pad)
         let horizontalBounds = 0...(origin.x * 2 + textContainer.containerSize.width)
 
-        if style.shadows.isEmpty {
-            let options = KaraokeDrawOptions(
-                origin: origin, fontSize: style.font.pointSize, isBackground: style.isBackground,
-                safeHorizontalBounds: horizontalBounds, releaseFactor: 1, includeGlow: true
-            )
-            drawSweepPlans(plans, in: context, options: options, style: style)
-        } else {
-            // Pass A：在双层黑投影内绘制清晰扫词字形，确保亮色壁纸下高可读性且不把白光染黑。
-            let baseOptions = KaraokeDrawOptions(
-                origin: origin, fontSize: style.font.pointSize, isBackground: style.isBackground,
-                safeHorizontalBounds: horizontalBounds, releaseFactor: 1, includeGlow: false
-            )
-            drawWithShadows(in: context, shadows: ArraySlice(style.shadows)) {
-                drawSweepPlans(plans, in: context, options: baseOptions, style: style)
+        KaraokeSweepGeometry.drawInSubpixelBitmapIfNeeded(
+            userBounds: userBounds, clipPadding: pad, in: context
+        ) { targetContext in
+            if style.shadows.isEmpty {
+                let options = KaraokeDrawOptions(
+                    origin: origin, fontSize: style.font.pointSize, isBackground: style.isBackground,
+                    safeHorizontalBounds: horizontalBounds, releaseFactor: 1, includeGlow: true,
+                    unplayedColor: style.unplayedColor, playedColor: style.playedColor,
+                    backingScaleFactor: backingScaleFactor
+                )
+                drawSweepPlans(plans, in: targetContext, options: options, style: style)
+            } else {
+                // Pass A：在双层黑投影内单次绘制清晰扫词字形，确保亮色壁纸下高可读性且不把白光染黑、不双倍加黑阴影。
+                let baseOptions = KaraokeDrawOptions(
+                    origin: origin, fontSize: style.font.pointSize, isBackground: style.isBackground,
+                    safeHorizontalBounds: horizontalBounds, releaseFactor: 1, includeGlow: false,
+                    unplayedColor: style.unplayedColor, playedColor: style.playedColor,
+                    backingScaleFactor: backingScaleFactor
+                )
+                drawWithShadows(in: targetContext, shadows: ArraySlice(style.shadows)) {
+                    drawSweepPlans(plans, in: targetContext, options: baseOptions, style: style)
+                }
+                // Pass B：仅强调长音在黑投影外层以相同变换与行级遮罩叠加柔白光晕；普通词无光晕。
+                drawGlowPass(plans, in: targetContext, options: baseOptions, style: style)
             }
-            // Pass B：仅强调长音在黑投影外层以相同变换与行级遮罩叠加柔白光晕；普通词无光晕。
-            drawGlowPass(plans, in: context, options: baseOptions, style: style)
         }
     }
 
@@ -309,10 +326,10 @@ final class KaraokeLineRenderer {
         let hooks = KaraokeDrawHooks(
             drawBase: { [layoutManager] glyphs in layoutManager.drawGlyphs(forGlyphRange: glyphs, at: origin) },
             drawPlayed: { [layoutManager] glyphs, _ in layoutManager.drawGlyphs(forGlyphRange: glyphs, at: origin) },
-            beginPlayed: { [layoutManager] in
-                layoutManager.addTemporaryAttribute(.foregroundColor, value: style.playedColor, forCharacterRange: fullCharRange)
+            beginColor: { [layoutManager] color in
+                layoutManager.addTemporaryAttribute(.foregroundColor, value: color, forCharacterRange: fullCharRange)
             },
-            endPlayed: { [layoutManager] in
+            endColor: { [layoutManager] in
                 layoutManager.addTemporaryAttribute(.foregroundColor, value: style.unplayedColor, forCharacterRange: fullCharRange)
             }
         )

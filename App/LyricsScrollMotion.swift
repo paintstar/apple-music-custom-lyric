@@ -31,31 +31,55 @@ extension LyricsScrollView {
             return
         }
         guard distance > 0.5 else {
-            scrollMotion = nil
-            setScrollOffset(destination)
-            if jump == nil { cancelAnimation() }
-            ensureDisplayLink()
+            finishMinimalScroll(to: destination)
             return
         }
         // 大幅 seek 不把中间几屏推过眼前。布局保持原位，短淡出后准确落位再淡入。
         let neighboring = textLayout.areNeighboringAnchors(previousLineId, lineId)
         if !neighboring, !transfersFocus, distance > contentSize.height * LyricsMotionStyle.jumpViewportFraction {
             scrollMotion = nil
+            clearRowCascade()
             jump = LyricsJumpTransition(destination: destination, initialAlpha: canvas.alphaValue)
         } else {
-            // 远距落位后的首个相邻组可一边完成淡入、一边接续位移，避免亮度突跳。
-            if jump?.positioned != true { canvas.alphaValue = 1 }
-            var motion = scrollMotion ?? LyricsScrollMotion(position: current)
-            let omega = LyricsMotionStyle.response(forDistance: distance, viewport: contentSize.height)
-            motion.retarget(destination, from: current, omega: omega, transfersFocus: transfersFocus)
-            scrollMotion = motion
+            startSpringScroll(
+                for: lineId, from: current, to: destination, distance: distance, transfersFocus: transfersFocus
+            )
         }
         ensureDisplayLink()
     }
 
+    private func finishMinimalScroll(to destination: CGFloat) {
+        scrollMotion = nil
+        clearRowCascade()
+        setScrollOffset(destination)
+        if jump == nil { canvas.alphaValue = 1 }
+        ensureDisplayLink()
+    }
+
+    private func startSpringScroll(
+        for lineId: UUID,
+        from current: CGFloat,
+        to destination: CGFloat,
+        distance: CGFloat,
+        transfersFocus: Bool
+    ) {
+        // 远距落位后的首个相邻组可一边完成淡入、一边接续位移，避免亮度突跳。
+        if jump?.positioned != true { canvas.alphaValue = 1 }
+        var motion = scrollMotion ?? LyricsScrollMotion(position: current)
+        let omega = LyricsMotionStyle.response(forDistance: distance, viewport: contentSize.height)
+        motion.retarget(destination, from: current, omega: omega, transfersFocus: transfersFocus)
+        scrollMotion = motion
+        if textLayout.textView.hasTextSelection {
+            clearRowCascade()
+        } else {
+            triggerRowCascade(for: lineId, from: current, to: destination, omega: omega)
+        }
+    }
+
     func ensureDisplayLink() {
         guard frameLink == nil, window?.isVisible == true, window?.occlusionState.contains(.visible) == true,
-              isScrollAnimating || textLayout.hasActiveEmphasis || waitingNeedsFrames || karaokeNeedsFrames else { return }
+              isScrollAnimating || textLayout.hasActiveEmphasis
+                  || waitingNeedsFrames || karaokeNeedsFrames else { return }
         let link = displayLink(target: displayLinkTarget, selector: #selector(LyricsDisplayLinkTarget.tick(_:)))
         lastFrameTime = CACurrentMediaTime()
         link.add(to: .main, forMode: .common)
@@ -63,7 +87,8 @@ extension LyricsScrollView {
     }
 
     func advanceFrame(_ link: CADisplayLink) {
-        let now = CACurrentMediaTime()
+        // 用显示器计划呈现的时刻，避免主线程处理回调的耗时差变成逐帧速度抖动。
+        let now = link.targetTimestamp
         let delta = max(0, now - (lastFrameTime ?? now))
         lastFrameTime = now
         advanceMotion(by: delta)
@@ -71,7 +96,9 @@ extension LyricsScrollView {
 
     func advanceMotion(by elapsed: TimeInterval) {
         // 卡顿后的额外时间不在下一帧补齐，避免一帧跨过明显的正文距离。
-        let delta = min(max(0, elapsed), LyricsMotionStyle.maximumFrameStep)
+        let stepLimit = scrollMotion?.isStarting == true
+            ? LyricsMotionStyle.firstFrameStep : LyricsMotionStyle.maximumFrameStep
+        let delta = min(max(0, elapsed), stepLimit)
         if var transition = jump {
             transition.elapsed += delta
             if transition.elapsed < LyricsMotionStyle.jumpFadeOut {
@@ -91,24 +118,56 @@ extension LyricsScrollView {
         var focusStep: Double?
         if var motion = scrollMotion {
             motion.advance(by: delta)
-            setScrollOffset(motion.position)
-            let displayedOffset = contentView.bounds.minY
-            focusStep = motion.focusStep(at: displayedOffset)
-            // 视口已落在同一个目标像素，收尾不再单独推进肉眼看不到的尾段。
-            scrollMotion = motion.isSettled || displayedOffset == motion.target ? nil : motion
+            // 维持整设备像素滚屏网格，同时以连续未取整位置驱动焦点与错峰亚像素补偿。
+            setScrollOffset(motion.isSettled ? motion.target : motion.position)
+            focusStep = motion.focusStep(at: motion.position)
+            scrollMotion = motion.isSettled ? nil : motion
+        }
+        if !rowCascade.isIdle {
+            let offsets = rowCascade.advance(by: delta, baseScrollOffset: contentView.bounds.minY)
+            textLayout.applyRowCascadeOffsets(offsets)
+            refreshCascadePresentation()
         }
         textLayout.advanceEmphasis(by: delta, focusStep: focusStep)
         updateWaitingIndicator()
         updateKaraokeHighlights()
-        if !isScrollAnimating, !textLayout.hasActiveEmphasis, !waitingNeedsFrames, !karaokeNeedsFrames { stopDisplayLink() }
+        if !isScrollAnimating, !textLayout.hasActiveEmphasis,
+           !waitingNeedsFrames, !karaokeNeedsFrames {
+            stopDisplayLink()
+        }
     }
 
     /// 用户阅读只取消自动位移；文字提亮、等待提示与逐字扫词仍可更新，绝不抢回阅读位置。
     func cancelAnimation() {
         scrollMotion = nil
         jump = nil
+        clearRowCascade()
         canvas.alphaValue = 1
         if !textLayout.hasActiveEmphasis, !waitingNeedsFrames, !karaokeNeedsFrames { stopDisplayLink() }
+    }
+
+    func triggerRowCascade(for lineId: UUID, from current: CGFloat, to destination: CGFloat, omega: Double) {
+        // 两端视口之间的所有行都可能经过屏幕。新目标接续时也保留仍有偏移的边缘行。
+        let viewport = contentView.bounds.offsetBy(dx: 0, dy: -textTopInset)
+        let sweep = viewport.union(viewport.offsetBy(dx: 0, dy: destination - current))
+        guard let rows = textLayout.cascadeRowIndices(around: lineId, in: sweep) else {
+            clearRowCascade()
+            return
+        }
+        rowCascade.trigger(
+            from: current,
+            to: destination,
+            omega: omega,
+            orderedRowIndices: rows.orderedNonBlankRows,
+            anchorRowIndex: rows.anchorRowIndex
+        )
+    }
+
+    func clearRowCascade() {
+        let hadOffsets = !rowCascade.isIdle || !textLayout.manager.rowCascadeOffsets.isEmpty
+        rowCascade.clear()
+        textLayout.applyRowCascadeOffsets([:])
+        if hadOffsets { refreshCascadePresentation() }
     }
 
     func stopDisplayLink() {
@@ -164,23 +223,24 @@ final class LyricsDisplayLinkTarget: NSObject {
 
 /// 一组共享的视觉参数；更长的相邻歌词适度放缓，不因更高刷新率改变运动速度。
 enum LyricsMotionStyle {
-    static let omega = 18.0
+    static let omega = 16.0
     static let jumpViewportFraction: CGFloat = 0.85
     static let jumpFadeOut = 0.085
     static let jumpFadeIn = 0.16
-    // 从静止起步时短暂放缓时间推进；连续跟随后沿用原来的速度。
-    static let scrollEaseIn = 0.060
-    static let maximumFrameStep = 2.0 / 60.0
+    // 卡顿后的首帧至多推进一个常规刷新周期，后续允许一次跨两个周期。
+    static let firstFrameStep = 1.0 / 60.0
+    static let maximumFrameStep = 2 * firstFrameStep
     // 焦点交接略晚于位移起步，等新句接近阅读锚点再完整高亮。
     static let focusTravelRange = 0.24...0.92
     static func response(forDistance distance: CGFloat, viewport: CGFloat) -> Double {
-        // 常见短句维持敏捷；跨大半屏的长句降低峰值速度，末端仍用同一无回弹收敛。
+        // 常规换句约 120ms 移过一半，260ms 移过九成。超过四分之一屏再放慢长句。
         let fraction = Double(distance / max(1, viewport))
-        return max(8, omega / (1 + 1.3 * fraction))
+        return max(6.5, 12.8 / (1 + 1.3 * max(0, fraction - 0.25)))
     }
 }
 
-struct LyricsScrollMotion {
+/// 视口与每个歌词块共用这一条轨迹。延迟只推迟起步，不改变收尾速度。
+struct LyricsScrollMotion: Sendable {
     private var motion: LyricsScalarMotion
     private var start: CGFloat
     private var omega = LyricsMotionStyle.omega
@@ -190,34 +250,36 @@ struct LyricsScrollMotion {
     var position: CGFloat { motion.position }
     var target: CGFloat { motion.target }
     var isSettled: Bool { motion.isSettled }
+    var isStarting: Bool { elapsed <= 0 && motion.velocity == 0 }
 
     init(position: CGFloat) {
         motion = LyricsScalarMotion(position: position)
         start = position
     }
 
-    mutating func retarget(_ destination: CGFloat, from visibleOffset: CGFloat, omega: Double, transfersFocus: Bool) {
+    mutating func retarget(
+        _ destination: CGFloat, from visibleOffset: CGFloat, omega: Double, transfersFocus: Bool,
+        delay: TimeInterval = 0
+    ) {
         self.omega = omega
         self.transfersFocus = transfersFocus
         focusProgress = 0
         start = visibleOffset
-        motion.retarget(destination, omega: omega)
+        // 同向接续不再等待；还没出发的行也不因连续短句反复延后。
+        let continues = (motion.target - position) * (destination - position) > 0
+        let remainingDelay = continues ? min(max(0, -elapsed), delay) : delay
+        // 弹簧时间 u = t + t²（秒），保持起步柔和并缩短末尾拖动。改目标时把速度换回实际秒。
+        motion.retarget(destination, omega: omega, velocityScale: 1 + 2 * max(0, elapsed))
+        elapsed = -remainingDelay
     }
 
     mutating func advance(by delta: TimeInterval) {
-        let next = elapsed + delta
-        let step = easedTime(next) - easedTime(elapsed)
-        elapsed = next
-        motion.advance(by: step, omega: omega, tolerance: 0.18)
-    }
-
-    /// 把起步速度从零推到一倍。更新目标时沿用这段进程，已经滚动的画面不会重新蓄力。
-    private func easedTime(_ time: TimeInterval) -> TimeInterval {
-        let duration = LyricsMotionStyle.scrollEaseIn
-        let ramp = min(time, duration)
-        let phase = ramp / duration
-        // smoothstep 速度曲线的积分，两端接合时速度和加速度都连续。
-        return time - ramp + duration * phase * phase * phase * (1 - phase * 0.5)
+        guard !isSettled, delta > 0 else { return }
+        let startTime = max(0, elapsed)
+        elapsed += delta
+        guard elapsed > 0 else { return }
+        let step = (elapsed - startTime) * (1 + elapsed + startTime)
+        motion.advance(by: step, omega: omega, tolerance: 0.02)
     }
 
     mutating func focusStep(at visibleOffset: CGFloat) -> Double? {
@@ -236,7 +298,7 @@ struct LyricsScrollMotion {
 
 /// 临界阻尼解析解，无弹簧回弹；同向改目标保留速度，反向立即停止旧方向。
 /// 不用固定步长积分，掉帧或 120Hz 屏幕下仍得到相同轨迹。
-struct LyricsScalarMotion {
+struct LyricsScalarMotion: Sendable {
     private(set) var position: Double
     private(set) var velocity = 0.0
     private(set) var target: Double
@@ -244,12 +306,12 @@ struct LyricsScalarMotion {
 
     init(position: Double) { self.position = position; target = position }
 
-    mutating func retarget(_ destination: Double, omega: Double) {
+    mutating func retarget(_ destination: Double, omega: Double, velocityScale: Double = 1) {
         target = destination
         let distance = target - position
         if velocity * distance <= 0 { velocity = 0 }
         // 保持单调：当新目标很近，限速以免冲过目标后再拉回来。
-        velocity = (distance < 0 ? -1 : 1) * min(abs(velocity), omega * abs(distance))
+        velocity = (distance < 0 ? -1 : 1) * min(abs(velocity) * velocityScale, omega * abs(distance))
     }
 
     mutating func advance(by delta: TimeInterval, omega: Double, tolerance: Double) {

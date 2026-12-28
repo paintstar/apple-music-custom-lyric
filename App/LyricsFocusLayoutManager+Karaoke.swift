@@ -85,6 +85,10 @@ extension LyricsFocusLayoutManager {
         }
 
         let fontSize = resolvedFontSize(in: baseRange, storage: storage)
+        let backingScale = firstTextView?.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        let unplayedColor = resolvedUnplayedColor(
+            in: baseRange, excluding: clozeRanges, storage: storage, isBackground: overlay.isBackground
+        )
         let waveContext = KaraokeWaveContext(
             layoutManager: self,
             textContainer: container,
@@ -94,7 +98,8 @@ extension LyricsFocusLayoutManager {
             fontSize: fontSize,
             isBackground: overlay.isBackground,
             hiddenRanges: clozeRanges,
-            releaseFactor: overlay.releaseFactor
+            releaseFactor: overlay.releaseFactor,
+            backingScaleFactor: backingScale
         )
         let options = KaraokeDrawOptions(
             origin: origin,
@@ -102,36 +107,119 @@ extension LyricsFocusLayoutManager {
             isBackground: overlay.isBackground,
             safeHorizontalBounds: 0...(origin.x + container.containerSize.width),
             releaseFactor: overlay.releaseFactor,
-            includeGlow: true
+            includeGlow: true,
+            unplayedColor: unplayedColor,
+            playedColor: overlay.playedColor,
+            backingScaleFactor: backingScale
         )
         let plans = KaraokeSweepGeometry.framePlan(wordProgresses: overlay.wordProgresses, context: waveContext)
-        for plan in plans {
-            let lineDrawGlyphs = NSIntersectionRange(plan.line.glyphRange, clippedGlyphs)
-            guard lineDrawGlyphs.length > 0 else { continue }
-            let hooks = KaraokeDrawHooks(
-                drawBase: { [unowned self] glyphs in
-                    let clipped = NSIntersectionRange(glyphs, lineDrawGlyphs)
-                    guard clipped.length > 0 else { return }
-                    enforceClozeClear(clozeRanges)
-                    drawBaseGlyphs(forGlyphRange: clipped, at: origin)
-                },
-                drawPlayed: { [unowned self] glyphs, isOverlay in
-                    let clipped = NSIntersectionRange(glyphs, lineDrawGlyphs)
-                    guard clipped.length > 0 else { return }
-                    // 叠加层跳过生词下划线，避免与底色通道重复绘制。
-                    isDrawingKaraokeHighlightPass = isOverlay
-                    defer { isDrawingKaraokeHighlightPass = false }
-                    drawBaseGlyphs(forGlyphRange: clipped, at: origin)
-                },
-                beginPlayed: { [unowned self] in
-                    applyPlayedColor(overlay.playedColor, to: [plan.line.characterRange], excluding: clozeRanges)
-                },
-                endPlayed: { [unowned self] in
-                    restoreTemporaryForegroundColors(savedColors)
-                }
-            )
-            KaraokeSweepGeometry.draw(plan, in: context, options: options, hooks: hooks)
+        var lineBounds = CGRect.null
+        for plan in plans where NSIntersectionRange(plan.line.glyphRange, clippedGlyphs).length > 0 {
+            lineBounds = lineBounds.union(plan.line.lineFragmentRect.union(plan.line.usedRect))
         }
+        guard !lineBounds.isNull, !lineBounds.isEmpty else { return }
+        let motionPad = ceil(KaraokeWaveEnvelope.maximumMotionExtent(fontSize: fontSize, isBackground: overlay.isBackground)) + 4
+        let userBounds = lineBounds.offsetBy(dx: origin.x, dy: origin.y).insetBy(dx: -motionPad, dy: -motionPad)
+        KaraokeSweepGeometry.drawInSubpixelBitmapIfNeeded(
+            userBounds: userBounds, clipPadding: motionPad, in: context
+        ) { targetContext in
+            for plan in plans {
+                let lineDrawGlyphs = NSIntersectionRange(plan.line.glyphRange, clippedGlyphs)
+                guard lineDrawGlyphs.length > 0 else { continue }
+                let hooks = makeKaraokeDrawHooks(
+                    plan: plan,
+                    drawSpec: KaraokeHookSpec(
+                        lineDrawGlyphs: lineDrawGlyphs, baseRange: baseRange,
+                        clozeRanges: clozeRanges, savedColors: savedColors, origin: origin
+                    )
+                )
+                KaraokeSweepGeometry.draw(plan, in: targetContext, options: options, hooks: hooks)
+            }
+        }
+    }
+
+    private struct KaraokeHookSpec {
+        let lineDrawGlyphs: NSRange
+        let baseRange: NSRange
+        let clozeRanges: [NSRange]
+        let savedColors: [(range: NSRange, value: Any?)]
+        let origin: NSPoint
+    }
+
+    private func makeKaraokeDrawHooks(plan: KaraokeLinePlan, drawSpec: KaraokeHookSpec) -> KaraokeDrawHooks {
+        let lineDrawGlyphs = drawSpec.lineDrawGlyphs
+        let baseRange = drawSpec.baseRange
+        let clozeRanges = drawSpec.clozeRanges
+        let savedColors = drawSpec.savedColors
+        let origin = drawSpec.origin
+        return KaraokeDrawHooks(
+            drawBase: { [unowned self] glyphs in
+                let clipped = NSIntersectionRange(glyphs, lineDrawGlyphs)
+                guard clipped.length > 0 else { return }
+                enforceClozeClear(clozeRanges)
+                drawBaseGlyphs(forGlyphRange: clipped, at: origin)
+            },
+            drawPlayed: { [unowned self] glyphs, isOverlay in
+                let clipped = NSIntersectionRange(glyphs, lineDrawGlyphs)
+                guard clipped.length > 0 else { return }
+                // 叠加/遮罩通道跳过生词下划线，避免重复绘制；.lit 单次绘制保留下划线。
+                isDrawingKaraokeHighlightPass = isOverlay
+                defer { isDrawingKaraokeHighlightPass = false }
+                drawBaseGlyphs(forGlyphRange: clipped, at: origin)
+            },
+            beginColor: { [unowned self] color in
+                applyPlayedColor(color, to: [plan.line.characterRange], excluding: clozeRanges)
+            },
+            endColor: { [unowned self] in
+                restoreTemporaryForegroundColors(savedColors)
+            },
+            drawBandUnderlines: { [unowned self] glyphs in
+                let clipped = NSIntersectionRange(glyphs, lineDrawGlyphs)
+                guard clipped.length > 0 else { return }
+                let chars = characterRange(forGlyphRange: clipped, actualGlyphRange: nil)
+                let bounded = NSIntersectionRange(chars, baseRange)
+                guard bounded.length > 0, hasUnderlineAttribute(in: bounded) else { return }
+                addTemporaryAttribute(.foregroundColor, value: NSColor.clear, forCharacterRange: bounded)
+                drawBaseGlyphs(forGlyphRange: clipped, at: origin)
+                restoreTemporaryForegroundColors(savedColors)
+            }
+        )
+    }
+
+    private func resolvedUnplayedColor(
+        in baseRange: NSRange,
+        excluding clozeRanges: [NSRange],
+        storage: NSTextStorage,
+        isBackground: Bool
+    ) -> NSColor {
+        let visibleRanges = KaraokeSweepGeometry.subtractRanges(clozeRanges, from: [baseRange])
+        if let location = visibleRanges.first?.location, location < storage.length {
+            if let tempColor = temporaryAttribute(.foregroundColor, atCharacterIndex: location, effectiveRange: nil) as? NSColor,
+               tempColor.alphaComponent > 0.01 {
+                return tempColor
+            }
+            if let baseColor = storage.attribute(.foregroundColor, at: location, effectiveRange: nil) as? NSColor,
+               baseColor.alphaComponent > 0.01 {
+                return baseColor
+            }
+        }
+        return NSColor.white.withAlphaComponent(LyricsTextLayout.karaokeUnplayedOpacity(isBackground: isBackground))
+    }
+
+    private func hasUnderlineAttribute(in range: NSRange) -> Bool {
+        var cursor = range.location
+        let end = NSMaxRange(range)
+        while cursor < end {
+            var effective = NSRange(location: 0, length: 0)
+            if let value = temporaryAttribute(
+                .underlineStyle, atCharacterIndex: cursor, longestEffectiveRange: &effective, in: range
+            ) as? Int, value != 0 {
+                return true
+            }
+            let next = max(cursor + 1, NSMaxRange(effective))
+            cursor = min(end, next)
+        }
+        return false
     }
 
     private func resolvedFontSize(in baseRange: NSRange, storage: NSTextStorage) -> CGFloat {

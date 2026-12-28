@@ -66,7 +66,7 @@ extension LyricsScrollView {
         guard let visualPositionMs else {
             clearKaraokeOverlaysAndInvalidate()
             karaokeNeedsFrames = false
-            stopDisplayLinkIfIdle()
+            stopDisplayLinkIfIdle(resetClockIfStopped: !isTransientStale)
             return
         }
 
@@ -88,13 +88,19 @@ extension LyricsScrollView {
         // 整句回落按单调时钟推进，暂停或无逐字活跃行时也须把回落播完。
         karaokeNeedsFrames = isWindowVisible && (hasWaveWork || textLayout.hasPendingKaraokeReleases)
         if !karaokeNeedsFrames {
-            stopDisplayLinkIfIdle()
+            stopDisplayLinkIfIdle(resetClockIfStopped: !isTransientStale)
         }
     }
 
     /// 拖选文字立刻恢复均匀全亮并暂停逐字扫词；取消选区立刻恢复逐字高亮与按需帧驱动。
     func handleTextSelectionPresenceChanged() {
         guard !isConfiguring, !needsTextLayout else { return }
+        if textLayout.textView.hasTextSelection {
+            clearRowCascade()
+        }
+        if let configuration {
+            _ = applyFocusAndHighlight(configuration, didRebuild: false, interactionChanged: false)
+        }
         updateKaraokeHighlights()
         textLayout.refreshEmphasisForSelectionChange()
         ensureDisplayLink()
@@ -148,7 +154,13 @@ extension LyricsScrollView {
             && window?.occlusionState.contains(.visible) == true && !textLayout.textView.hasTextSelection
         textLayout.focusesPlayback = focusesPlayback
         let focusDistance = animatesFocus ? contentSize.height * LyricsMotionStyle.jumpViewportFraction : nil
-        return textLayout.highlight(lineIds: value.currentLineIds, focusDistance: focusDistance)
+        // 预滚和实际起唱可能相隔数百毫秒。即使关闭模糊，也要让下一句提前进入未唱底色。
+        let followsKaraoke = value.followsPlayback && value.karaokeIsPlaying && value.karaokeHighlightEnabled
+            && !value.reduceMotion && !textLayout.textView.hasTextSelection
+        return textLayout.highlight(
+            lineIds: value.currentLineIds, focusDistance: focusDistance,
+            karaokeScrollAnchor: followsKaraoke ? value.request?.lineId : nil
+        )
     }
 
     private func clearKaraokeOverlaysAndInvalidate() {
@@ -157,9 +169,15 @@ extension LyricsScrollView {
         }
     }
 
-    private func stopDisplayLinkIfIdle() {
-        if !isScrollAnimating, !textLayout.hasActiveEmphasis, !waitingNeedsFrames, !karaokeNeedsFrames {
-            stopDisplayLink()
+    private func stopDisplayLinkIfIdle(resetClockIfStopped: Bool = true) {
+        guard !isScrollAnimating, !textLayout.hasActiveEmphasis,
+              !waitingNeedsFrames, !karaokeNeedsFrames else { return }
+        let wasRunning = hasActiveDisplayLink
+        stopDisplayLink()
+        // 空闲真正停帧后清空平滑时钟锚点，避免下次唤醒因停帧间隔 >100ms 触发截断滞后与加速冲刺；
+        // 短暂 isStale 冻结期间（resetClockIfStopped == false）保留最后锚点防闪白/闪暗。
+        if wasRunning, resetClockIfStopped {
+            karaokeCursorGuard.reset()
         }
     }
 }

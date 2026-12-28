@@ -3,12 +3,24 @@ import AppKit
 /// 歌词行的亮度和焦点过渡与滚动共用 displayLink，保留原有排版。
 @MainActor
 extension LyricsTextLayout {
-    func highlight(lineIds: Set<UUID>, focusDistance: CGFloat?) -> Bool {
-        guard lineIds != activeIds else { return false }
-        seedExitingKaraokeMotions(for: activeIds.subtracting(lineIds))
+    func highlight(lineIds: Set<UUID>, focusDistance: CGFloat?, karaokeScrollAnchor: UUID? = nil) -> Bool {
+        let preview = karaokeScrollAnchor.flatMap { id -> UUID? in
+            guard !lineIds.isEmpty, !lineIds.contains(id), let index = rowIndices[id], rows[index].hasWordSpans,
+                  advancesToNearbyGroup(from: lineIds, to: [id], within: textView.visibleRect.height) else { return nil }
+            return id
+        }
+        guard lineIds != activeIds || preview != karaokePreviewId else { return false }
+        // 间奏等待槽有滚动目标，但已没有演唱行，也应及时淡掉上一句。
+        let scrollsAway = karaokeScrollAnchor.map { lineIds.isEmpty || (lineIds.contains($0) && !activeIds.contains($0)) } ?? false
+        seedExitingKaraokeMotions(for: activeIds.subtracting(lineIds), fadesDuringScroll: scrollsAway)
         let advances = focusDistance.map { advancesToNearbyGroup(from: activeIds, to: lineIds, within: $0) } ?? false
+        let changesPreview = preview != karaokePreviewId
+        if changesPreview {
+            karaokePreviewId = preview
+            karaokePreviewStartMs = nil
+        }
         activeIds = lineIds
-        refreshEmphasis(animatingFocus: advances)
+        refreshEmphasis(animatingFocus: advances || (changesPreview && focusDistance != nil))
         return advances
     }
 
@@ -67,7 +79,8 @@ extension LyricsTextLayout {
 
     /// 计算目标亮度并启动过渡（或直接应用终值）。
     func refreshEmphasis(animatingFocus: Bool? = nil) {
-        let currentIndices = activeIds.compactMap { rowIndices[$0] }
+        var currentIndices = activeIds.compactMap { rowIndices[$0] }
+        if let karaokePreviewId, let index = rowIndices[karaokePreviewId] { currentIndices.append(index) }
         let focusAnchors = currentIndices.filter { !rows[$0].isBlank }
         var next: Set<Int> = []
         if let minAnchor = currentIndices.min(), let maxAnchor = currentIndices.max() {
@@ -77,28 +90,41 @@ extension LyricsTextLayout {
         next.formUnion(currentIndices)
         if let hoveredId, let index = rowIndices[hoveredId] { next.insert(index) }
 
-        let canUseKaraokeBase = karaokeHighlightEnabled && hasKaraokeProgressData && !textView.hasTextSelection
+        let hasSelection = textView.hasTextSelection
+        let usesKaraokePalette = karaokeHighlightEnabled && !hasSelection && hasWordTimedRows
+        if manager.usesKaraokePalette != usesKaraokePalette {
+            manager.usesKaraokePalette = usesKaraokePalette
+            syncInactiveBaselineForPaletteChange(usesKaraokePalette: usesKaraokePalette)
+        }
         let blurAnchors = focusAnchors.isEmpty ? currentIndices : focusAnchors
         // 移出邻近范围的行回到底色；保留正在呈现的亮度和速度以接续快速换句。
         for index in emphasizedIndices.union(next).union(emphasisMotions.keys) {
             let row = rows[index]
-            let current = activeIds.contains(row.id)
+            let karaoke = usesKaraokePalette && row.hasWordSpans
+            let current = activeIds.contains(row.id) || row.id == karaokePreviewId
+            let leaving = karaoke && current && !row.isBackground && karaokePreviewId != nil && row.id != karaokePreviewId
             let hovered = row.id == hoveredId
             let distance = currentIndices.map { abs(index - $0) }.min() ?? Int.max
             let blurDistance = blurAnchors.map { abs(index - $0) }.min() ?? Int.max
             let targetBlurScale = LyricsFocusDepthStyle.targetBlurScale(forDistance: blurDistance)
-            let currentOriginal = (canUseKaraokeBase && row.hasWordSpans)
-                ? Self.karaokeUnplayedOpacity(isBackground: row.isBackground)
+            let inactiveBase = inactiveBaselineOpacity(for: row, usesKaraokePalette: usesKaraokePalette)
+            let inactiveNear = usesKaraokePalette
+                ? Self.karaokeInactiveOpacity(distance: distance)
+                : LyricsTypography.opacity(distance: distance)
+            // 预滚只降低上一句的底色，仍在唱的词由叠加层按原时间轴扫完。
+            let currentOriginal = karaoke
+                ? (leaving ? Self.karaokeInactiveOpacity(distance: 1) : Self.karaokeUnplayedOpacity(isBackground: row.isBackground))
                 : (row.isBackground ? 0.82 : 1.0)
             let original: Double = next.contains(index)
-                ? (current ? currentOriginal : max(hovered ? 0.88 : 0, LyricsTypography.opacity(distance: distance)))
-                : (row.timed ? 0.35 : 0.3)
-            let currentPronunciation = row.isBackground ? 0.82 : 0.96
-            let pronunciation = current ? currentPronunciation : (hovered ? 0.78 : 0.60)
-            let currentTranslation = row.isBackground ? 0.78 : 0.92
-            let translation = next.contains(index) ? (current ? currentTranslation : (hovered ? 0.75 : 0.5)) : 0.45
+                ? (current ? currentOriginal : max(hovered ? 0.88 : 0, inactiveNear))
+                : inactiveBase
+            // 译注没有逐字时间，保持易读的中间亮度，让已唱字成为最亮的一层。
+            let currentPronunciation = karaoke ? (row.isBackground ? 0.62 : 0.68) : (row.isBackground ? 0.82 : 0.96)
+            let pronunciation = current && !leaving ? currentPronunciation : (hovered ? 0.78 : 0.60)
+            let currentTranslation = karaoke ? (row.isBackground ? 0.52 : 0.56) : (row.isBackground ? 0.78 : 0.92)
+            let translation = next.contains(index) ? (current && !leaving ? currentTranslation : (hovered ? 0.75 : 0.5)) : 0.45
             var motion = emphasisMotions[index] ?? EmphasisMotion(
-                original: LyricsScalarMotion(position: row.timed ? 0.35 : 0.3),
+                original: LyricsScalarMotion(position: inactiveBase),
                 pronunciation: row.pronunciationRange == nil ? nil : LyricsScalarMotion(position: 0.60),
                 translation: row.translationRange == nil ? nil : LyricsScalarMotion(position: 0.45)
             )
@@ -131,6 +157,9 @@ extension LyricsTextLayout {
 
     /// 跟随位移时共用它的进度，悬停和视口无需移动时单独按时间收敛。
     func advanceEmphasis(by delta: TimeInterval, focusStep: Double?) {
+        // 预滚时先让目标句可读。按双倍响应推进，常规起唱前即可收敛，不等位移过半才开始提亮。
+        let focusStep = karaokePreviewId == nil ? focusStep : nil
+        let delta = karaokePreviewId == nil ? delta : delta * 2
         guard hasActiveEmphasis, focusStep != 0 else { return }
         var running = false
         for index in Array(emphasisMotions.keys) {
@@ -234,6 +263,27 @@ extension LyricsTextLayout {
         manager.distanceBlurMotions = [:]
         manager.distanceBlurBands = nil
         emphasizedIndices = []
+    }
+
+    private func inactiveBaselineOpacity(for row: Row, usesKaraokePalette: Bool) -> Double {
+        if usesKaraokePalette { return Self.karaokeInactiveOpacity(distance: 5) }
+        return row.timed ? 0.35 : 0.3
+    }
+
+    private func syncInactiveBaselineForPaletteChange(usesKaraokePalette: Bool) {
+        for (index, row) in rows.enumerated() where row.originalRange.length > 0 && emphasisMotions[index] == nil {
+            let opacity = inactiveBaselineOpacity(for: row, usesKaraokePalette: usesKaraokePalette)
+            manager.addTemporaryAttribute(
+                .foregroundColor,
+                value: NSColor.white.withAlphaComponent(opacity),
+                forCharacterRange: row.originalRange
+            )
+            if clozeEnabled, row.id != hoveredId, let clozeRanges = clozeRangesByLine[row.id] {
+                for range in clozeRanges where NSMaxRange(range) <= storage.length {
+                    manager.addTemporaryAttribute(.foregroundColor, value: NSColor.clear, forCharacterRange: range)
+                }
+            }
+        }
     }
 }
 

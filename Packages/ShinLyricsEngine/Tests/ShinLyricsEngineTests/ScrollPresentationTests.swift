@@ -97,6 +97,47 @@ struct ScrollPresentationTests {
         #expect(afterLine2End.nextTransitionMs == 7_150)
     }
 
+    @Test("逐字预滚保护最晚的主唱尾音，换气可提前，重叠不拖延接唱", arguments: [false, true])
+    func wordTailLookahead(explicitEnd: Bool) {
+        // 两句净偏移均为 -300ms，接唱点为 3_700ms；前一个字的延音比后一个更长。
+        let cases: [(end: Int64, lead: Int64)] = [(4_000, 100), (3_850, 250), (3_500, 280), (6_000, 100)]
+        for (end, lead) in cases {
+            let main = LyricLine(startMs: 1_000, text: "纸舟", endMs: explicitEnd ? max(end, 4_000) : nil, wordSpans: [
+                LyricWordSpan(utf16Location: 0, utf16Length: 1, startMs: 1_000, endMs: end),
+                LyricWordSpan(utf16Location: 1, utf16Length: 1, startMs: 2_500, endMs: 3_400)
+            ])
+            let harmony = LyricLine(startMs: 1_000, text: "风", endMs: explicitEnd ? 6_500 : nil, wordSpans: [
+                LyricWordSpan(utf16Location: 0, utf16Length: 1, startMs: 1_000, endMs: 6_500)
+            ], isBackground: true)
+            let next = LyricLine(startMs: 4_000, text: "停在苇丛间")
+            let doc = LyricDocument(sourceOffsetMs: 500, lines: [harmony, main, next])
+            let index = LyricsTimelineIndex(document: doc, userDelayMs: 200)
+            let start = 3_700 - lead
+            let before = index.scrollPresentation(playbackMs: start - 1, durationMs: nil)
+            #expect(before.scrollAnchorLineId == main.id)
+            #expect(before.nextTransitionMs == start)
+            let moving = index.scrollPresentation(playbackMs: start, durationMs: nil)
+            #expect(moving.scrollAnchorLineId == next.id)
+            #expect(moving.query == index.query(playbackMs: start, durationMs: nil))
+            #expect(moving.nextTransitionMs == 3_700)
+            #expect(index.scrollPresentation(playbackMs: start, durationMs: nil, scrollLookaheadMs: 0).scrollAnchorLineId == main.id)
+        }
+    }
+
+    @Test("极长延音不溢出，逐字短句仍受 30% 上限约束")
+    func wordTailLookaheadBounds() {
+        let long = LyricLine(startMs: 0, text: "桥", wordSpans: [
+            LyricWordSpan(utf16Location: 0, utf16Length: 1, startMs: 0, endMs: .max)
+        ])
+        let short = LyricLine(startMs: 1_000, text: "灯", wordSpans: [
+            LyricWordSpan(utf16Location: 0, utf16Length: 1, startMs: 1_000, endMs: 1_200)
+        ])
+        let doc = LyricDocument(lines: [long, short, LyricLine(startMs: 1_200, text: "映入水面")])
+        let index = LyricsTimelineIndex(document: doc, userDelayMs: 1)
+        #expect(index.scrollPresentation(playbackMs: 500, durationMs: nil).nextTransitionMs == 901)
+        #expect(index.scrollPresentation(playbackMs: 1_100, durationMs: nil).nextTransitionMs == 1_141)
+    }
+
     @Test("长前奏与长间奏（>= 3s）：等待期停靠等待槽，末尾 280ms 脱离等待槽预滚向正文")
     func longPreludeAndInterludePreScrollOutOfWaitingSlot() throws {
         // 长前奏 [0, 4_000) -> line1 [4_000, 7_000) -> 显式长间奏 [7_000, 11_000) -> line2 [11_000, 14_000)

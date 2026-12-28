@@ -83,12 +83,14 @@ final class LyricsScrollView: NSScrollView {
     var lastFrameTime: TimeInterval?
     var scrollMotion: LyricsScrollMotion?
     var jump: LyricsJumpTransition?
+    var rowCascade = LyricsRowCascadeMotion()
     var waitingNeedsFrames = false
     var karaokeNeedsFrames = false
     let karaokeCursorGuard = FloatingKaraokeCursorGuard()
     var isConfiguring = false
     var hasActiveDisplayLink: Bool { frameLink != nil }
-    var isScrollAnimating: Bool { scrollMotion != nil || jump != nil }
+    var isScrollAnimating: Bool { scrollMotion != nil || jump != nil || hasActiveRowCascade }
+    var hasActiveRowCascade: Bool { !rowCascade.isIdle }
     var contentKey: String?
     private var measuredSize: NSSize = .zero
     private var measuredDocumentSize: NSSize = .zero
@@ -215,6 +217,8 @@ final class LyricsScrollView: NSScrollView {
         isConfiguring = true
         programmaticScrollDepth += 1
         defer {
+            // 配置可能取消错峰或直接定位，等最终坐标确定后只刷新一次。
+            updateAccessibilityRows()
             programmaticScrollDepth -= 1
             isConfiguring = false
         }
@@ -252,7 +256,6 @@ final class LyricsScrollView: NSScrollView {
         if selectionClearedByToken {
             textLayout.refreshEmphasisForSelectionChange()
         }
-        updateAccessibilityRows()
         ensureDisplayLink()
         if !value.followsPlayback { cancelAnimation() }
         if value.reduceMotion, value.followsPlayback, let targetLineId,
@@ -294,12 +297,16 @@ final class LyricsScrollView: NSScrollView {
         if needsTextLayout || widthChanged {
             textHeight = textLayout.layout(width: viewport.width)
         } else {
-            textHeight = textLayout.textView.frame.height
+            textHeight = measuredDocumentSize.height - measuredSize.height
         }
-        textLayout.textView.frame = NSRect(
-            x: 0, y: textTopInset, width: viewport.width, height: max(1, textHeight)
-        )
         canvas.frame = NSRect(x: 0, y: 0, width: viewport.width, height: max(viewport.height, textHeight + viewport.height))
+        // 首句回滚、末句跟进时允许字形进入画布两端已有的留白。让容器原点仍在本地 (0, 0)，
+        // 排版与交互坐标不变，也不增加可滚动距离。
+        let textView = textLayout.textView
+        textView.frame = canvas.bounds
+        textView.setBoundsOrigin(NSPoint(x: 0, y: -textTopInset))
+        textView.textContainerInset = NSSize(width: 0, height: textTopInset)
+        textView.invalidateTextContainerOrigin()
         measuredSize = viewport
         measuredDocumentSize = canvas.frame.size
         needsTextLayout = false
@@ -311,7 +318,7 @@ final class LyricsScrollView: NSScrollView {
         }
         updateWaitingIndicator()
         updateKaraokeHighlights()
-        updateAccessibilityRows()
+        if !isConfiguring { updateAccessibilityRows() }
         waitForStableGeometry()
     }
 
@@ -396,7 +403,8 @@ final class LyricsScrollView: NSScrollView {
 
     private func clipBoundsDidChange() {
         textLayout.textView.clearInteraction()
-        updateAccessibilityRows()
+        // 逐行偏移在视口变更后才计算，等同一帧绘制坐标就绪后统一更新。
+        if !isConfiguring, !isLayingOutText, !hasActiveRowCascade { updateAccessibilityRows() }
         refreshSelectionBarIfActive()
         guard isGeometrySettled, programmaticScrollDepth == 0, !isLayingOutText,
               !needsTextLayout, contentSize == measuredSize,
@@ -405,6 +413,11 @@ final class LyricsScrollView: NSScrollView {
         // 辅助功能、键盘与选中文字后的滚动可能没有 NSEvent，仍采用同一浏览语义。
         beginUserInteraction()
         configuration?.onInteraction()
+    }
+
+    func refreshCascadePresentation() {
+        textLayout.textView.needsDisplay = true
+        if !isConfiguring, !isLayingOutText { updateAccessibilityRows() }
     }
 
     deinit {
@@ -425,10 +438,10 @@ private extension LyricsScrollView {
         return textLayout.nonBlankRow(at: point)
     }
 
-    func visibleReplayRows() -> ArraySlice<LyricsTextLayout.Row> {
+    func visibleReplayRows() -> [LyricsTextLayout.Row] {
         guard !needsTextLayout, configuration?.canSeek == true else { return [] }
         let visible = contentView.bounds.offsetBy(dx: 0, dy: -textTopInset).insetBy(dx: 0, dy: -40)
-        return ArraySlice(textLayout.visibleRows(in: visible).filter { $0.timed && !$0.isBlank })
+        return textLayout.presentedRows(in: visible).filter { $0.timed && !$0.isBlank }
     }
 
     func updateAccessibilityRows() {
