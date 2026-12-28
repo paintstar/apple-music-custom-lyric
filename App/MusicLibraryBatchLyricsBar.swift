@@ -94,7 +94,7 @@ struct MusicLibraryBatchLyricsStatusView: View {
             dialogTitle,
             isPresented: Binding(
                 get: { activeConfirmation != nil },
-                set: { if !$0 { dismissActiveConfirmation() } }
+                set: { if !$0 { batchModel.handleConfirmationDialogDismissed() } }
             ),
             titleVisibility: .visible,
             presenting: activeConfirmation
@@ -159,14 +159,6 @@ struct MusicLibraryBatchLyricsStatusView: View {
                 }
             }
             Button("取消", role: .cancel) { batchModel.cancelDeleteConfirmation(preview) }
-        }
-    }
-
-    private func dismissActiveConfirmation() {
-        switch activeConfirmation {
-        case let .fetch(preview): batchModel.cancelFetchConfirmation(preview)
-        case let .delete(preview): batchModel.cancelDeleteConfirmation(preview)
-        case nil: break
         }
     }
 

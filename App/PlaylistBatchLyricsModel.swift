@@ -20,6 +20,9 @@ final class PlaylistBatchRun: @unchecked Sendable {
 
 @MainActor
 final class PlaylistBatchLyricsModel: ObservableObject {
+    /// macOS SwiftUI `.confirmationDialog` 点击按钮时会先触发 `isPresented.set(false)` 再回调按钮 action，
+    /// 保留短暂宽限窗口区分「点击确认/取消」与「按 Esc / 点击外部收起」。
+    static let confirmationDismissGraceNs: UInt64 = 250_000_000
 
     struct BatchFetchPreview: Identifiable, Equatable, Sendable {
         let id = UUID()
@@ -138,6 +141,9 @@ final class PlaylistBatchLyricsModel: ObservableObject {
     var prepareFetchTask: Task<BatchFetchPreview?, Never>?
     var prepareDeleteGeneration = 0
     var prepareDeleteTask: Task<BatchDeletePreview?, Never>?
+    var pendingFetchConfirmation: BatchFetchPreview?
+    var pendingDeleteConfirmation: BatchDeletePreview?
+    var confirmationDismissTask: Task<Void, Never>?
 
     var isBusy: Bool { phase != .idle }
     var isPreparingFetch: Bool { if case .preparingFetch = phase { return true }; return false }
@@ -150,10 +156,49 @@ final class PlaylistBatchLyricsModel: ObservableObject {
         self.fetchService = fetchService
     }
 
+    isolated deinit {
+        activeRun?.invalidate()
+        activeTask?.cancel()
+        prepareFetchTask?.cancel()
+        prepareDeleteTask?.cancel()
+        confirmationDismissTask?.cancel()
+    }
+
     /// 按 trackRef 去重并保持原展示顺序。
     static func deduplicatedTracks(_ tracks: [MusicLibraryTrack]) -> [MusicLibraryTrack] {
         var seen: Set<String> = []
         return tracks.filter { seen.insert($0.trackRef).inserted }
+    }
+
+    func clearAllConfirmationStates() {
+        confirmationDismissTask?.cancel()
+        confirmationDismissTask = nil
+        fetchConfirmation = nil
+        pendingFetchConfirmation = nil
+        deleteConfirmation = nil
+        pendingDeleteConfirmation = nil
+    }
+
+    /// 弹窗收起（含按钮点击前收起与按 Esc / 点击外部取消）：先清空呈现态，再于短宽限后清理未消费令牌。
+    func handleConfirmationDialogDismissed() {
+        confirmationDismissTask?.cancel()
+        confirmationDismissTask = nil
+        fetchConfirmation = nil
+        deleteConfirmation = nil
+        let fetchId = pendingFetchConfirmation?.id
+        let deleteId = pendingDeleteConfirmation?.id
+        guard fetchId != nil || deleteId != nil else { return }
+        confirmationDismissTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: Self.confirmationDismissGraceNs)
+            guard !Task.isCancelled, let self else { return }
+            self.confirmationDismissTask = nil
+            if let fetchId, self.pendingFetchConfirmation?.id == fetchId {
+                self.pendingFetchConfirmation = nil
+            }
+            if let deleteId, self.pendingDeleteConfirmation?.id == deleteId {
+                self.pendingDeleteConfirmation = nil
+            }
+        }
     }
 
     func cancelActiveOperation() {
@@ -162,11 +207,10 @@ final class PlaylistBatchLyricsModel: ObservableObject {
         prepareFetchGeneration += 1
         prepareFetchTask?.cancel()
         prepareFetchTask = nil
-        fetchConfirmation = nil
         prepareDeleteGeneration += 1
         prepareDeleteTask?.cancel()
         prepareDeleteTask = nil
-        deleteConfirmation = nil
+        clearAllConfirmationStates()
         if case .preparingFetch = phase { phase = .idle }
         if case .preparingDelete = phase { phase = .idle }
     }
@@ -214,8 +258,7 @@ extension PlaylistBatchLyricsModel {
         prepareFetchGeneration += 1
         let generation = prepareFetchGeneration
         prepareFetchTask?.cancel()
-        fetchConfirmation = nil
-        deleteConfirmation = nil
+        clearAllConfirmationStates()
         banner = nil
         phase = .preparingFetch
 
@@ -249,20 +292,27 @@ extension PlaylistBatchLyricsModel {
     }
 
     func cancelFetchConfirmation(_ expected: BatchFetchPreview? = nil) {
-        if let expected, fetchConfirmation?.id != expected.id { return }
+        if let expected,
+           fetchConfirmation?.id != expected.id,
+           pendingFetchConfirmation?.id != expected.id {
+            return
+        }
         prepareFetchGeneration += 1
         prepareFetchTask?.cancel()
         prepareFetchTask = nil
+        confirmationDismissTask?.cancel()
+        confirmationDismissTask = nil
         fetchConfirmation = nil
+        pendingFetchConfirmation = nil
         if case .preparingFetch = phase { phase = .idle }
     }
 
     @discardableResult
     func confirmBatchFetch(_ confirmed: BatchFetchPreview? = nil) -> Task<Void, Never>? {
         guard !isInvalidated, !isSuspended, !isBusy,
-              let preview = confirmed ?? fetchConfirmation,
-              fetchConfirmation?.id == preview.id else { return nil }
-        fetchConfirmation = nil
+              let preview = confirmed ?? pendingFetchConfirmation ?? fetchConfirmation,
+              pendingFetchConfirmation?.id == preview.id else { return nil }
+        clearAllConfirmationStates()
         guard !preview.missingTracks.isEmpty else { return nil }
         return launchPreparedBatchFetch(
             missingTracks: preview.missingTracks,
@@ -303,7 +353,9 @@ extension PlaylistBatchLyricsModel {
                 existingCount: uniqueTracks.count - missingTracks.count,
                 missingTracks: missingTracks
             )
+            clearAllConfirmationStates()
             fetchConfirmation = preview
+            pendingFetchConfirmation = preview
             return preview
         } catch {
             guard !isInvalidated, prepareFetchGeneration == generation, !(error is CancellationError) else {

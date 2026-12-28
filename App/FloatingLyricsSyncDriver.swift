@@ -84,6 +84,8 @@ final class FloatingLyricsSyncDriver: ObservableObject {
     private var settleGeneration: UInt64 = 0
     private var frozenIdentity: ScheduleIdentity?
     private var frozenPlaybackPositionMs: Int64?
+    private weak var activeCursorGuard: FloatingKaraokeCursorGuard?
+    private var activeDriverId: UUID?
 
     init(
         monotonicNowMs: @escaping @MainActor () -> Int64 = { AppModel.monotonicNowMs() },
@@ -184,14 +186,46 @@ final class FloatingLyricsSyncDriver: ObservableObject {
         scheduledWake = nil
     }
 
+    func setCursorDriverActive(
+        _ cursorGuard: FloatingKaraokeCursorGuard,
+        driverId: UUID,
+        active: Bool,
+        allowStaleFreeze: Bool = false
+    ) {
+        if let previousGuard = activeCursorGuard, let previousId = activeDriverId,
+           previousGuard !== cursorGuard || previousId != driverId {
+            previousGuard.setDriverActive(previousId, active: false, allowStaleFreeze: false)
+            activeCursorGuard = nil
+            activeDriverId = nil
+        }
+        cursorGuard.setDriverActive(driverId, active: active, allowStaleFreeze: allowStaleFreeze)
+        if active {
+            activeCursorGuard = cursorGuard
+            activeDriverId = driverId
+        } else if activeCursorGuard === cursorGuard, activeDriverId == driverId {
+            activeCursorGuard = nil
+            activeDriverId = nil
+        }
+    }
+
+    func releaseCursorDriver(allowStaleFreeze: Bool = false) {
+        if let cursorGuard = activeCursorGuard, let driverId = activeDriverId {
+            cursorGuard.setDriverActive(driverId, active: false, allowStaleFreeze: allowStaleFreeze)
+        }
+        activeCursorGuard = nil
+        activeDriverId = nil
+    }
+
     func reset() {
         cancelWakeTask()
         clearFrozenPlaybackMs()
         clearWaveSettled()
+        releaseCursorDriver()
     }
 
     isolated deinit {
         wakeTask?.cancel()
+        releaseCursorDriver()
     }
 }
 
@@ -224,25 +258,17 @@ extension FloatingLyricsSyncDriver {
     }
 
     static func smoothClockContext(
-        snapshot: PlaybackSnapshot,
-        coordinator: PlaybackLyricsCoordinator,
-        documentId: UUID,
-        isPlaying: Bool
+        snapshot: PlaybackSnapshot, coordinator: PlaybackLyricsCoordinator, documentId: UUID, isPlaying: Bool
     ) -> KaraokeSmoothClock.Context {
         KaraokeSmoothClock.Context(
-            isPlaying: isPlaying,
-            trackEpoch: snapshot.trackEpoch,
-            trackKey: snapshot.trackKey ?? "",
-            documentId: documentId,
-            userDelayMs: coordinator.currentDisplay().userDelayMs
+            isPlaying: isPlaying, trackEpoch: snapshot.trackEpoch, trackKey: snapshot.trackKey ?? "",
+            documentId: documentId, userDelayMs: coordinator.currentDisplay().userDelayMs
         )
     }
 
     /// 纯函数计算下一次精确边界唤醒计划（无副作用，便于回归测试验证边界时刻与钳位逻辑）。
     static func makeWakePlan(
-        presentation: LyricsScrollPresentation?,
-        currentClockMs: Int64?,
-        canPreWakeKaraoke: Bool
+        presentation: LyricsScrollPresentation?, currentClockMs: Int64?, canPreWakeKaraoke: Bool
     ) -> WakePlan? {
         guard let presentation, let currentClockMs else { return nil }
         let target: (ms: Int64, isPreWake: Bool)?
@@ -260,23 +286,21 @@ extension FloatingLyricsSyncDriver {
         return WakePlan(targetPlaybackMs: target.ms, waitMs: clampedWaitMs, isKaraokePreWake: target.isPreWake)
     }
 
+    static func resolvedEstimate(rawEstimate: PlaybackEstimate, snapshotPositionMs: Int64?) -> PlaybackEstimate {
+        if rawEstimate.positionMs != nil || rawEstimate.isStale { return rawEstimate }
+        return snapshotPositionMs.map { PlaybackEstimate(positionMs: $0, isExtrapolated: false, isStale: false) } ?? .none
+    }
+
     func shouldAnimate(_ input: AnimationCheckInput) -> Bool {
-        guard input.karaokeHighlightEnabled,
-              input.snapshot.status == .playing,
-              input.snapshot.positionMs != nil,
-              !input.clockReportedStale,
-              !isWaveSettled,
-              !input.isPendingSeek,
-              !input.isScreenSleeping,
-              !input.reduceMotion,
-              Self.isReadyForCurrentTrack(panel: input.panel, snapshot: input.snapshot),
-              let coordinator = input.coordinator,
-              coordinator.hasAnyWordSpans(),
+        let effectiveEstimate = Self.resolvedEstimate(
+            rawEstimate: input.estimate, snapshotPositionMs: input.snapshot.positionMs
+        )
+        guard input.karaokeHighlightEnabled, input.snapshot.status == .playing, input.snapshot.positionMs != nil,
+              !input.clockReportedStale, !isWaveSettled, !input.isPendingSeek, !input.isScreenSleeping,
+              !input.reduceMotion, Self.isReadyForCurrentTrack(panel: input.panel, snapshot: input.snapshot),
+              let coordinator = input.coordinator, coordinator.hasAnyWordSpans(),
               let documentId = input.panel.currentDocumentId,
-              !input.estimate.isStale,
-              let positionMs = input.estimate.positionMs else {
-            return false
-        }
+              !effectiveEstimate.isStale, let positionMs = effectiveEstimate.positionMs else { return false }
         let context = Self.smoothClockContext(
             snapshot: input.snapshot, coordinator: coordinator, documentId: documentId, isPlaying: true
         )
@@ -284,17 +308,15 @@ extension FloatingLyricsSyncDriver {
             forEstimateMs: positionMs, context: context
         )
         return FloatingKaraokeCursorGuard.needsWaveFrames(
-            coordinator: coordinator,
-            playbackMs: Int64(visualMs.rounded()),
-            visualPositionMs: visualMs,
-            durationMs: input.snapshot.durationMs
+            coordinator: coordinator, playbackMs: Int64(visualMs.rounded()),
+            visualPositionMs: visualMs, durationMs: input.snapshot.durationMs
         )
     }
 
     func resolveFrame(_ input: FrameInput, driverId: UUID) -> FrameOutput {
         let cursorGuard = input.panel.karaokeCursorGuard
         guard let coordinator = input.coordinator else {
-            cursorGuard.setDriverActive(driverId, active: false)
+            setCursorDriverActive(cursorGuard, driverId: driverId, active: false)
             cancelWakeTask()
             clearFrozenPlaybackMs()
             let presentation = FloatingLyricsPresentation.resolve(
@@ -341,9 +363,7 @@ extension FloatingLyricsSyncDriver {
     }
 
     private func resolvePositions(
-        input: FrameInput,
-        coordinator: PlaybackLyricsCoordinator,
-        driverId: UUID
+        input: FrameInput, coordinator: PlaybackLyricsCoordinator, driverId: UUID
     ) -> ResolvedPositions {
         let cursorGuard = input.panel.karaokeCursorGuard
         let snapshot = input.snapshot
@@ -364,7 +384,7 @@ extension FloatingLyricsSyncDriver {
             )
         }
 
-        cursorGuard.setDriverActive(driverId, active: false)
+        setCursorDriverActive(cursorGuard, driverId: driverId, active: false)
         if isPlayingTrack {
             let queryPlaybackMs: Int64?
             if input.rawEstimate.isStale {
@@ -391,16 +411,13 @@ extension FloatingLyricsSyncDriver {
     }
 
     private func resolveAnimatedKaraokePositions(
-        input: FrameInput,
-        coordinator: PlaybackLyricsCoordinator,
-        documentId: UUID,
-        identity: ScheduleIdentity?
+        input: FrameInput, coordinator: PlaybackLyricsCoordinator, documentId: UUID, identity: ScheduleIdentity?
     ) -> ResolvedPositions {
         let cursorGuard = input.panel.karaokeCursorGuard
         let snapshot = input.snapshot
-        let effectiveEstimate: PlaybackEstimate = (input.rawEstimate.positionMs != nil || input.rawEstimate.isStale)
-            ? input.rawEstimate
-            : snapshot.positionMs.map { PlaybackEstimate(positionMs: $0, isExtrapolated: false, isStale: false) } ?? .none
+        let effectiveEstimate = Self.resolvedEstimate(
+            rawEstimate: input.rawEstimate, snapshotPositionMs: snapshot.positionMs
+        )
         let context = Self.smoothClockContext(
             snapshot: snapshot, coordinator: coordinator, documentId: documentId, isPlaying: true
         )
@@ -437,11 +454,11 @@ extension FloatingLyricsSyncDriver {
                     durationMs: ctx.input.snapshot.durationMs
                 )
                 if needsMoreFrames {
-                    cursorGuard.setDriverActive(ctx.driverId, active: true)
+                    setCursorDriverActive(cursorGuard, driverId: ctx.driverId, active: true)
                     cancelWakeTask()
                     if !ctx.input.isAnimatingTimeline, !ctx.input.clockReportedStale { wakeImmediatelyAsync() }
                 } else {
-                    cursorGuard.setDriverActive(ctx.driverId, active: false, allowStaleFreeze: false)
+                    setCursorDriverActive(cursorGuard, driverId: ctx.driverId, active: false, allowStaleFreeze: false)
                     scheduleBoundaryWakeIfNeeded(
                         presentation: ctx.scrollPresentation, currentClockMs: ctx.positions.queryPlaybackMs,
                         identity: identity, canPreWakeKaraoke: true
@@ -449,17 +466,19 @@ extension FloatingLyricsSyncDriver {
                     if ctx.input.isAnimatingTimeline { markWaveSettledAsync() }
                 }
             } else {
-                cursorGuard.setDriverActive(ctx.driverId, active: false, allowStaleFreeze: false)
+                setCursorDriverActive(cursorGuard, driverId: ctx.driverId, active: false, allowStaleFreeze: false)
                 scheduleBoundaryWakeIfNeeded(
                     presentation: ctx.scrollPresentation, currentClockMs: ctx.positions.queryPlaybackMs,
                     identity: identity, canPreWakeKaraoke: false
                 )
             }
         } else if ctx.positions.isPlayingTrack, ctx.input.rawEstimate.isStale {
-            cursorGuard.setDriverActive(ctx.driverId, active: false, allowStaleFreeze: ctx.positions.canAnimateKaraoke)
+            setCursorDriverActive(
+                cursorGuard, driverId: ctx.driverId, active: false, allowStaleFreeze: ctx.positions.canAnimateKaraoke
+            )
             cancelWakeTask()
         } else {
-            cursorGuard.setDriverActive(ctx.driverId, active: false, allowStaleFreeze: false)
+            setCursorDriverActive(cursorGuard, driverId: ctx.driverId, active: false, allowStaleFreeze: false)
             cancelWakeTask()
         }
     }

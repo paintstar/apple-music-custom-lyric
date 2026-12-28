@@ -766,6 +766,96 @@ private func checkAppModelLifecycleAndStorageSwitch() async throws {
     print("PASS 7) AppModel 挂载、删除中阻塞换库、换库重建与退出失效")
 }
 
+// MARK: - 场景 8：macOS SwiftUI confirmationDialog 收起先于按钮 action 的时序与 Esc 宽限作废
+
+@MainActor
+private func checkConfirmationDialogDismissTiming() async throws {
+    let (store, dir) = try makeTempStore(name: "dialog-dismiss-timing")
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let trackFetch = makeTrack(id: "A8001", title: "弹窗时序曲", artist: "原声")
+    let trackEsc = makeTrack(id: "A8002", title: "按Esc取消曲", artist: "原声")
+
+    let service = MemoryFetchService(
+        search: { call in
+            guard call.source == .netease else { throw OnlineLyricsError.noResults }
+            let id: Int64 = call.title == "弹窗时序曲" ? 8001 : 8002
+            return [OnlineLyricsCandidate(
+                source: .netease, songId: id, title: call.title, artists: ["原声"], durationMs: 200_000
+            )]
+        },
+        fetch: { candidate in
+            OnlineLyricsPayload(
+                source: .netease, externalRef: candidate.externalRef,
+                originalLRC: "[00:01.00]时序验证歌词：\(candidate.title)\n[00:05.00]第二行"
+            )
+        }
+    )
+
+    let model = PlaylistBatchLyricsModel(store: store, fetchService: service)
+
+    // 8a. 批量获取：Binding.set(false) 先于「开始获取」action 触发，确认必须生效并成功落库。
+    guard let fetchPreview = await model.computeFetchPreview(tracks: [trackFetch], listTitle: "时序歌单") else {
+        throw CheckError.failed("8a 应生成获取预览")
+    }
+    try expect(model.fetchConfirmation?.id == fetchPreview.id, "预检后应进入弹窗呈现态")
+    model.handleConfirmationDialogDismissed()
+    try expect(model.fetchConfirmation == nil, "弹窗收起后应立即清空呈现态防止重弹")
+    try expect(model.pendingFetchConfirmation?.id == fetchPreview.id, "宽限期内应保留待消费获取令牌")
+    await model.runConfirmedBatchFetch(fetchPreview)
+    try expect(model.pendingFetchConfirmation == nil, "确认消费后应清空待消费令牌")
+    try expect(try await store.document(forTrackKey: trackFetch.trackRef) != nil,
+               "收起先于 action 时，确认获取必须成功落库")
+
+    // 8b. 批量删除：Binding.set(false) 先于「删除」action 触发，确认必须生效并成功解绑删文档。
+    guard let delPreview = await model.computeDeletePreview(tracks: [trackFetch], listTitle: "时序歌单") else {
+        throw CheckError.failed("8b 应生成删除预览")
+    }
+    try expect(model.deleteConfirmation?.id == delPreview.id, "删除预检后应进入弹窗呈现态")
+    model.handleConfirmationDialogDismissed()
+    try expect(model.deleteConfirmation == nil, "删除弹窗收起后应立即清空呈现态")
+    await model.runBatchDelete(delPreview, scope: .all)
+    try expect(model.pendingDeleteConfirmation == nil, "删除确认消费后应清空待消费令牌")
+    try expect(try await store.binding(forTrackKey: trackFetch.trackRef) == nil,
+               "收起先于 action 时，确认删除必须成功解绑")
+
+    // 8c. 显式点击「取消」按钮（先 set(false) 后 cancel*）：立即销毁待消费令牌。
+    guard let explicitCancelPreview = await model.computeFetchPreview(tracks: [trackEsc], listTitle: "时序歌单") else {
+        throw CheckError.failed("8c 应生成获取预览")
+    }
+    model.handleConfirmationDialogDismissed()
+    model.cancelFetchConfirmation(explicitCancelPreview)
+    try expect(model.pendingFetchConfirmation == nil, "显式取消应立即清空待消费令牌")
+    try expect(model.confirmBatchFetch(explicitCancelPreview) == nil, "显式取消后旧预览不可再确认")
+
+    // 8d. 模拟按 Esc / 点击外部取消获取：宽限期到期后自动清理，零网络，旧预览再确认被拒绝。
+    let searchesBeforeEsc = (await service.searchCalls).count
+    guard let escFetchPreview = await model.computeFetchPreview(tracks: [trackEsc], listTitle: "时序歌单") else {
+        throw CheckError.failed("8d 获取应生成预览")
+    }
+    model.handleConfirmationDialogDismissed()
+    try await Task.sleep(nanoseconds: 350_000_000)
+    try expect(model.pendingFetchConfirmation == nil, "宽限期到期后应自动清理未消费获取令牌")
+    try expect(model.confirmBatchFetch(escFetchPreview) == nil, "宽限期过后旧获取预览必须被拒绝")
+    let searchesAfterEsc = (await service.searchCalls).count
+    try expect(searchesAfterEsc == searchesBeforeEsc, "按 Esc 取消获取绝不能触发网络请求")
+
+    // 8e. 模拟按 Esc / 点击外部取消删除：宽限期到期后自动清理，零写库，旧预览再确认被拒绝。
+    let keptDoc = makeDoc(title: "按Esc取消曲", lineText: "受保护歌词")
+    try await bindDoc(keptDoc, to: trackEsc, in: store)
+    guard let escDelPreview = await model.computeDeletePreview(tracks: [trackEsc], listTitle: "时序歌单") else {
+        throw CheckError.failed("8e 删除应生成预览")
+    }
+    model.handleConfirmationDialogDismissed()
+    try await Task.sleep(nanoseconds: 350_000_000)
+    try expect(model.pendingDeleteConfirmation == nil, "宽限期到期后应自动清理未消费删除令牌")
+    try expect(model.confirmBatchDelete(escDelPreview, scope: .all) == nil, "宽限期过后旧删除预览必须被拒绝")
+    try expect(try await store.document(forTrackKey: trackEsc.trackRef)?.id == keptDoc.id,
+               "按 Esc 取消删除绝不能改动本地歌词库")
+
+    print("PASS 8) confirmationDialog 收起先于 action 确认成功 + 显式取消/Esc 宽限作废")
+}
+
 @main
 struct PlaylistBatchLyricsCheck {
     static func main() async {
@@ -781,7 +871,8 @@ struct PlaylistBatchLyricsCheck {
             try await checkCancellationMidRun()
             try await checkBatchDeleteSafetyAndLocks()
             try await checkAppModelLifecycleAndStorageSwitch()
-            print("playlist-batch-lyrics-check：全部 7 组核心场景通过。")
+            try await checkConfirmationDialogDismissTiming()
+            print("playlist-batch-lyrics-check：全部 8 组核心场景通过。")
         } catch {
             fputs("FAIL: \(error)\n", stderr)
             exit(1)

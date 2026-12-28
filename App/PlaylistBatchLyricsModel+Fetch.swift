@@ -62,8 +62,7 @@ extension PlaylistBatchLyricsModel {
             return nil
         }
 
-        fetchConfirmation = nil
-        deleteConfirmation = nil
+        clearAllConfirmationStates()
         banner = nil
         let run = PlaylistBatchRun()
         activeRun = run
@@ -104,7 +103,7 @@ extension PlaylistBatchLyricsModel {
         listTitle: String,
         isPartialList: Bool
     ) -> Task<Void, Never> {
-        deleteConfirmation = nil
+        clearAllConfirmationStates()
         banner = nil
         let run = PlaylistBatchRun()
         activeRun = run

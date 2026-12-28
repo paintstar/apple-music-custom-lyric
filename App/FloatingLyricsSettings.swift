@@ -3,10 +3,9 @@ import ShinAppServices
 
 enum FloatingLyricsSettings {
     static let fontSizePreferenceKey = "floatingLyrics.fontSize"
-    // 保留原文 26 点、注音默认 16 点（与主歌词注音共享字号设置）、译文 17 点的默认视觉与比例。
+    // 保留原文 26 点、注音默认 16 点（与主歌词注音共享字号设置）；译文字号按外观 translationScale 联动。
     static let defaultFontSize = 26.0
     static let defaultPronunciationFontSize = LyricsPronunciationDisplaySettings.defaultFontSize
-    static let defaultTranslationFontSize = 17.0
     static let fontSizeRange: ClosedRange<Double> = 16...56
     static let fontSizeStep = 1.0
     // 字距单独存储，避免把旧版纵向间距偏好误用为字距。

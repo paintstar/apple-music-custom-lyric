@@ -177,7 +177,7 @@ private struct ObservedFloatingLyricsContent: View {
                                 playbackPositionMs: frame.playbackMs)
         }
         .onChange(of: trackDocumentIdentity) { _, _ in
-            cursorGuard.setDriverActive(driverId, active: false)
+            syncDriver.setCursorDriverActive(cursorGuard, driverId: driverId, active: false)
             slotMemory.reset()
             syncDriver.reset()
         }
@@ -188,7 +188,7 @@ private struct ObservedFloatingLyricsContent: View {
         .onChange(of: panel.syncDisplay) { _, _ in syncDriver.clearWaveSettled() }
         .onChange(of: model.pendingSeek != nil) { _, pending in
             if pending {
-                cursorGuard.setDriverActive(driverId, active: false)
+                syncDriver.setCursorDriverActive(cursorGuard, driverId: driverId, active: false)
                 slotMemory.reset()
                 syncDriver.reset()
             } else {
@@ -197,22 +197,22 @@ private struct ObservedFloatingLyricsContent: View {
         }
         .onChange(of: isScreenSleeping) { _, sleeping in
             if sleeping {
-                cursorGuard.setDriverActive(driverId, active: false)
+                syncDriver.setCursorDriverActive(cursorGuard, driverId: driverId, active: false)
                 syncDriver.cancelWakeTask()
             } else {
                 syncDriver.clearWaveSettled()
             }
         }
         .onChange(of: karaokeHighlightEnabled) { _, enabled in
-            if !enabled { cursorGuard.setDriverActive(driverId, active: false) }
+            if !enabled { syncDriver.setCursorDriverActive(cursorGuard, driverId: driverId, active: false) }
             syncDriver.clearWaveSettled()
         }
         .onChange(of: reduceMotion) { _, reduced in
-            if reduced { cursorGuard.setDriverActive(driverId, active: false) }
+            if reduced { syncDriver.setCursorDriverActive(cursorGuard, driverId: driverId, active: false) }
             syncDriver.clearWaveSettled()
         }
         .onDisappear {
-            cursorGuard.setDriverActive(driverId, active: false)
+            syncDriver.setCursorDriverActive(cursorGuard, driverId: driverId, active: false)
             syncDriver.reset()
         }
     }

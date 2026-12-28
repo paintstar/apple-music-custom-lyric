@@ -138,12 +138,12 @@ private struct FloatingLyricsUICheck {
             checkGeometry()
             checkResizeGeometry()
             checkUnlockHover()
+            try await checkDualWindowSyncAndBoundaryWake(store: store, directory: directory)
         }
         try await checkWindowAndLifecycle(store: store, directory: directory, fixture: fixture,
                                           defaults: defaults, typographyOnly: typographyOnly)
         if !typographyOnly {
             try await checkCornerCompanionKaraokeAndLockedBackdrop(store: store, directory: directory)
-            try await checkDualWindowSyncAndBoundaryWake(store: store, directory: directory)
         }
     }
 
@@ -992,8 +992,9 @@ private struct FloatingLyricsUICheck {
     ) async throws {
         try await checkShortGapDualWindowParity(store: store, directory: directory)
         checkSharedCursorGuardMultiDriverLifecycle()
+        try await checkActiveKaraokeFloatingCloseCleanup(store: store, directory: directory)
         try await checkPlainLRCSyncDriverAndRealFloatingWake(store: store, directory: directory)
-        print("PASS 双窗同步回归：<3s 短间隙同步切句、共享平滑时钟多驱动零相位差与停帧复位、普通 LRC 插值精确边界切行及主窗隔离")
+        print("PASS 双窗同步回归：<3s 短间隙同步切句、共享平滑时钟多驱动零相位差与关闭/停帧复位、普通 LRC 插值精确边界切行及主窗隔离")
     }
 
     @MainActor private static func checkShortGapDualWindowParity(
@@ -1235,6 +1236,90 @@ private struct FloatingLyricsUICheck {
         precondition(sharedGuard.activeDriverCount == 1)
         scrollView.prepareForRemoval()
         precondition(sharedGuard.activeDriverCount == 0, "LyricsScrollView.prepareForRemoval 必须释放共享时钟驱动计数")
+
+        // 6. FloatingLyricsSyncDriver 未走 onDisappear/reset 直接析构时，isolated deinit 必须兜底释放驱动并复位时钟
+        do {
+            var ephemeralDriver: FloatingLyricsSyncDriver? = FloatingLyricsSyncDriver()
+            let ephemeralId = UUID()
+            _ = sharedGuard.step(
+                estimate: PlaybackEstimate(positionMs: 11_000, isExtrapolated: true, isStale: false),
+                preciseNowMonotonicMs: 700.0, context: ctx
+            )
+            ephemeralDriver?.setCursorDriverActive(sharedGuard, driverId: ephemeralId, active: true)
+            precondition(sharedGuard.activeDriverCount == 1 && sharedGuard.lastValidVisualPositionMs == 11_000.0)
+            ephemeralDriver = nil
+            precondition(sharedGuard.activeDriverCount == 0 && sharedGuard.lastValidVisualPositionMs == nil,
+                         "FloatingLyricsSyncDriver.deinit 必须兜底注销活跃驱动并复位共享平滑时钟")
+        }
+    }
+
+    @MainActor private static func checkActiveKaraokeFloatingCloseCleanup(
+        store: GRDBLyricsStore, directory: URL
+    ) async throws {
+        let activeLine = LyricLine(
+            startMs: 1_000, text: "Lantern river morning starlight", endMs: 8_000,
+            wordSpans: [
+                LyricWordSpan(utf16Location: 0, utf16Length: 7, startMs: 1_000, endMs: 2_600),
+                LyricWordSpan(utf16Location: 8, utf16Length: 5, startMs: 2_600, endMs: 4_200),
+                LyricWordSpan(utf16Location: 14, utf16Length: 7, startMs: 4_200, endMs: 6_000),
+                LyricWordSpan(utf16Location: 22, utf16Length: 9, startMs: 6_000, endMs: 7_800)
+            ]
+        )
+        let doc = LyricDocument(sourceLanguage: "en", lines: [activeLine])
+        let trackKey = SongBinding.trackKey(persistentID: "A00000000000009C")
+        try await store.save(document: doc, binding: SongBinding(persistentID: "A00000000000009C", lyricDocumentId: doc.id))
+
+        let playingSnap = PlaybackSnapshot(
+            trackEpoch: 51, title: "原创逐字活跃态关闭清理", positionMs: 1_200, durationMs: 20_000,
+            status: .playing, seq: 1, sessionEpoch: 1, trackRef: trackKey,
+            sampledAtMonotonicMs: AppModel.monotonicNowMs()
+        )
+        let player = FloatingCheckController(playingSnap)
+        let model = AppModel(isMock: true, controller: player, searchService: nil, makeLyricsDatabase: {
+            LyricsDatabase.Database(store: store, locationDescription: "逐字活跃关闭检查库", directory: directory)
+        })
+        await model.start()
+        try await eventually("逐字活跃关闭检查文档应加载就绪") { model.lyricsPanel?.currentDocumentId == doc.id }
+        guard let panel = model.lyricsPanel, let coordinator = model.lyricsCoordinator else {
+            preconditionFailure("逐字活跃关闭检查缺少面板或协调器")
+        }
+
+        // 顺带校验 shouldAnimate 在 estimate == .none 但 snapshot.positionMs 非空时与 resolveAnimatedKaraokePositions 兜底一致
+        let fallbackProbe = FloatingLyricsSyncDriver()
+        let shouldAnimWithFallback = fallbackProbe.shouldAnimate(FloatingLyricsSyncDriver.AnimationCheckInput(
+            snapshot: playingSnap, isPendingSeek: false, panel: panel, coordinator: coordinator,
+            estimate: .none, karaokeHighlightEnabled: true, reduceMotion: false,
+            isScreenSleeping: false, clockReportedStale: false
+        ))
+        precondition(shouldAnimWithFallback, "estimate == .none 且 snapshot.positionMs 有效时 shouldAnimate 应使用同一兜底位置")
+
+        let suite = "ShinApple.FloatingCheck.ActiveKaraokeClose.\(UUID().uuidString)"
+        let isolatedDefaults = UserDefaults(suiteName: suite)!
+        defer { isolatedDefaults.removePersistentDomain(forName: suite) }
+        isolatedDefaults.set(true, forKey: FloatingLyricsSettings.karaokeHighlightEnabledKey)
+        let visible = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1_280, height: 800)
+        let controller = FloatingLyricsWindowController(defaults: isolatedDefaults, visibleFrames: { [visible] })
+        defer { controller.close() }
+        controller.show(model: model)
+
+        // 刷新一条最新单调时钟 playing 快照确保未过期，等待浮窗真正进入逐字激活态
+        player.publish(PlaybackSnapshot(
+            trackEpoch: 51, title: "原创逐字活跃态关闭清理", positionMs: 1_400, durationMs: 20_000,
+            status: .playing, seq: 2, sessionEpoch: 1, trackRef: trackKey,
+            sampledAtMonotonicMs: AppModel.monotonicNowMs()
+        ))
+        try await eventually("逐字歌词播放激活态下共享平滑时钟应登记活跃悬浮驱动") {
+            controller.window?.contentView?.layoutSubtreeIfNeeded()
+            return panel.karaokeCursorGuard.activeDriverCount >= 1
+                && panel.karaokeCursorGuard.lastValidVisualPositionMs != nil
+        }
+
+        // 直接关闭浮窗（先 orderOut 再 contentView = nil），断言驱动计数归零且共享平滑时钟已安全复位
+        controller.close()
+        try await eventually("逐字激活态直接 close 浮窗后必须释放活跃驱动并复位共享平滑时钟") {
+            panel.karaokeCursorGuard.activeDriverCount == 0
+                && panel.karaokeCursorGuard.lastValidVisualPositionMs == nil
+        }
     }
 
     @MainActor private static func checkPlainLRCSyncDriverAndRealFloatingWake(

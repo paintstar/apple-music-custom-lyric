@@ -37,8 +37,7 @@ extension PlaylistBatchLyricsModel {
         prepareDeleteGeneration += 1
         let generation = prepareDeleteGeneration
         prepareDeleteTask?.cancel()
-        fetchConfirmation = nil
-        deleteConfirmation = nil
+        clearAllConfirmationStates()
         banner = nil
         phase = .preparingDelete
 
@@ -72,11 +71,18 @@ extension PlaylistBatchLyricsModel {
     }
 
     func cancelDeleteConfirmation(_ expected: BatchDeletePreview? = nil) {
-        if let expected, deleteConfirmation?.id != expected.id { return }
+        if let expected,
+           deleteConfirmation?.id != expected.id,
+           pendingDeleteConfirmation?.id != expected.id {
+            return
+        }
         prepareDeleteGeneration += 1
         prepareDeleteTask?.cancel()
         prepareDeleteTask = nil
+        confirmationDismissTask?.cancel()
+        confirmationDismissTask = nil
         deleteConfirmation = nil
+        pendingDeleteConfirmation = nil
         if case .preparingDelete = phase { phase = .idle }
     }
 
@@ -86,11 +92,11 @@ extension PlaylistBatchLyricsModel {
         scope: BatchDeleteScope
     ) -> Task<Void, Never>? {
         guard !isInvalidated, !isSuspended, !isBusy,
-              let preview = confirmed ?? deleteConfirmation,
-              deleteConfirmation?.id == preview.id,
+              let preview = confirmed ?? pendingDeleteConfirmation ?? deleteConfirmation,
+              pendingDeleteConfirmation?.id == preview.id,
               canDeleteAssociations?() ?? true else { return nil }
         let targets = preview.targets(for: scope)
-        deleteConfirmation = nil
+        clearAllConfirmationStates()
         guard !targets.isEmpty else { return nil }
         guard beginDeletionLock?() ?? true else {
             banner = BatchBanner(tone: .warning, text: "已有其他歌词删除操作正在进行，请稍候再试。")
@@ -152,7 +158,9 @@ extension PlaylistBatchLyricsModel {
                 targets: targets, listTitle: listTitle, isPartialList: isPartialList,
                 referencesByDoc: index.trackKeysByDocId
             )
+            clearAllConfirmationStates()
             deleteConfirmation = preview
+            pendingDeleteConfirmation = preview
             return preview
         } catch {
             guard !isInvalidated, prepareDeleteGeneration == generation, !(error is CancellationError) else {
