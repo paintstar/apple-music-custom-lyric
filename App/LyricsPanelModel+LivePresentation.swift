@@ -298,7 +298,7 @@ extension LyricsPanelModel {
         }
         guard let wakeTarget else { return }
 
-        let rawWaitMs = wakeTarget.ms - currentClockMs
+        let rawWaitMs = (wakeTarget.ms - currentClockMs) + max(0, live.estimate.outputLatencyHoldMs)
         let clampedWaitMs = min(
             max(rawWaitMs, Self.minimumLiveScheduleDelayMs),
             Self.maximumLiveScheduleDelayMs

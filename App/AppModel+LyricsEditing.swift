@@ -75,7 +75,7 @@ extension AppModel {
             },
             currentPositionMs: { [weak self] in
                 guard let self, self.hasActiveTapSyncTrack else { return nil }
-                return self.estimatedPositionMs(nowMonotonicMs: AppModel.monotonicNowMs()).positionMs
+                return self.lyricsEstimatedPositionMs(nowMonotonicMs: AppModel.monotonicNowMs()).positionMs
             },
             currentDurationMs: { [weak self] in
                 guard let self, self.hasActiveTapSyncTrack else { return nil }

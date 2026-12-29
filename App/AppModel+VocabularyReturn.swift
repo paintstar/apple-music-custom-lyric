@@ -67,9 +67,10 @@ extension AppModel {
     func evaluateVocabularyAutoPauseIfNeeded(for snapshot: PlaybackSnapshot) {
         guard !isTerminating, pendingSeek == nil, !isChangingTrack else { return }
         let nowMs = Self.monotonicNowMs()
-        let estimate = estimatedPositionMs(nowMonotonicMs: nowMs)
+        let syncedSnapshot = lyricsSynchronizedSnapshot(for: snapshot)
+        let estimate = lyricsEstimatedPositionMs(nowMonotonicMs: nowMs)
         let action = vocabularyAutoPause.evaluate(
-            snapshot: snapshot,
+            snapshot: syncedSnapshot,
             estimatedPositionMs: estimate.positionMs,
             isStale: estimate.isStale,
             nowMonotonicMs: nowMs

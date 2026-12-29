@@ -34,7 +34,9 @@ final class AppModel: ObservableObject {
     }()
     lazy var playbackMenuState = PlaybackMenuState(model: self)
     /// 仅 Mock 模式提供目录搜索，真实模式播放来自「音乐」App。
-    private let searchService: CatalogSearchService?
+    let searchService: CatalogSearchService?
+    let audioOutputLatencyProvider: any AudioOutputLatencyProviding
+    var lyricsLatencyCompensator = LyricsAudioLatencyCompensator()
 
     @Published private(set) var setup: SetupState = .loading
     @Published private(set) var snapshot: PlaybackSnapshot = PlaybackSnapshot()
@@ -52,11 +54,11 @@ final class AppModel: ObservableObject {
             scheduleSearch()
         }
     }
-    @Published private(set) var results: [SongSummary] = []
-    @Published private(set) var isSearching = false
-    @Published private(set) var searchMessage: String?
+    @Published var results: [SongSummary] = []
+    @Published var isSearching = false
+    @Published var searchMessage: String?
     /// 最近一次成功搜索是否「零结果」（区别于搜索失败/尚未搜索；供列表空态区分文案）。
-    @Published private(set) var lastSearchHadNoResults = false
+    @Published var lastSearchHadNoResults = false
     /// 用户明确选定、正在装载/播放的曲目（“点过什么”只是请求，快照才是结果）。
     @Published private(set) var selectedSong: SongSummary?
     /// 播放侧一次性状态消息。setter 为 internal：保存位置切换扩展
@@ -135,10 +137,10 @@ final class AppModel: ObservableObject {
     var transportSequence = 0
     var transportTask: Task<Void, Never>?
     var waitingForTransportChange: PlaybackSnapshot?
-    private var searchTask: Task<Void, Never>?
+    var searchTask: Task<Void, Never>?
     /// 请求序号：丢弃过期的搜索响应。
-    private var searchSequence = 0
-    private var debounceTask: Task<Void, Never>?
+    var searchSequence = 0
+    var debounceTask: Task<Void, Never>?
     var playbackTasks: [UUID: Task<Void, Never>] = [:]
     private var lyricsRefreshTask: Task<Void, Never>?
     /// 当前歌词库的文件变更订阅；换库扩展安装，退出或释放时取消。
@@ -162,12 +164,14 @@ final class AppModel: ObservableObject {
         makeLyricsDatabase: (@MainActor () async throws -> LyricsDatabase.Database)? = nil,
         audioLinkImporter: (any AudioLinkImporting)? = nil,
         drivesMockClock: Bool = false,
-        cacheLocation: MusicLibraryCacheLocation.ResolvedLocation? = nil
+        cacheLocation: MusicLibraryCacheLocation.ResolvedLocation? = nil,
+        audioOutputLatencyProvider: (any AudioOutputLatencyProviding)? = nil
     ) {
         self.isMock = isMock
         self.drivesMockClock = drivesMockClock
         self.controller = controller
         self.searchService = searchService
+        self.audioOutputLatencyProvider = audioOutputLatencyProvider ?? ZeroAudioOutputLatencyProvider()
         let cacheBundle = Self.makeLibraryCacheBundle(
             isMock: isMock, controller: controller, resolved: cacheLocation,
             isolatesDiskCacheForTest: cacheLocation == nil
@@ -183,6 +187,7 @@ final class AppModel: ObservableObject {
     }
 
     deinit {
+        audioOutputLatencyProvider.stop()
         subscription?.cancel(); startupTask?.cancel(); mockClockTask?.cancel(); mockClockTask = nil
         searchTask?.cancel(); debounceTask?.cancel(); transportTask?.cancel()
         playbackTasks.values.forEach { $0.cancel() }
@@ -230,7 +235,10 @@ final class AppModel: ObservableObject {
         if restartingClock || !sameSession || snapshot.trackKey != self.snapshot.trackKey {
             playbackClock = InterpolatedPlaybackClock()
         }
-        if restartingClock || !alreadyApplied { playbackClock.apply(sample: Self.playbackSample(snapshot)) }
+        if restartingClock || !alreadyApplied {
+            playbackClock.apply(sample: Self.playbackSample(snapshot))
+            lyricsLatencyCompensator.observe(snapshot: snapshot)
+        }
         guard !alreadyApplied else { return }
         if let expected = waitingForTransportChange, Self.didConfirmTransportChange(from: expected, to: snapshot) {
             waitingForTransportChange = nil
@@ -248,10 +256,11 @@ final class AppModel: ObservableObject {
         musicLibraryBrowser.reconcilePlaybackSnapshot(snapshot)
         artworkStore.handleTrackChange(snapshot, controller: controller)
         applyAutomationState(snapshot: snapshot)
-        lyricsCoordinator?.update(snapshot: snapshot)
+        let lyricsSnapshot = lyricsSynchronizedSnapshot(for: snapshot)
+        lyricsCoordinator?.update(snapshot: lyricsSnapshot)
         lyricsPanel?.refreshLivePresentation()
         handleLyricsTrackChange(snapshot)
-        evaluateABLoopIfNeeded(for: snapshot)
+        evaluateABLoopIfNeeded(for: lyricsSnapshot)
         evaluateVocabularyAutoPauseIfNeeded(for: snapshot)
     }
 
@@ -263,62 +272,6 @@ final class AppModel: ObservableObject {
             setup = .automationDenied
         } else if snapshot.errorCode == nil, case .automationDenied = setup {
             setup = .ready
-        }
-    }
-
-    // MARK: - 搜索（防抖 + 序号防旧覆盖新；仅 Mock 模式）
-
-    private func scheduleSearch() {
-        guard !isTerminating, searchService != nil else { return }
-        debounceTask?.cancel()
-        let query = searchText
-        guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            searchSequence += 1
-            results = []
-            searchMessage = nil
-            lastSearchHadNoResults = false
-            isSearching = false
-            return
-        }
-        debounceTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 300_000_000) // 300ms 防抖
-            guard !Task.isCancelled else { return }
-            await self?.runSearch(query: query)
-        }
-    }
-
-    private func runSearch(query: String) async {
-        guard let searchService else { return }
-        searchSequence += 1
-        let sequence = searchSequence
-        isSearching = true
-        searchMessage = nil
-        lastSearchHadNoResults = false
-        defer {
-            if sequence == searchSequence {
-                isSearching = false
-            }
-        }
-        do {
-            let found = try await searchService.searchSongs(term: query, limit: 25)
-            // 旧响应不得覆盖新结果。
-            guard sequence == searchSequence, !Task.isCancelled else { return }
-            results = found
-            lastSearchHadNoResults = found.isEmpty
-            if found.isEmpty {
-                searchMessage = "没有找到相关歌曲。"
-            }
-        } catch let error as CatalogSearchError {
-            guard sequence == searchSequence else { return }
-            if case .emptyTerm = error {
-                results = []
-            } else {
-                searchMessage = searchErrorText(error)
-            }
-        } catch is CancellationError {
-        } catch {
-            guard sequence == searchSequence else { return }
-            searchMessage = "搜索失败：\(String(describing: error))"
         }
     }
 
@@ -354,34 +307,62 @@ final class AppModel: ObservableObject {
         let sequence = seekSequence
         let target = min(max(ms, 0), max(current.durationMs ?? ms, 0))
         pendingSeek = SeekPresentation(sequence: sequence, positionMs: target, expected: expected)
+        lyricsLatencyCompensator.recordExplicitSeek(
+            toMs: target, trackKey: expected.trackKey,
+            trackEpoch: expected.trackEpoch, sessionEpoch: expected.sessionEpoch
+        )
         lyricsPanel?.refreshLivePresentation()
         playbackMessage = nil
         launchPlaybackTask { [weak self] in
-            guard let self else { return }
-            defer {
-                if self.pendingSeek?.sequence == sequence { self.pendingSeek = nil; self.lyricsPanel?.refreshLivePresentation() }
+            await self?.performSeek(sequence: sequence, target: target, expected: expected)
+        }
+    }
+
+    private func performSeek(sequence: Int, target: Int64, expected: PlaybackSnapshot) async {
+        defer {
+            if pendingSeek?.sequence == sequence { pendingSeek = nil; lyricsPanel?.refreshLivePresentation() }
+        }
+        guard !isChangingTrack, sequence == seekSequence, isCurrentTrack(expected),
+              Self.canSeek(controller.snapshot(), isMock: isMock) else {
+            if sequence == seekSequence {
+                lyricsLatencyCompensator.clearPendingExplicitSeek(
+                    currentRawPositionMs: controller.snapshot().positionMs,
+                    outputLatencyMs: currentAudioOutputLatencyMs
+                )
             }
-            guard !self.isChangingTrack, sequence == self.seekSequence, self.isCurrentTrack(expected),
-                  Self.canSeek(self.controller.snapshot(), isMock: self.isMock) else { return }
-            let beforeCommand = self.controller.snapshot()
-            do {
-                try await self.controller.seek(positionMs: target, expected: expected)
-                guard sequence == self.seekSequence, self.isCurrentTrack(expected) else { return }
-                let confirmed = self.controller.snapshot()
-                guard confirmed.seq > beforeCommand.seq || (self.isMock && confirmed.seq == 0) else {
-                    self.playbackMessage = "跳转后尚未读到新的播放位置。"
-                    return
-                }
-                // 命令读回同一位置也需重新计时；订阅可能已处理过这条权威快照。
-                self.applySnapshot(confirmed, restartingClock: true)
-                self.resumeLyricsAfterSeek(confirmed)
-            } catch let error as PlaybackError {
-                guard sequence == self.seekSequence, self.isCurrentTrack(expected) else { return }
-                self.handlePlaybackError(error)
-            } catch {
-                guard !(error is CancellationError), sequence == self.seekSequence, self.isCurrentTrack(expected) else { return }
-                self.playbackMessage = "跳转失败：\(String(describing: error))"
+            return
+        }
+        let beforeCommand = controller.snapshot()
+        do {
+            try await controller.seek(positionMs: target, expected: expected)
+            guard sequence == seekSequence, isCurrentTrack(expected) else { return }
+            let confirmed = controller.snapshot()
+            guard confirmed.seq > beforeCommand.seq || (isMock && confirmed.seq == 0) else {
+                lyricsLatencyCompensator.clearPendingExplicitSeek(
+                    currentRawPositionMs: confirmed.positionMs,
+                    outputLatencyMs: currentAudioOutputLatencyMs
+                )
+                playbackMessage = "跳转后尚未读到新的播放位置。"
+                return
             }
+            // 命令读回同一位置也需重新计时；订阅可能已处理过这条权威快照。
+            applySnapshot(confirmed, restartingClock: true)
+            resumeLyricsAfterSeek(confirmed)
+        } catch let error as PlaybackError {
+            guard sequence == seekSequence, isCurrentTrack(expected) else { return }
+            lyricsLatencyCompensator.clearPendingExplicitSeek(
+                currentRawPositionMs: controller.snapshot().positionMs,
+                outputLatencyMs: currentAudioOutputLatencyMs
+            )
+            handlePlaybackError(error)
+        } catch {
+            guard sequence == seekSequence, isCurrentTrack(expected) else { return }
+            lyricsLatencyCompensator.clearPendingExplicitSeek(
+                currentRawPositionMs: controller.snapshot().positionMs,
+                outputLatencyMs: currentAudioOutputLatencyMs
+            )
+            guard !(error is CancellationError) else { return }
+            playbackMessage = "跳转失败：\(String(describing: error))"
         }
     }
 
@@ -475,6 +456,7 @@ extension AppModel {
     func prepareForTermination() {
         guard !isTerminating else { return }
         isTerminating = true
+        audioOutputLatencyProvider.stop()
         subscription?.cancel(); subscription = nil
         startupTask?.cancel(); mockClockTask?.cancel(); mockClockTask = nil
         searchSequence += 1; seekSequence += 1; transportSequence += 1

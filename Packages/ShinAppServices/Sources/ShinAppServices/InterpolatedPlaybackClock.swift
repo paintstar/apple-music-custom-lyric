@@ -38,13 +38,29 @@ public struct PlaybackEstimate: Equatable, Sendable {
     public var isExtrapolated: Bool
     /// 陈旧标记：外推已到上限，或连续无进展已冻结估计。
     public var isStale: Bool
+    /// 音频输出延迟缓冲等待期剩余毫秒数（`> 0` 表示正处于缓冲区填充等待，位置暂锁于起始下界）。
+    public var outputLatencyHoldMs: Int64
 
-    public static let none = PlaybackEstimate(positionMs: nil, isExtrapolated: false, isStale: false)
+    /// 是否处于音频输出延迟缓冲等待期。
+    public var isHoldingOutputLatency: Bool { outputLatencyHoldMs > 0 }
 
-    public init(positionMs: Int64?, isExtrapolated: Bool, isStale: Bool) {
+    public static let none = PlaybackEstimate(
+        positionMs: nil,
+        isExtrapolated: false,
+        isStale: false,
+        outputLatencyHoldMs: 0
+    )
+
+    public init(
+        positionMs: Int64?,
+        isExtrapolated: Bool,
+        isStale: Bool,
+        outputLatencyHoldMs: Int64 = 0
+    ) {
         self.positionMs = positionMs
         self.isExtrapolated = isExtrapolated
         self.isStale = isStale
+        self.outputLatencyHoldMs = outputLatencyHoldMs
     }
 }
 

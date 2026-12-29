@@ -307,6 +307,7 @@ private struct ObservedLyricsPanelView: View {
                 isPlaying: isCurrentTrackPlaying && !panel.isAutoScrollSuspended,
                 karaokeHighlightEnabled: karaokeHighlightEnabled,
                 karaokePosition: { playbackPosition(allowWhenAutoScrollSuspended: true) },
+                karaokeEstimate: { playbackEstimate(allowWhenAutoScrollSuspended: true) },
                 wordProgressesForLine: { lineId, pos in model.lyricsCoordinator?.wordProgresses(forLineId: lineId, atPlaybackMs: pos) },
                 karaokeIsPlaying: isCurrentTrackPlaying,
                 trackEpoch: model.snapshot.trackEpoch,
@@ -334,10 +335,26 @@ private struct ObservedLyricsPanelView: View {
               model.pendingSeek == nil, let position = model.snapshot.positionMs else { return nil }
         switch model.snapshot.status {
         case .playing:
-            let estimate = model.estimatedPositionMs(nowMonotonicMs: AppModel.monotonicNowMs())
+            let estimate = model.lyricsEstimatedPositionMs(nowMonotonicMs: AppModel.monotonicNowMs())
             return estimate.isStale ? nil : estimate.positionMs
-        case .paused: return position
+        case .paused:
+            return model.lyricsSynchronizedSnapshot(for: model.snapshot).positionMs ?? position
         default: return nil
+        }
+    }
+
+    private func playbackEstimate(allowWhenAutoScrollSuspended: Bool) -> PlaybackEstimate {
+        guard !panel.isTransitioning, allowWhenAutoScrollSuspended || !panel.isAutoScrollSuspended,
+              panel.displayedTrackKey == model.snapshot.trackKey, panel.displayedTrackEpoch == model.snapshot.trackEpoch,
+              model.pendingSeek == nil, let position = model.snapshot.positionMs else { return .none }
+        switch model.snapshot.status {
+        case .playing:
+            return model.lyricsEstimatedPositionMs(nowMonotonicMs: AppModel.monotonicNowMs())
+        case .paused:
+            let synced = model.lyricsSynchronizedSnapshot(for: model.snapshot).positionMs ?? position
+            return PlaybackEstimate(positionMs: synced, isExtrapolated: false, isStale: false)
+        default:
+            return .none
         }
     }
 
@@ -384,112 +401,5 @@ private struct ObservedLyricsPanelView: View {
         let texts = document.lines.map { $0.text.isEmpty ? "（空行）" : $0.text }
         let prefix = texts.prefix(limit).joined(separator: "\n")
         return texts.count > limit ? prefix + "\n……其余 \(texts.count - limit) 行略" : prefix
-    }
-}
-
-private struct ABLoopStatusBanner: View {
-    @ObservedObject var panel: LyricsPanelModel
-
-    var body: some View {
-        if let loop = panel.activeABLoop {
-            let isSingle = loop.startLineId == loop.endLineId
-            let summary = isSingle
-                ? "🔁 单句循环中：\(Self.snippet(loop.startLineText)) · 点击退出"
-                : "🔁 AB 复读中：\(Self.snippet(loop.startLineText)) → \(Self.snippet(loop.endLineText)) · 点击退出"
-            pillButton(text: summary, tint: Color.appleMusicPink.opacity(0.84), help: "点击退出单句或 AB 循环复读")
-        } else if panel.pendingLoopAnchorLineId != nil {
-            pillButton(
-                text: "📍 已设起点 A · 请右键目标行设终点 B（点击取消）",
-                tint: Color.orange.opacity(0.78),
-                help: "点击取消待定的 AB 复读起点 A"
-            )
-        }
-    }
-
-    private func pillButton(text: String, tint: Color, help: String) -> some View {
-        Button {
-            panel.clearABLoop()
-        } label: {
-            Text(text)
-                .font(.caption.weight(.medium))
-                .foregroundStyle(.white)
-                .lineLimit(2)
-                .multilineTextAlignment(.leading)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(tint, in: RoundedRectangle(cornerRadius: 12))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 12)
-                        .strokeBorder(Color.white.opacity(0.24), lineWidth: 0.75)
-                }
-        }
-        .buttonStyle(.plain)
-        .help(help)
-        .accessibilityLabel(text)
-    }
-
-    private static func snippet(_ text: String) -> String {
-        let singleLine = text
-            .components(separatedBy: .newlines)
-            .first?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard !singleLine.isEmpty else { return "当前句" }
-        return singleLine.count <= 14 ? singleLine : String(singleLine.prefix(14)) + "…"
-    }
-}
-
-/// 无时间轴歌词顶部的轻量行动引导条：支持直达空格打轴与补全译文 / 注音。
-private struct UntimedLyricsActionBanner: View {
-    let document: LyricDocument
-    let canTapSync: Bool
-    let canAIStudy: Bool
-    let onTapSync: () -> Void
-    let onAIStudy: (AIStudyPreviewModel.TaskOption) -> Void
-
-    private var hasMissingTranslations: Bool {
-        !AIStudyWorkflowService.missingLineIDs(
-            for: document,
-            task: .translation(targetLanguage: LyricsSyncConstants.translationLanguage)
-        ).isEmpty
-    }
-
-    private var hasMissingPronunciations: Bool {
-        !AIStudyWorkflowService.missingLineIDs(for: document, task: .pronunciation(.romaji)).isEmpty
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("当前歌词暂无时间轴（共 \(document.lines.count) 行），无法随播放滚动高亮")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            HStack(spacing: 8) {
-                Button("空格打轴") {
-                    onTapSync()
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .disabled(!canTapSync)
-                if hasMissingTranslations {
-                    Button("AI 生成译文") {
-                        onAIStudy(.translation)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(!canAIStudy)
-                } else if hasMissingPronunciations {
-                    Button("AI 生成注音") {
-                        onAIStudy(.pronunciation)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(!canAIStudy)
-                }
-                Spacer(minLength: 0)
-            }
-        }
-        .padding(10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
     }
 }

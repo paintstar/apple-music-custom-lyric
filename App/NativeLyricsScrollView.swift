@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import ShinAppleKit
+import ShinAppServices
 import ShinLyricsEngine
 import QuartzCore
 
@@ -32,6 +33,7 @@ struct NativeLyricsScrollView: NSViewRepresentable {
     var karaokeHighlightEnabled = FloatingLyricsSettings.defaultKaraokeHighlightEnabled
     var karaokeCursorGuard: FloatingKaraokeCursorGuard?
     var karaokePosition: (() -> Int64?)?
+    var karaokeEstimate: (() -> PlaybackEstimate)?
     var wordProgressesForLine: ((UUID, Int64) -> [LyricsWordProgress]?)?
     var karaokeIsPlaying = false
     var karaokeWakeCount: UInt64 = 0

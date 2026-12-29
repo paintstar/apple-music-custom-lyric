@@ -49,9 +49,11 @@ extension LyricsScrollView {
 
         let preciseNowMs = AppModel.preciseMonotonicNowMs()
         let nowMs = Int64(preciseNowMs)
-        let rawPositionMs = value.karaokePosition?()
         let isContinuousPlaying = value.karaokeIsPlaying && !value.reduceMotion
-        let isTransientStale = rawPositionMs == nil && value.karaokeIsPlaying
+        let (estimate, isTransientStale) = resolveKaraokeEstimate(
+            for: value,
+            isContinuousPlaying: isContinuousPlaying
+        )
         let resolvedTrackKey = value.canonicalTrackKey.isEmpty ? value.interactionIdentity : value.canonicalTrackKey
         let smoothContext = KaraokeSmoothClock.Context(
             isPlaying: isContinuousPlaying,
@@ -60,19 +62,6 @@ extension LyricsScrollView {
             documentId: value.document.id,
             userDelayMs: value.userDelayMs
         )
-
-        let estimate: PlaybackEstimate
-        if let rawPositionMs {
-            estimate = PlaybackEstimate(
-                positionMs: rawPositionMs,
-                isExtrapolated: isContinuousPlaying,
-                isStale: false
-            )
-        } else if isTransientStale {
-            estimate = PlaybackEstimate(positionMs: nil, isExtrapolated: false, isStale: true)
-        } else {
-            estimate = .none
-        }
 
         // 播放期间短暂 estimate.isStale 时冻结在最后有效视觉位置，不清空闪白/闪暗。
         let visualPositionMs = karaokeCursorGuard.step(
@@ -186,6 +175,28 @@ extension LyricsScrollView {
             lineIds: value.currentLineIds, focusDistance: focusDistance,
             karaokeScrollAnchor: followsKaraoke ? value.request?.lineId : nil
         )
+    }
+
+    private func resolveKaraokeEstimate(
+        for value: NativeLyricsScrollView,
+        isContinuousPlaying: Bool
+    ) -> (PlaybackEstimate, Bool) {
+        if let estimateProvider = value.karaokeEstimate {
+            let estimate = estimateProvider()
+            return (estimate, estimate.isStale && value.karaokeIsPlaying)
+        }
+        let rawPositionMs = value.karaokePosition?()
+        let isTransientStale = rawPositionMs == nil && value.karaokeIsPlaying
+        if let rawPositionMs {
+            return (
+                PlaybackEstimate(positionMs: rawPositionMs, isExtrapolated: isContinuousPlaying, isStale: false),
+                false
+            )
+        }
+        if isTransientStale {
+            return (PlaybackEstimate(positionMs: nil, isExtrapolated: false, isStale: true), true)
+        }
+        return (.none, false)
     }
 
     private func clearKaraokeOverlaysAndInvalidate() {

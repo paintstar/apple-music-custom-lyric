@@ -18,8 +18,10 @@ private final class FloatingCheckController: PlaybackController, @unchecked Send
     private let lock = NSLock()
     private var current: PlaybackSnapshot
     private var handlers: [UUID: @Sendable (PlaybackSnapshot) -> Void] = [:]
+    private var seekHandler: (@Sendable (Int64) -> Void)?
     init(_ current: PlaybackSnapshot) { self.current = current }
     var subscriberCount: Int { lock.withLock { handlers.count } }
+    func setSeekHandler(_ handler: (@Sendable (Int64) -> Void)?) { lock.withLock { seekHandler = handler } }
     func snapshot() -> PlaybackSnapshot { lock.withLock { current } }
     func subscribe(_ handler: @escaping @Sendable (PlaybackSnapshot) -> Void) -> PlaybackSubscriptionHandle {
         let id = UUID()
@@ -37,8 +39,19 @@ private final class FloatingCheckController: PlaybackController, @unchecked Send
     func pause() async throws {}
     func next() async throws {}
     func previous() async throws {}
-    func seek(positionMs: Int64) async throws {}
-    func dispose() { lock.withLock { handlers.removeAll() } }
+    func seek(positionMs: Int64) async throws {
+        let handler = lock.withLock { seekHandler }
+        handler?(positionMs)
+    }
+    func dispose() { lock.withLock { handlers.removeAll(); seekHandler = nil } }
+}
+
+private final class MutableOutputLatencyProvider: AudioOutputLatencyProviding, @unchecked Sendable {
+    private let lock = NSLock()
+    private var latencyMs: Int64
+    init(_ initialMs: Int64) { self.latencyMs = initialMs }
+    var currentOutputLatencyMs: Int64 { lock.withLock { latencyMs } }
+    func setLatencyMs(_ newMs: Int64) { lock.withLock { latencyMs = newMs } }
 }
 
 private struct FloatingFixture {
@@ -139,6 +152,7 @@ private struct FloatingLyricsUICheck {
             checkResizeGeometry()
             checkUnlockHover()
             try await checkDualWindowSyncAndBoundaryWake(store: store, directory: directory)
+            try await checkAudioOutputLatencyCompensation(store: store, directory: directory)
         }
         try await checkWindowAndLifecycle(store: store, directory: directory, fixture: fixture,
                                           defaults: defaults, typographyOnly: typographyOnly)
@@ -995,6 +1009,262 @@ private struct FloatingLyricsUICheck {
         try await checkActiveKaraokeFloatingCloseCleanup(store: store, directory: directory)
         try await checkPlainLRCSyncDriverAndRealFloatingWake(store: store, directory: directory)
         print("PASS 双窗同步回归：<3s 短间隙同步切句、共享平滑时钟多驱动零相位差与关闭/停帧复位、普通 LRC 插值精确边界切行及主窗隔离")
+    }
+
+    @MainActor private static func checkAudioOutputLatencyCompensation(
+        store: GRDBLyricsStore, directory: URL
+    ) async throws {
+        let ttml = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
+          <body>
+            <div>
+              <p begin="00:01.000" end="00:03.200"><span begin="00:01.000" end="00:01.600">Paper</span> <span begin="00:01.600" end="00:02.400">lantern</span> <span begin="00:02.400" end="00:03.200">glows</span></p>
+              <p begin="00:04.000" end="00:06.400"><span begin="00:04.000" end="00:04.800">River</span> <span begin="00:04.800" end="00:05.600">morning</span> <span begin="00:05.600" end="00:06.400">chime</span></p>
+            </div>
+          </body>
+        </tt>
+        """
+        let doc = try LyricsParser.parse(Data(ttml.utf8), filename: "original-latency.ttml").document
+        precondition(doc.lines.count == 2, "原创 TTML 回归夹具应解析出 2 句逐字歌词")
+        let line1 = doc.lines[0]
+        let line2 = doc.lines[1]
+        precondition(line1.wordSpans?.first?.startMs == 1_000 && line2.wordSpans?.first?.startMs == 4_000,
+                     "原创 TTML 逐字起点应分别为 1_000ms 与 4_000ms")
+
+        let trackKey = SongBinding.trackKey(persistentID: "A00000000000009D")
+        try await store.save(document: doc, binding: SongBinding(persistentID: "A00000000000009D", lyricDocumentId: doc.id))
+
+        let latencyProvider = MutableOutputLatencyProvider(445)
+        let t0 = AppModel.monotonicNowMs()
+        let initialSnap = PlaybackSnapshot(
+            trackEpoch: 61, title: "原创音频输出延迟补偿", positionMs: 0, durationMs: 20_000,
+            status: .playing, seq: 1, sessionEpoch: 1, trackRef: trackKey, sampledAtMonotonicMs: t0
+        )
+        let player = FloatingCheckController(initialSnap)
+        player.setSeekHandler { [weak player] targetMs in
+            guard let player else { return }
+            var next = player.snapshot()
+            next.positionMs = targetMs
+            next.seq += 1
+            next.sampledAtMonotonicMs = Int64(DispatchTime.now().uptimeNanoseconds / 1_000_000)
+            player.publish(next)
+        }
+        let model = AppModel(
+            isMock: true, controller: player, searchService: nil,
+            makeLyricsDatabase: {
+                LyricsDatabase.Database(store: store, locationDescription: "输出延迟补偿检查库", directory: directory)
+            },
+            audioOutputLatencyProvider: latencyProvider
+        )
+        await model.start()
+        try await eventually("输出延迟回归文档应加载就绪") { model.lyricsPanel?.currentDocumentId == doc.id }
+        guard let panel = model.lyricsPanel, let coordinator = model.lyricsCoordinator else {
+            preconditionFailure("输出延迟回归缺少面板或协调器")
+        }
+
+        let clockProbe = FloatingClockProbe(t0)
+        let driver = FloatingLyricsSyncDriver(
+            monotonicNowMs: { clockProbe.nowMs },
+            sleeper: { _ in try await Task.sleep(for: .seconds(60)) }
+        )
+        defer { driver.reset(); panel.karaokeCursorGuard.reset() }
+        let floatingDriverId = UUID()
+
+        // 1. 注入 445ms 延迟：raw=1_200ms（听感 755ms < 首词 1_000ms），双窗均不得提前扫亮
+        let t1200 = AppModel.monotonicNowMs()
+        clockProbe.nowMs = t1200
+        player.publish(PlaybackSnapshot(
+            trackEpoch: 61, title: "原创音频输出延迟补偿", positionMs: 1_200, durationMs: 20_000,
+            status: .playing, seq: 2, sessionEpoch: 1, trackRef: trackKey, sampledAtMonotonicMs: t1200
+        ))
+        try await eventually("1_200ms 快照应同步至模型") { model.snapshot.seq == 2 }
+        precondition(model.snapshot.positionMs == 1_200, "原始快照位置必须保持 Music.app 权威时间 1_200ms")
+        precondition(model.lyricsSynchronizedSnapshot(for: model.snapshot).positionMs == 755,
+                     "歌词同步快照应按 445ms 补偿为 755ms")
+        let est1200 = model.lyricsEstimatedPositionMs(nowMonotonicMs: t1200)
+        precondition(est1200 == PlaybackEstimate(positionMs: 755, isExtrapolated: false, isStale: false, outputLatencyHoldMs: 0))
+        panel.refreshLivePresentation()
+        precondition(panel.effectiveCurrentLineIds.isEmpty, "听感 755ms 尚未抵达首句 1_000ms，主面板不得提前亮句")
+        precondition(coordinator.wordProgresses(forLineId: line1.id, atPlaybackMs: 755)?.allSatisfy { $0.progress == 0 } == true)
+        let floatFrame1200 = driver.resolveFrame(
+            FloatingLyricsSyncDriver.FrameInput(
+                snapshot: model.snapshot, isPendingSeek: false, panel: panel, coordinator: coordinator,
+                rawEstimate: est1200, preciseNowMs: Double(t1200), showsTranslations: true,
+                showsPronunciations: true, karaokeHighlightEnabled: true, reduceMotion: false,
+                isScreenSleeping: false, isAnimatingTimeline: false, clockReportedStale: false
+            ),
+            driverId: floatingDriverId
+        )
+        if case .current = floatFrame1200.presentation {
+            preconditionFailure("听感 755ms 尚未抵达首句 1_000ms，悬浮窗不得提前展示或扫亮首句")
+        }
+        precondition(floatFrame1200.playbackMs == 755)
+
+        // 推进至 raw=1_550ms（听感 1_105ms）：沿 60Hz 帧连续推进，双窗按 1_105ms 同步扫词
+        for stepOffset: Int64 in stride(from: 16, to: 350, by: 16) {
+            let stepNow = t1200 + stepOffset
+            let stepEst = model.lyricsEstimatedPositionMs(nowMonotonicMs: stepNow)
+            _ = driver.resolveFrame(
+                FloatingLyricsSyncDriver.FrameInput(
+                    snapshot: model.snapshot, isPendingSeek: false, panel: panel, coordinator: coordinator,
+                    rawEstimate: stepEst, preciseNowMs: Double(stepNow), showsTranslations: true,
+                    showsPronunciations: true, karaokeHighlightEnabled: true, reduceMotion: false,
+                    isScreenSleeping: false, isAnimatingTimeline: true, clockReportedStale: false
+                ),
+                driverId: floatingDriverId
+            )
+        }
+        let t1550 = t1200 + 350
+        clockProbe.nowMs = t1550
+        player.publish(PlaybackSnapshot(
+            trackEpoch: 61, title: "原创音频输出延迟补偿", positionMs: 1_550, durationMs: 20_000,
+            status: .playing, seq: 3, sessionEpoch: 1, trackRef: trackKey, sampledAtMonotonicMs: t1550
+        ))
+        try await eventually("1_550ms 快照应同步至模型") { model.snapshot.seq == 3 }
+        let est1550 = model.lyricsEstimatedPositionMs(nowMonotonicMs: t1550)
+        precondition(est1550 == PlaybackEstimate(positionMs: 1_105, isExtrapolated: false, isStale: false, outputLatencyHoldMs: 0))
+        panel.refreshLivePresentation()
+        precondition(panel.effectiveCurrentLineIds == [line1.id], "听感 1_105ms 时主面板应激活首句")
+        let mainWord1105 = coordinator.wordProgresses(forLineId: line1.id, atPlaybackMs: 1_105)?.first?.progress ?? -1
+        precondition(abs(mainWord1105 - (105.0 / 600.0)) < 0.001, "主面板首词进度应对应 1_105ms")
+        let floatFrame1550 = driver.resolveFrame(
+            FloatingLyricsSyncDriver.FrameInput(
+                snapshot: model.snapshot, isPendingSeek: false, panel: panel, coordinator: coordinator,
+                rawEstimate: est1550, preciseNowMs: Double(t1550), showsTranslations: true,
+                showsPronunciations: true, karaokeHighlightEnabled: true, reduceMotion: false,
+                isScreenSleeping: false, isAnimatingTimeline: true, clockReportedStale: false
+            ),
+            driverId: floatingDriverId
+        )
+        guard case let .current(lines1550) = floatFrame1550.presentation,
+              lines1550.map(\.id) == [line1.id],
+              let floatWord1105 = lines1550[0].wordProgresses?.first?.progress else {
+            preconditionFailure("听感 1_105ms 时悬浮窗应同步展示首句逐字进度")
+        }
+        precondition(abs(Int64(floatFrame1550.playbackMs ?? 0) - 1_105) <= 2
+                     && abs(floatWord1105 - mainWord1105) < 0.01,
+                     "听感 1_105ms 时双窗逐字扫词进度必须一致（main=\(mainWord1105), float=\(floatWord1105)）")
+
+        // 2. 显式 seek 至第 2 句起点 4_000ms：在 445ms 缓冲等待期（raw=4_120ms, hold=325ms）稳锁 4_000ms 未唱态不回闪
+        model.seek(toMs: 4_000)
+        try await eventually("显式 seek 到 4_000ms 应完成确认") {
+            model.pendingSeek == nil && model.snapshot.positionMs == 4_000
+        }
+        let tSeekHold = AppModel.monotonicNowMs()
+        clockProbe.nowMs = tSeekHold
+        let holdSeq = model.snapshot.seq + 1
+        player.publish(PlaybackSnapshot(
+            trackEpoch: 61, title: "原创音频输出延迟补偿", positionMs: 4_120, durationMs: 20_000,
+            status: .playing, seq: holdSeq, sessionEpoch: 1, trackRef: trackKey, sampledAtMonotonicMs: tSeekHold
+        ))
+        try await eventually("4_120ms 缓冲等待快照应同步至模型") { model.snapshot.seq == holdSeq }
+        let estHold0 = model.lyricsEstimatedPositionMs(nowMonotonicMs: tSeekHold)
+        precondition(estHold0 == PlaybackEstimate(positionMs: 4_000, isExtrapolated: false, isStale: false, outputLatencyHoldMs: 325),
+                     "seek 后 4_120ms 应锁定 4_000ms 且 outputLatencyHoldMs == 325")
+        panel.refreshLivePresentation()
+        precondition(panel.effectiveCurrentLineIds == [line2.id], "缓冲等待期内主面板应稳定锚定第 2 句，绝不回闪第 1 句")
+
+        for offsetMs: Int64 in [0, 16, 120, 324] {
+            let sampleNow = tSeekHold + offsetMs
+            let estHold = model.lyricsEstimatedPositionMs(nowMonotonicMs: sampleNow)
+            precondition(estHold.positionMs == 4_000 && estHold.outputLatencyHoldMs == 325 - offsetMs,
+                         "缓冲等待期倒计数应精确递减（offset=\(offsetMs), hold=\(estHold.outputLatencyHoldMs)）")
+            let holdFrame = driver.resolveFrame(
+                FloatingLyricsSyncDriver.FrameInput(
+                    snapshot: model.snapshot, isPendingSeek: false, panel: panel, coordinator: coordinator,
+                    rawEstimate: estHold, preciseNowMs: Double(sampleNow), showsTranslations: true,
+                    showsPronunciations: true, karaokeHighlightEnabled: true, reduceMotion: false,
+                    isScreenSleeping: false, isAnimatingTimeline: true, clockReportedStale: false
+                ),
+                driverId: floatingDriverId
+            )
+            guard case let .current(holdLines) = holdFrame.presentation,
+                  holdLines.map(\.id) == [line2.id] else {
+                preconditionFailure("缓冲等待期内悬浮窗必须稳定锚定第 2 句且不回闪上一句")
+            }
+            precondition(holdFrame.playbackMs == 4_000
+                         && holdLines[0].visualPositionMs == 4_000.0
+                         && holdLines[0].wordProgresses?.first?.progress == 0.0,
+                         "缓冲等待期内 KaraokeSmoothClock 必须稳锁 4_000ms 未唱态不提前起扫")
+        }
+
+        // 越过 4_445ms 推进至 raw=4_600ms（听感 4_155ms）：按 4_155ms 准时扫词
+        let tAfterHold = tSeekHold + 480
+        clockProbe.nowMs = tAfterHold
+        let afterHoldSeq = model.snapshot.seq + 1
+        player.publish(PlaybackSnapshot(
+            trackEpoch: 61, title: "原创音频输出延迟补偿", positionMs: 4_600, durationMs: 20_000,
+            status: .playing, seq: afterHoldSeq, sessionEpoch: 1, trackRef: trackKey, sampledAtMonotonicMs: tAfterHold
+        ))
+        try await eventually("4_600ms 快照应同步至模型") { model.snapshot.seq == afterHoldSeq }
+        let est4600 = model.lyricsEstimatedPositionMs(nowMonotonicMs: tAfterHold)
+        precondition(est4600 == PlaybackEstimate(positionMs: 4_155, isExtrapolated: false, isStale: false, outputLatencyHoldMs: 0),
+                     "越过缓冲等待后 raw=4_600ms 应精确补偿为 4_155ms")
+        panel.refreshLivePresentation()
+        precondition(panel.effectiveCurrentLineIds == [line2.id])
+        // 模拟 60Hz 帧跨过缓冲等待终点（325ms）推进到 480ms，确认平滑时钟无缝起步并在 4_155ms 扫词
+        for stepOffset: Int64 in stride(from: 325, through: 480, by: 16) {
+            let stepNow = tSeekHold + stepOffset
+            let stepEst = PlaybackEstimate(
+                positionMs: 4_000 + (stepOffset - 325), isExtrapolated: true, isStale: false, outputLatencyHoldMs: 0
+            )
+            _ = driver.resolveFrame(
+                FloatingLyricsSyncDriver.FrameInput(
+                    snapshot: model.snapshot, isPendingSeek: false, panel: panel, coordinator: coordinator,
+                    rawEstimate: stepEst, preciseNowMs: Double(stepNow), showsTranslations: true,
+                    showsPronunciations: true, karaokeHighlightEnabled: true, reduceMotion: false,
+                    isScreenSleeping: false, isAnimatingTimeline: true, clockReportedStale: false
+                ),
+                driverId: floatingDriverId
+            )
+        }
+        let floatFrame4600 = driver.resolveFrame(
+            FloatingLyricsSyncDriver.FrameInput(
+                snapshot: model.snapshot, isPendingSeek: false, panel: panel, coordinator: coordinator,
+                rawEstimate: est4600, preciseNowMs: Double(tAfterHold), showsTranslations: true,
+                showsPronunciations: true, karaokeHighlightEnabled: true, reduceMotion: false,
+                isScreenSleeping: false, isAnimatingTimeline: true, clockReportedStale: false
+            ),
+            driverId: floatingDriverId
+        )
+        guard case let .current(lines4600) = floatFrame4600.presentation,
+              lines4600.map(\.id) == [line2.id],
+              let floatWord4155 = lines4600[0].wordProgresses?.first?.progress else {
+            preconditionFailure("越过缓冲等待后悬浮窗应按 4_155ms 准时扫词")
+        }
+        let mainWord4155 = coordinator.wordProgresses(forLineId: line2.id, atPlaybackMs: 4_155)?.first?.progress ?? -1
+        precondition(abs(Int64(floatFrame4600.playbackMs ?? 0) - 4_155) <= 2
+                     && abs(floatWord4155 - mainWord4155) < 0.01,
+                     "越过 4_445ms 后双窗应按 4_155ms 同步扫词（main=\(mainWord4155), float=\(floatWord4155)）")
+
+        // 3. 运行期延迟从 445ms 切换至 17ms 并通知宿主：双窗即时重对齐至 4_583ms
+        latencyProvider.setLatencyMs(17)
+        model.handleAudioOutputLatencyChanged()
+        precondition(model.currentAudioOutputLatencyMs == 17
+                     && model.rawSnapshotDescription.contains("outputLatency=17ms"),
+                     "运行期切换输出设备延迟后应实时反映在模型与调试快照中")
+        precondition(model.lyricsSynchronizedSnapshot(for: model.snapshot).positionMs == 4_583)
+        let estSwitched = model.lyricsEstimatedPositionMs(nowMonotonicMs: tAfterHold)
+        precondition(estSwitched == PlaybackEstimate(positionMs: 4_583, isExtrapolated: false, isStale: false, outputLatencyHoldMs: 0))
+        let floatFrameSwitched = driver.resolveFrame(
+            FloatingLyricsSyncDriver.FrameInput(
+                snapshot: model.snapshot, isPendingSeek: false, panel: panel, coordinator: coordinator,
+                rawEstimate: estSwitched, preciseNowMs: Double(tAfterHold + 16), showsTranslations: true,
+                showsPronunciations: true, karaokeHighlightEnabled: true, reduceMotion: false,
+                isScreenSleeping: false, isAnimatingTimeline: true, clockReportedStale: false
+            ),
+            driverId: floatingDriverId
+        )
+        guard case let .current(switchedLines) = floatFrameSwitched.presentation,
+              switchedLines.map(\.id) == [line2.id],
+              let switchedWord = switchedLines[0].wordProgresses?.first?.progress else {
+            preconditionFailure("延迟切至 17ms 后悬浮窗应即时重对齐至 4_583ms")
+        }
+        let mainWord4583 = coordinator.wordProgresses(forLineId: line2.id, atPlaybackMs: 4_583)?.first?.progress ?? -1
+        precondition(floatFrameSwitched.playbackMs == 4_583 && abs(switchedWord - mainWord4583) < 0.001,
+                     "延迟切换至 17ms 后双窗应即时对齐 4_583ms（main=\(mainWord4583), float=\(switchedWord)）")
+        print("PASS 音频输出延迟补偿双窗回归：445ms 抑制抢跑、seek 缓冲等待稳锁不回闪与切至 17ms 即时重对齐")
     }
 
     @MainActor private static func checkShortGapDualWindowParity(

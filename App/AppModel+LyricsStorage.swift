@@ -41,7 +41,7 @@ extension AppModel {
         )
         lyricsCoordinator = coordinator
         // 初始化期间可能没有新采样（例如暂停）；先补齐已有快照，关联结果才有效。
-        coordinator.update(snapshot: snapshot)
+        coordinator.update(snapshot: lyricsSynchronizedSnapshot(for: snapshot))
         panel.livePlaybackState = makeLivePlaybackStateProvider()
         panel.attach(coordinator: coordinator)
         panel.onABLoopActivated = { [weak self] segment in
@@ -116,11 +116,11 @@ extension AppModel {
                 )
             }
             let currentSnapshot = self.snapshot
-            let estimate = self.estimatedPositionMs(nowMonotonicMs: Self.monotonicNowMs())
+            let estimate = self.lyricsEstimatedPositionMs(nowMonotonicMs: Self.monotonicNowMs())
             return LyricsPanelModel.LivePlaybackState(
                 trackKey: currentSnapshot.trackKey,
                 trackEpoch: currentSnapshot.trackEpoch,
-                authoritativePositionMs: currentSnapshot.positionMs,
+                authoritativePositionMs: self.lyricsSynchronizedSnapshot(for: currentSnapshot).positionMs,
                 durationMs: currentSnapshot.durationMs,
                 isPlaying: currentSnapshot.status == .playing,
                 isPendingSeek: self.pendingSeek != nil,

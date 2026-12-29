@@ -424,6 +424,12 @@ extension AppModel {
             let current = controller.snapshot()
             let switchedToTarget = current.trackKey == trackKey
             if switchedToTarget {
+                if let startMs = segment.startMs {
+                    lyricsLatencyCompensator.recordExplicitSeek(
+                        toMs: startMs, trackKey: current.trackKey,
+                        trackEpoch: current.trackEpoch, sessionEpoch: current.sessionEpoch
+                    )
+                }
                 applySnapshot(current, restartingClock: segment.startMs != nil)
                 tryArmVocabularyAutoPause(
                     trackKey: trackKey, segment: segment, current: current, requirePositionInWindow: true
@@ -434,6 +440,12 @@ extension AppModel {
             let current = controller.snapshot()
             guard current.trackKey == trackKey else {
                 return (.warning("暂未读到对应歌曲的播放状态，请稍后重试。"), false)
+            }
+            if let startMs = segment.startMs {
+                lyricsLatencyCompensator.recordExplicitSeek(
+                    toMs: startMs, trackKey: current.trackKey,
+                    trackEpoch: current.trackEpoch, sessionEpoch: current.sessionEpoch
+                )
             }
             applySnapshot(current, restartingClock: segment.startMs != nil)
             // 跟随状态的滚动由协调器生成。手动浏览时才显式恢复跟随。

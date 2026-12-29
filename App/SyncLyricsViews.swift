@@ -1,5 +1,6 @@
 import SwiftUI
 import ShinAppleKit
+import ShinAppServices
 import ShinLyricsEngine
 
 // 同步歌词视图组件：歌词面板与播放器页面共用同一套同步渲染。
@@ -212,6 +213,7 @@ struct SyncLyricsArea<MenuContent: View>: View {
     var isPlaying = false
     var karaokeHighlightEnabled = FloatingLyricsSettings.defaultKaraokeHighlightEnabled
     var karaokePosition: (() -> Int64?)?
+    var karaokeEstimate: (() -> PlaybackEstimate)?
     var wordProgressesForLine: ((UUID, Int64) -> [LyricsWordProgress]?)?
     var karaokeIsPlaying = false
     var trackEpoch = 0
@@ -277,6 +279,7 @@ struct SyncLyricsArea<MenuContent: View>: View {
                 karaokeHighlightEnabled: karaokeHighlightEnabled,
                 karaokeCursorGuard: panel.karaokeCursorGuard,
                 karaokePosition: karaokePosition,
+                karaokeEstimate: karaokeEstimate,
                 wordProgressesForLine: wordProgressesForLine,
                 karaokeIsPlaying: karaokeIsPlaying,
                 karaokeWakeCount: panel.karaokeWakeCount,
@@ -341,5 +344,112 @@ struct SyncLyricsArea<MenuContent: View>: View {
             .onDisappear { panel.lyricsAreaDisappeared(areaId) }
         }
         .frame(minHeight: 100)
+    }
+}
+
+struct ABLoopStatusBanner: View {
+    @ObservedObject var panel: LyricsPanelModel
+
+    var body: some View {
+        if let loop = panel.activeABLoop {
+            let isSingle = loop.startLineId == loop.endLineId
+            let summary = isSingle
+                ? "🔁 单句循环中：\(Self.snippet(loop.startLineText)) · 点击退出"
+                : "🔁 AB 复读中：\(Self.snippet(loop.startLineText)) → \(Self.snippet(loop.endLineText)) · 点击退出"
+            pillButton(text: summary, tint: Color.appleMusicPink.opacity(0.84), help: "点击退出单句或 AB 循环复读")
+        } else if panel.pendingLoopAnchorLineId != nil {
+            pillButton(
+                text: "📍 已设起点 A · 请右键目标行设终点 B（点击取消）",
+                tint: Color.orange.opacity(0.78),
+                help: "点击取消待定的 AB 复读起点 A"
+            )
+        }
+    }
+
+    private func pillButton(text: String, tint: Color, help: String) -> some View {
+        Button {
+            panel.clearABLoop()
+        } label: {
+            Text(text)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.white)
+                .lineLimit(2)
+                .multilineTextAlignment(.leading)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(tint, in: RoundedRectangle(cornerRadius: 12))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 12)
+                        .strokeBorder(Color.white.opacity(0.24), lineWidth: 0.75)
+                }
+        }
+        .buttonStyle(.plain)
+        .help(help)
+        .accessibilityLabel(text)
+    }
+
+    private static func snippet(_ text: String) -> String {
+        let singleLine = text
+            .components(separatedBy: .newlines)
+            .first?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !singleLine.isEmpty else { return "当前句" }
+        return singleLine.count <= 14 ? singleLine : String(singleLine.prefix(14)) + "…"
+    }
+}
+
+/// 无时间轴歌词顶部的轻量行动引导条：支持直达空格打轴与补全译文 / 注音。
+struct UntimedLyricsActionBanner: View {
+    let document: LyricDocument
+    let canTapSync: Bool
+    let canAIStudy: Bool
+    let onTapSync: () -> Void
+    let onAIStudy: (AIStudyPreviewModel.TaskOption) -> Void
+
+    private var hasMissingTranslations: Bool {
+        !AIStudyWorkflowService.missingLineIDs(
+            for: document,
+            task: .translation(targetLanguage: LyricsSyncConstants.translationLanguage)
+        ).isEmpty
+    }
+
+    private var hasMissingPronunciations: Bool {
+        !AIStudyWorkflowService.missingLineIDs(for: document, task: .pronunciation(.romaji)).isEmpty
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("当前歌词暂无时间轴（共 \(document.lines.count) 行），无法随播放滚动高亮")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 8) {
+                Button("空格打轴") {
+                    onTapSync()
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(!canTapSync)
+                if hasMissingTranslations {
+                    Button("AI 生成译文") {
+                        onAIStudy(.translation)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(!canAIStudy)
+                } else if hasMissingPronunciations {
+                    Button("AI 生成注音") {
+                        onAIStudy(.pronunciation)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(!canAIStudy)
+                }
+                Spacer(minLength: 0)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
     }
 }

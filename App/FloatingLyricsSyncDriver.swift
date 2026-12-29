@@ -119,10 +119,12 @@ final class FloatingLyricsSyncDriver: ObservableObject {
         presentation: LyricsScrollPresentation?,
         currentClockMs: Int64?,
         identity: ScheduleIdentity,
-        canPreWakeKaraoke: Bool
+        canPreWakeKaraoke: Bool,
+        holdRemainingMs: Int64 = 0
     ) {
         guard let plan = Self.makeWakePlan(
-            presentation: presentation, currentClockMs: currentClockMs, canPreWakeKaraoke: canPreWakeKaraoke
+            presentation: presentation, currentClockMs: currentClockMs,
+            canPreWakeKaraoke: canPreWakeKaraoke, holdRemainingMs: holdRemainingMs
         ) else {
             cancelWakeTask()
             return
@@ -268,7 +270,8 @@ extension FloatingLyricsSyncDriver {
 
     /// 纯函数计算下一次精确边界唤醒计划（无副作用，便于回归测试验证边界时刻与钳位逻辑）。
     static func makeWakePlan(
-        presentation: LyricsScrollPresentation?, currentClockMs: Int64?, canPreWakeKaraoke: Bool
+        presentation: LyricsScrollPresentation?, currentClockMs: Int64?,
+        canPreWakeKaraoke: Bool, holdRemainingMs: Int64 = 0
     ) -> WakePlan? {
         guard let presentation, let currentClockMs else { return nil }
         let target: (ms: Int64, isPreWake: Bool)?
@@ -282,7 +285,8 @@ extension FloatingLyricsSyncDriver {
             target = nil
         }
         guard let target else { return nil }
-        let clampedWaitMs = min(max(target.ms - currentClockMs, minimumScheduleDelayMs), maximumScheduleDelayMs)
+        let rawWaitMs = (target.ms - currentClockMs) + max(0, holdRemainingMs)
+        let clampedWaitMs = min(max(rawWaitMs, minimumScheduleDelayMs), maximumScheduleDelayMs)
         return WakePlan(targetPlaybackMs: target.ms, waitMs: clampedWaitMs, isKaraokePreWake: target.isPreWake)
     }
 
@@ -461,7 +465,8 @@ extension FloatingLyricsSyncDriver {
                     setCursorDriverActive(cursorGuard, driverId: ctx.driverId, active: false, allowStaleFreeze: false)
                     scheduleBoundaryWakeIfNeeded(
                         presentation: ctx.scrollPresentation, currentClockMs: ctx.positions.queryPlaybackMs,
-                        identity: identity, canPreWakeKaraoke: true
+                        identity: identity, canPreWakeKaraoke: true,
+                        holdRemainingMs: ctx.input.rawEstimate.outputLatencyHoldMs
                     )
                     if ctx.input.isAnimatingTimeline { markWaveSettledAsync() }
                 }
@@ -469,7 +474,8 @@ extension FloatingLyricsSyncDriver {
                 setCursorDriverActive(cursorGuard, driverId: ctx.driverId, active: false, allowStaleFreeze: false)
                 scheduleBoundaryWakeIfNeeded(
                     presentation: ctx.scrollPresentation, currentClockMs: ctx.positions.queryPlaybackMs,
-                    identity: identity, canPreWakeKaraoke: false
+                    identity: identity, canPreWakeKaraoke: false,
+                    holdRemainingMs: ctx.input.rawEstimate.outputLatencyHoldMs
                 )
             }
         } else if ctx.positions.isPlayingTrack, ctx.input.rawEstimate.isStale {

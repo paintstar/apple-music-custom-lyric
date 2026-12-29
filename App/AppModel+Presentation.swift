@@ -26,6 +26,36 @@ extension AppModel {
         snapshot.positionMs == nil ? .none : playbackClock.estimate(nowMonotonicMs: nowMonotonicMs)
     }
 
+    /// 当前音频输出设备延迟（已钳位至合法上限，毫秒）。
+    var currentAudioOutputLatencyMs: Int64 {
+        LyricsAudioLatencyCompensator.clampedLatencyMs(audioOutputLatencyProvider.currentOutputLatencyMs)
+    }
+
+    /// 按音频输出延迟补偿后的歌词同步快照（不修改 `snapshot.positionMs` 原始曲目时间）。
+    func lyricsSynchronizedSnapshot(for snapshot: PlaybackSnapshot) -> PlaybackSnapshot {
+        lyricsLatencyCompensator.compensate(snapshot: snapshot, outputLatencyMs: currentAudioOutputLatencyMs)
+    }
+
+    /// 按音频输出延迟补偿后的歌词展示层播放估计（含缓冲等待期 `outputLatencyHoldMs`）。
+    func lyricsEstimatedPositionMs(nowMonotonicMs: Int64) -> PlaybackEstimate {
+        let raw = estimatedPositionMs(nowMonotonicMs: nowMonotonicMs)
+        return lyricsLatencyCompensator.compensate(
+            estimate: raw,
+            isPlaying: snapshot.status == .playing,
+            outputLatencyMs: currentAudioOutputLatencyMs
+        )
+    }
+
+    /// 音频输出设备或其硬件/缓冲延迟变化时即时重算歌词、AB 循环与原声例句自动暂停。
+    func handleAudioOutputLatencyChanged() {
+        guard !isTerminating else { return }
+        let synced = lyricsSynchronizedSnapshot(for: snapshot)
+        lyricsCoordinator?.update(snapshot: synced)
+        lyricsPanel?.refreshLivePresentation()
+        evaluateABLoopIfNeeded(for: synced)
+        evaluateVocabularyAutoPauseIfNeeded(for: snapshot)
+    }
+
     /// 无采样时刻的控制器以到达时间进入同一单调时钟域。
     static func playbackSample(_ snapshot: PlaybackSnapshot) -> PlaybackSample {
         PlaybackSample(positionMs: snapshot.positionMs,
@@ -105,7 +135,8 @@ extension AppModel {
             "seq=\(snapshot.seq) session=\(snapshot.sessionEpoch) trackEpoch=\(epoch) " +
             "status=\(status) position=\(position) duration=\(duration) " +
             "track=\(trackKey) sampleAt=\(snapshot.sampledAtMonotonicMs) " +
-            "rtt=\(snapshot.requestDurationMs)ms errorCode=\(code)"
+            "rtt=\(snapshot.requestDurationMs)ms errorCode=\(code) " +
+            "outputLatency=\(currentAudioOutputLatencyMs)ms"
     }
 }
 
@@ -166,12 +197,20 @@ extension AppModel {
             libraryLocator: AppleScriptExecutor(),
             playbackContextDirectory: cacheLocation.directory
         )
-        return AppModel(
+        let latencyMonitor = CoreAudioOutputLatencyMonitor()
+        let model = AppModel(
             isMock: false,
             controller: controller,
             searchService: nil,
-            cacheLocation: cacheLocation
+            cacheLocation: cacheLocation,
+            audioOutputLatencyProvider: latencyMonitor
         )
+        latencyMonitor.setOnLatencyChanged { [weak model] _ in
+            Task { @MainActor [weak model] in
+                model?.handleAudioOutputLatencyChanged()
+            }
+        }
+        return model
     }
 
     static func makeMock() -> AppModel {

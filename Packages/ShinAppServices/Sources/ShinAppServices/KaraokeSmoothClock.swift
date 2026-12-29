@@ -82,7 +82,8 @@ public struct KaraokeSmoothClock: Equatable, Sendable {
     }
 
     /// 输入当前帧亚毫秒双精度单调时钟与 `InterpolatedPlaybackClock.estimate(nowMonotonicMs:)`，返回平滑后的视觉位置（毫秒）。
-    /// - 无位置 / `!preciseNowMonotonicMs.isFinite` / `estimate.isStale` / `!context.isPlaying` / 上下文变化时立即归正并冻结；
+    /// - 无位置 / `!preciseNowMonotonicMs.isFinite` / `estimate.isStale` / `estimate.isHoldingOutputLatency` /
+    ///   `!context.isPlaying` / 上下文变化时立即归正并冻结；
     /// - 连续播放中按亚毫秒帧间隔 `dt = clamp(preciseNowMonotonicMs - lastFrameMs, 0...100)` 推进：
     ///   - `target = Double(estimate.positionMs)`，`predicted = current + dt`，`err = target - predicted`；
     ///   - 大跳变 `abs(err) > 260`（如 seek 落地）：瞬时归正至 `target`；
@@ -113,6 +114,7 @@ public struct KaraokeSmoothClock: Equatable, Sendable {
         let shouldSnapAndFreeze = !isFiniteNow
             || !context.isPlaying
             || estimate.isStale
+            || estimate.isHoldingOutputLatency
             || staleGapExceeded
             || lastContext != context
             || visualPositionMs == nil

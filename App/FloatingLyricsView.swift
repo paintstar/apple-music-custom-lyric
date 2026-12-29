@@ -80,7 +80,8 @@ struct FloatingLyricsView: View {
                 snapshot: model.snapshot, panel: nil, display: model.lyricsCoordinator?.currentDisplay() ?? .empty,
                 showsTranslations: showsTranslations, showsPronunciations: showsPronunciations
             ), availableSize: availableSize, reservesToolbarSpace: reservesToolbarSpace, isSeeking: model.pendingSeek != nil,
-               slotMemory: FloatingLyricsSlotMemory(), trackDocumentIdentity: "", playbackPositionMs: model.snapshot.positionMs)
+               slotMemory: FloatingLyricsSlotMemory(), trackDocumentIdentity: "",
+               playbackPositionMs: model.lyricsSynchronizedSnapshot(for: model.snapshot).positionMs)
         }
     }
 
@@ -158,7 +159,7 @@ private struct ObservedFloatingLyricsContent: View {
             isPendingSeek: model.pendingSeek != nil,
             panel: panel,
             coordinator: model.lyricsCoordinator,
-            estimate: model.estimatedPositionMs(nowMonotonicMs: AppModel.monotonicNowMs()),
+            estimate: model.lyricsEstimatedPositionMs(nowMonotonicMs: AppModel.monotonicNowMs()),
             karaokeHighlightEnabled: karaokeHighlightEnabled,
             reduceMotion: reduceMotion,
             isScreenSleeping: isScreenSleeping,
@@ -222,7 +223,7 @@ private struct ObservedFloatingLyricsContent: View {
         wakeToken _: UInt64
     ) -> FloatingLyricsSyncDriver.FrameOutput {
         let preciseNowMs = AppModel.preciseMonotonicNowMs()
-        let rawEstimate = model.estimatedPositionMs(nowMonotonicMs: Int64(preciseNowMs))
+        let rawEstimate = model.lyricsEstimatedPositionMs(nowMonotonicMs: Int64(preciseNowMs))
         let output = syncDriver.resolveFrame(
             FloatingLyricsSyncDriver.FrameInput(
                 snapshot: model.snapshot,
