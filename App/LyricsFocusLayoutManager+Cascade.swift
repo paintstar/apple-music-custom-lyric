@@ -41,6 +41,35 @@ extension LyricsFocusLayoutManager {
         context.setShouldSmoothFonts(false)
     }
 
+    /// 在 `CGDisplayListContext`（`context.data == nil`）下将基础字形路由至设备像素对齐的 CPU 位图，
+    /// 消除 1x 屏从柔焦/错峰/逐字位图切回显示列表瞬间触发的 CoreAnimation 基线整像素量化回跳。
+    func drawSubpixelBaseGlyphs(_ glyphs: NSRange, at origin: NSPoint) {
+        guard glyphs.length > 0 else { return }
+        guard let context = NSGraphicsContext.current?.cgContext, context.data == nil else {
+            drawRawSuperGlyphs(forGlyphRange: glyphs, at: origin)
+            return
+        }
+        var bounds = CGRect.null
+        enumerateLineFragments(forGlyphRange: glyphs) { lineRect, usedRect, _, _, _ in
+            bounds = bounds.union(lineRect.union(usedRect))
+        }
+        guard !bounds.isNull, !bounds.isEmpty else {
+            drawRawSuperGlyphs(forGlyphRange: glyphs, at: origin)
+            return
+        }
+        let pad: CGFloat = 6
+        var userBounds = bounds.offsetBy(dx: origin.x, dy: origin.y).insetBy(dx: -pad, dy: -pad)
+        if let textView = firstTextView, textView.window != nil, !textView.visibleRect.isEmpty {
+            userBounds = userBounds.intersection(textView.visibleRect.insetBy(dx: -pad, dy: -pad))
+            guard !userBounds.isNull, !userBounds.isEmpty else { return }
+        }
+        KaraokeSweepGeometry.drawInSubpixelBitmapIfNeeded(
+            userBounds: userBounds, clipPadding: pad, in: context
+        ) { _ in
+            drawRawSuperGlyphs(forGlyphRange: glyphs, at: origin)
+        }
+    }
+
     /// 返回当前最大绝对错峰偏移（向上取整），供视口可见字形查询提前扩展上下余量。
     func maxCascadeVerticalPadding() -> CGFloat {
         guard !rowCascadeOffsets.isEmpty, !hasActiveTextSelection else { return 0 }

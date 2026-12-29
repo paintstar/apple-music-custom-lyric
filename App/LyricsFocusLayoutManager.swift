@@ -181,24 +181,31 @@ final class LyricsFocusLayoutManager: NSLayoutManager {
         )
     }
 
-    func drawBaseGlyphs(forGlyphRange glyphs: NSRange, at origin: NSPoint) {
+    func drawRawSuperGlyphs(forGlyphRange glyphs: NSRange, at origin: NSPoint) {
         super.drawGlyphs(forGlyphRange: glyphs, at: origin)
+    }
+
+    func drawBaseGlyphs(forGlyphRange glyphs: NSRange, at origin: NSPoint) {
+        drawSubpixelBaseGlyphs(glyphs, at: origin)
     }
 
     private func drawManagedGlyphs(_ glyphs: NSRange, at origin: NSPoint) -> Bool {
         if blurRadius > 0, focusedRanges != nil, drawFocusedGlyphs(glyphs, at: origin) {
             return true
         }
-        guard !hasActiveTextSelection,
-              let context = NSGraphicsContext.current?.cgContext else {
-            return false
+        guard let context = NSGraphicsContext.current?.cgContext else { return false }
+        if !hasActiveTextSelection {
+            if !rowCascadeOffsets.isEmpty {
+                drawGlyphsWithCascade(glyphs, at: origin, context: context)
+                return true
+            }
+            if !karaokeOverlays.isEmpty {
+                drawGlyphsWithKaraoke(glyphs, at: origin, context: context)
+                return true
+            }
         }
-        if !rowCascadeOffsets.isEmpty {
-            drawGlyphsWithCascade(glyphs, at: origin, context: context)
-            return true
-        }
-        guard !karaokeOverlays.isEmpty else { return false }
-        drawGlyphsWithKaraoke(glyphs, at: origin, context: context)
+        guard context.data == nil else { return false }
+        drawSubpixelBaseGlyphs(glyphs, at: origin)
         return true
     }
 }

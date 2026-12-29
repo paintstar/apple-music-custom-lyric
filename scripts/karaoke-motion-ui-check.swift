@@ -3,6 +3,7 @@ import Foundation
 import Metal
 import QuartzCore
 import ShinAppleKit
+import ShinAppServices
 import ShinLyricsEngine
 
 /// 逐词滚动歌词与逐行错峰滚动内核回归（全原创虚构歌词，离屏 TextKit 排版，不访问 Music 或网络）：
@@ -23,6 +24,7 @@ enum KaraokeMotionUICheck {
         checkSubpixelVerticalSmoothness()
         checkSinglePassStability()
         checkLiveMetalSubpixel()
+        checkSideRailPostHighlightSettlement()
         checkRowCascadeMotion()
         checkTransitionFlickerAndContinuity()
         let fixture = Fixture()
@@ -804,6 +806,342 @@ enum KaraokeMotionUICheck {
             floatingFrames.append(captureFrame(using: floatingRenderer))
         }
         verifyFrames(floatingFrames, label: "桌面悬浮歌词")
+    }
+
+    /// 1x 侧边窄栏换句停稳回归（真实 `LyricsScrollView` + `CARenderer` + 离屏 `NSWindow`）：
+    /// 覆盖预滚、滚屏、错峰、高亮切入到 `scrollMotion == nil && rowCascade.isIdle && !textLayout.hasActiveEmphasis`
+    /// 收尾全过程，验证普通 LRC / 逐字歌词 / 关模糊三种场景下原文与注音/译文均无单帧反向回跳或收尾跳变。
+    private static func checkSideRailPostHighlightSettlement() {
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let queue = device.makeCommandQueue() else {
+            print("INFO 跳过 1x 侧边栏换句停稳回归（当前环境无可用 Metal 设备）")
+            return
+        }
+
+        let widthPx = 216
+        let heightPx = 683
+        let anchorFraction: CGFloat = 0.10
+        let railTypography = LyricsTypography.resolved(line: 30, pronunciation: 16, translation: 15, width: CGFloat(widthPx))
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm, width: widthPx, height: heightPx, mipmapped: false
+        )
+        descriptor.usage = [.renderTarget, .shaderRead]
+        descriptor.storageMode = .shared
+        guard let texture = device.makeTexture(descriptor: descriptor) else {
+            preconditionFailure("无法创建侧边栏 Metal 共享纹理")
+        }
+
+        func applyScale1x(to layer: CALayer?) {
+            guard let layer else { return }
+            layer.contentsScale = 1.0
+            for child in layer.sublayers ?? [] {
+                applyScale1x(to: child)
+            }
+        }
+
+        func rootLayer(for view: NSView) -> CALayer {
+            guard var layer = view.layer else { preconditionFailure("侧边栏 layer-backed 视图缺少 CALayer") }
+            while let parent = layer.superlayer { layer = parent }
+            return layer
+        }
+
+        func clearTexture() {
+            guard let clearBuffer = queue.makeCommandBuffer() else { return }
+            let pass = MTLRenderPassDescriptor()
+            pass.colorAttachments[0].texture = texture
+            pass.colorAttachments[0].loadAction = .clear
+            pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0)
+            pass.colorAttachments[0].storeAction = .store
+            if let encoder = clearBuffer.makeRenderCommandEncoder(descriptor: pass) {
+                encoder.endEncoding()
+            }
+            clearBuffer.commit()
+        }
+
+        func captureFrame(using renderer: CARenderer) -> [UInt8] {
+            clearTexture()
+            CATransaction.flush()
+            renderer.beginFrame(atTime: CACurrentMediaTime(), timeStamp: nil)
+            renderer.addUpdate(renderer.bounds)
+            renderer.render()
+            renderer.endFrame()
+            if let fence = queue.makeCommandBuffer() {
+                fence.commit()
+                fence.waitUntilCompleted()
+            }
+            var bytes = [UInt8](repeating: 0, count: widthPx * heightPx * 4)
+            texture.getBytes(&bytes, bytesPerRow: widthPx * 4, from: MTLRegionMake2D(0, 0, widthPx, heightPx), mipmapLevel: 0)
+            return bytes
+        }
+
+        /// 按屏幕自顶向下坐标（0 在顶部，向上滚动对应数值减小）计算指定垂直像素带内的亮度质心。
+        func screenTopDownCentroidY(_ bytes: [UInt8], yRange: Range<Int>) -> (lumaSum: Double, centroidY: Double) {
+            let clampedStart = max(0, min(heightPx, yRange.lowerBound))
+            let clampedEnd = max(clampedStart, min(heightPx, yRange.upperBound))
+            var lumaSum = 0.0
+            var weightedScreenY = 0.0
+            for screenY in clampedStart..<clampedEnd {
+                // CARenderer 渲染到 MTLTexture 时 row 0 在底部，需要镜像换算为屏幕自顶向下行号。
+                let texY = heightPx - 1 - screenY
+                let rowBase = texY * widthPx * 4
+                for x in 0..<widthPx {
+                    let offset = rowBase + x * 4
+                    let luma = 0.0722 * Double(bytes[offset])
+                        + 0.7152 * Double(bytes[offset + 1])
+                        + 0.2126 * Double(bytes[offset + 2])
+                    lumaSum += luma
+                    weightedScreenY += luma * Double(screenY)
+                }
+            }
+            return (lumaSum, lumaSum > 0 ? weightedScreenY / lumaSum : 0)
+        }
+
+        func makeSideRailDocument(wordTimed: Bool) -> LyricDocument {
+            let entries: [(Int64, String, String, String)] = [
+                (0, "星明かり揺れる静かな港", "hoshiakari yureru shizuka na minato", "星光摇曳的安静港口"),
+                (4_000, "紙の舟が夜の潮を渡る", "kami no fune ga yoru no shio wo wataru", "纸船驶过夜色潮汐"),
+                (8_000, "遠くの鐘が波間に響く", "tooku no kane ga namima ni hibiku", "远方钟声在波光间回响"),
+                (12_000, "淡い灯りが岸辺を照らす", "awai akari ga kishibe wo terasu", "微光温柔照亮岸边"),
+                (16_000, "そよ風が朝の気配を運ぶ", "soyokaze ga asa no kehai wo hakobu", "微风轻轻送来清晨气息"),
+                (20_000, "澄んだ空へ白い鳥が昇る", "sunda sora e shiroi tori ga noboru", "白鸟飞向澄澈天空")
+            ]
+            let lines = entries.map { entry -> LyricLine in
+                let spans: [LyricWordSpan]?
+                if wordTimed {
+                    let count = entry.1.utf16.count
+                    let stepMs: Int64 = max(160, 3_200 / Int64(max(1, count)))
+                    spans = (0..<count).map { idx in
+                        let start = entry.0 + Int64(idx) * stepMs
+                        return LyricWordSpan(utf16Location: idx, utf16Length: 1, startMs: start, endMs: start + stepMs)
+                    }
+                } else {
+                    spans = nil
+                }
+                return LyricLine(
+                    startMs: entry.0,
+                    text: entry.1,
+                    translations: ["zh-Hans": Translation(text: entry.3)],
+                    pronunciation: LinePronunciation(style: .romaji, text: entry.2, source: .manual()),
+                    endMs: entry.0 + 3_900,
+                    wordSpans: spans
+                )
+            }
+            return LyricDocument(lines: lines)
+        }
+
+        struct Scenario {
+            let name: String
+            let wordTimed: Bool
+            let blurRadius: CGFloat
+        }
+
+        let scenarios: [Scenario] = [
+            Scenario(name: "普通LRC+注音译文(blur=3.0)", wordTimed: false, blurRadius: 3.0),
+            Scenario(name: "逐字歌词+注音译文(blur=3.0)", wordTimed: true, blurRadius: 3.0),
+            Scenario(name: "普通LRC+注音译文(blur=0.0)", wordTimed: false, blurRadius: 0.0)
+        ]
+
+        var summaries: [String] = []
+        for scenario in scenarios {
+            let doc = makeSideRailDocument(wordTimed: scenario.wordTimed)
+            let index = LyricsTimelineIndex(document: doc, userDelayMs: 0)
+            let lines = doc.lines
+
+            let window = NSWindow(
+                contentRect: NSRect(x: -4_000, y: -4_000, width: widthPx, height: heightPx),
+                styleMask: [.borderless], backing: .buffered, defer: false
+            )
+            defer { window.close() }
+            window.isOpaque = false
+            window.backgroundColor = .clear
+            window.contentView?.wantsLayer = true
+
+            let scrollView = LyricsScrollView()
+            scrollView.frame = NSRect(x: 0, y: 0, width: widthPx, height: heightPx)
+            scrollView.wantsLayer = true
+            window.contentView?.addSubview(scrollView)
+            window.orderBack(nil)
+            applyScale1x(to: window.contentView?.layer)
+
+            var currentMs = 3_400.0
+            func makeConfig(
+                currentIds: Set<UUID>,
+                request: LyricsPanelModel.ScrollAnchorRequest?
+            ) -> NativeLyricsScrollView {
+                NativeLyricsScrollView(
+                    document: doc,
+                    typography: railTypography,
+                    showTranslations: true,
+                    showPronunciations: true,
+                    currentLineIds: currentIds,
+                    request: request,
+                    followsPlayback: true,
+                    reduceMotion: false,
+                    onInteraction: {},
+                    onDragStateChange: { _ in },
+                    onTapLine: { _ in },
+                    viewportAnchorFraction: anchorFraction,
+                    focusesPlayback: scenario.blurRadius > 0,
+                    focusBlurRadius: scenario.blurRadius,
+                    karaokeHighlightEnabled: true,
+                    karaokePosition: { Int64(currentMs.rounded()) },
+                    karaokeEstimate: {
+                        PlaybackEstimate(
+                            positionMs: Int64(currentMs.rounded()),
+                            isExtrapolated: true,
+                            isStale: false
+                        )
+                    },
+                    wordProgressesForLine: { id, ms in index.wordProgresses(forLineId: id, playbackMs: ms) },
+                    karaokeIsPlaying: true
+                )
+            }
+
+            let req0 = LyricsPanelModel.ScrollAnchorRequest(requestId: UUID(), lineId: lines[0].id)
+            scrollView.configure(makeConfig(currentIds: [lines[0].id], request: req0))
+            scrollView.layoutSubtreeIfNeeded()
+            scrollView.textLayout.finishEmphasis()
+            scrollView.stopDisplayLink()
+            applyScale1x(to: rootLayer(for: scrollView))
+            window.displayIfNeeded()
+            scrollView.textLayout.textView.needsDisplay = true
+            scrollView.textLayout.textView.displayIfNeeded()
+
+            let row1 = scrollView.textLayout.rows[1]
+            let origLayoutRect = row1.frame
+            let pronGlyphs = scrollView.textLayout.manager.glyphRange(
+                forCharacterRange: row1.pronunciationRange!, actualCharacterRange: nil
+            )
+            let pronLayoutRect = scrollView.textLayout.manager.boundingRect(
+                forGlyphRange: pronGlyphs, in: scrollView.textLayout.container
+            )
+            let transGlyphs = scrollView.textLayout.manager.glyphRange(
+                forCharacterRange: row1.translationRange!, actualCharacterRange: nil
+            )
+            let transLayoutRect = scrollView.textLayout.manager.boundingRect(
+                forGlyphRange: transGlyphs, in: scrollView.textLayout.container
+            )
+            let layoutSplitY = (origLayoutRect.maxY + pronLayoutRect.minY) * 0.5
+
+            let renderer = CARenderer(mtlTexture: texture, options: [kCARendererMetalCommandQueue: queue])
+            renderer.layer = rootLayer(for: scrollView)
+            renderer.bounds = CGRect(x: 0, y: 0, width: widthPx, height: heightPx)
+
+            func sampleRow1Centroids() -> (origY: Double, auxY: Double) {
+                applyScale1x(to: renderer.layer)
+                scrollView.textLayout.textView.needsDisplay = true
+                scrollView.textLayout.textView.displayIfNeeded()
+                window.displayIfNeeded()
+                let bytes = captureFrame(using: renderer)
+                let cascadeY = scrollView.textLayout.manager.rowCascadeOffsets
+                    .first { $0.characters == row1.fullBlockRange }?.offsetY ?? 0
+                let shiftY = scrollView.textTopInset + cascadeY - scrollView.contentView.bounds.minY
+                let splitScreenY = layoutSplitY + shiftY
+                let origBand = Int(floor(origLayoutRect.minY + shiftY - 6))..<Int(ceil(splitScreenY))
+                let auxBand = Int(floor(splitScreenY))..<Int(ceil(transLayoutRect.maxY + shiftY + 6))
+                let orig = screenTopDownCentroidY(bytes, yRange: origBand)
+                let aux = screenTopDownCentroidY(bytes, yRange: auxBand)
+                precondition(orig.lumaSum > 500 && aux.lumaSum > 500,
+                             "\(scenario.name) 第 1 句原文/译注区域必须渲染出有效字形像素（orig=\(orig.lumaSum), aux=\(aux.lumaSum), origBand=\(origBand), auxBand=\(auxBand), full=\(screenTopDownCentroidY(bytes, yRange: 0..<heightPx).lumaSum)）")
+                return (orig.centroidY, aux.centroidY)
+            }
+
+            // 预滚触发（第 1 句起唱前 350ms）：先发出滚动请求，仍高亮第 0 句。
+            currentMs = 3_650.0
+            let req1 = LyricsPanelModel.ScrollAnchorRequest(requestId: UUID(), lineId: lines[1].id)
+            let focusDistance = CGFloat(heightPx) * LyricsMotionStyle.jumpViewportFraction
+            if scenario.blurRadius > 0, scenario.wordTimed {
+                _ = scrollView.textLayout.highlight(
+                    lineIds: [lines[0].id], focusDistance: focusDistance, karaokeScrollAnchor: lines[1].id
+                )
+            }
+            scrollView.configure(makeConfig(currentIds: [lines[0].id], request: req1))
+            scrollView.stopDisplayLink()
+            precondition(scrollView.scrollMotion != nil, "\(scenario.name) 预滚必须启动 scrollMotion")
+
+            var previous = sampleRow1Centroids()
+            var didHighlightLine1 = false
+            var scrollSettledAtStartOfStep = false
+            var sawFocusSharpnessTransition = false
+            var converged = false
+            var extraSettledFrames = 0
+            var maxOrigReverse = 0.0
+            var maxAuxReverse = 0.0
+            var maxPostScrollOrigJump = 0.0
+            var maxPostScrollAuxJump = 0.0
+
+            for step in 1...260 {
+                currentMs += 10.0
+                if !didHighlightLine1, currentMs >= 4_000.0 {
+                    didHighlightLine1 = true
+                    if scenario.blurRadius > 0 {
+                        // 离屏窗口无可见遮挡状态，显式传入 focusDistance 还原实窗清晰度渐变收尾路径。
+                        _ = scrollView.textLayout.highlight(
+                            lineIds: [lines[1].id],
+                            focusDistance: focusDistance,
+                            karaokeScrollAnchor: scenario.wordTimed ? lines[1].id : nil
+                        )
+                    }
+                    scrollView.configure(makeConfig(currentIds: [lines[1].id], request: req1))
+                    scrollView.stopDisplayLink()
+                }
+                let wasScrollSettled = scrollView.scrollMotion == nil
+                scrollView.advanceMotion(by: 0.010)
+                scrollView.stopDisplayLink()
+                if let sharpness = scrollView.textLayout.emphasisMotions[1]?.sharpness.position,
+                   sharpness > 0.01, sharpness < 0.99 {
+                    sawFocusSharpnessTransition = true
+                }
+                let isScrollSettled = scrollView.scrollMotion == nil
+                let current = sampleRow1Centroids()
+
+                let origDelta = current.origY - previous.origY
+                let auxDelta = current.auxY - previous.auxY
+                if origDelta > maxOrigReverse { maxOrigReverse = origDelta }
+                if auxDelta > maxAuxReverse { maxAuxReverse = auxDelta }
+                precondition(origDelta < 0.05,
+                             "\(scenario.name) step \(step) 原文发生反向回跳（dy=\(origDelta)px）")
+                precondition(auxDelta < 0.05,
+                             "\(scenario.name) step \(step) 注音/译文发生反向回跳（dy=\(auxDelta)px）")
+
+                // scrollMotion 停稳后（进入滚动后期，仅剩错峰与清晰度收尾归零），单帧跳变必须 < 0.05px。
+                if scrollSettledAtStartOfStep && wasScrollSettled && isScrollSettled {
+                    let auxAbs = abs(auxDelta)
+                    if auxAbs > maxPostScrollAuxJump { maxPostScrollAuxJump = auxAbs }
+                    precondition(auxAbs < 0.05,
+                                 "\(scenario.name) step \(step) scrollMotion 停稳后注音/译文收尾跳变超限（|dy|=\(auxAbs)px）")
+                    if !scenario.wordTimed {
+                        let origAbs = abs(origDelta)
+                        if origAbs > maxPostScrollOrigJump { maxPostScrollOrigJump = origAbs }
+                        precondition(origAbs < 0.05,
+                                     "\(scenario.name) step \(step) scrollMotion 停稳后原文收尾跳变超限（|dy|=\(origAbs)px）")
+                    }
+                }
+                if isScrollSettled { scrollSettledAtStartOfStep = true }
+                previous = current
+
+                if didHighlightLine1 && isScrollSettled && scrollView.rowCascade.isIdle
+                    && !scrollView.textLayout.hasActiveEmphasis {
+                    converged = true
+                    extraSettledFrames += 1
+                    if extraSettledFrames >= 5 { break }
+                }
+            }
+
+            if scenario.blurRadius > 0 {
+                precondition(sawFocusSharpnessTransition,
+                             "\(scenario.name) 必须覆盖 focus.sharpness 渐变收尾至 1.0 的真实切换路径")
+            }
+
+            precondition(converged && scrollView.scrollMotion == nil && scrollView.rowCascade.isIdle,
+                         "\(scenario.name) 必须在步进窗口内完成收敛（scrollMotion=\(scrollView.scrollMotion != nil), cascadeIdle=\(scrollView.rowCascade.isIdle), activeEmphasis=\(scrollView.textLayout.hasActiveEmphasis)）")
+            summaries.append(String(
+                format: "%@: rev=(%.3f,%.3f)px settle=(%.3f,%.3f)px",
+                scenario.name, maxOrigReverse, maxAuxReverse, maxPostScrollOrigJump, maxPostScrollAuxJump
+            ))
+        }
+
+        print("PASS 1x 侧边窄栏换句停稳（CARenderer）：\(summaries.joined(separator: " | "))")
     }
 
     // MARK: - B. Apple Music 逐行错峰波浪滚动回归（LyricsRowCascadeMotion）
